@@ -6,7 +6,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Child, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
@@ -21,6 +21,7 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const DETACH_SOCKET_ENV: &str = "BARO_TEST_DETACH_SOCKET";
 const READY_MARKER: &str = "detached-ready";
+const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -64,6 +65,21 @@ fn ps_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
+fn wait_child_bounded(child: &mut Child, timeout: Duration, label: &str) -> TestResult<ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("{label} exceeded {timeout:?}").into());
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 fn open_exclusive_and_remove(path: &Path, expect_ready: bool) -> TestResult {
     // `share_mode(0)` fails with ERROR_SHARING_VIOLATION if detached `barod.exe` kept the handle open.
     let mut file = fs::OpenOptions::new()
@@ -99,8 +115,8 @@ fn read_pipe_with_timeout<R: Read + Send + 'static>(reader: R, label: &str) -> T
         let _ = tx.send(res);
     });
     let content = rx
-        .recv_timeout(Duration::from_secs(15))
-        .map_err(|err| format!("{label} did not reach EOF within 15s: {err}"))??;
+        .recv_timeout(CHECK_TIMEOUT)
+        .map_err(|err| format!("{label} did not reach EOF within {CHECK_TIMEOUT:?}: {err}"))??;
     if label == "stdout" {
         assert!(
             content.contains(READY_MARKER),
@@ -111,7 +127,7 @@ fn read_pipe_with_timeout<R: Read + Send + 'static>(reader: R, label: &str) -> T
 }
 
 #[test]
-#[ignore = "re-exec helper invoked by detached_windows_child_releases_redirected_stdio_handles"]
+#[ignore = "re-exec helper invoked by detached_windows_child_* tests"]
 fn launcher_helper() -> TestResult {
     let Some(raw_sock) = std::env::var_os(DETACH_SOCKET_ENV) else {
         return Ok(());
@@ -152,7 +168,8 @@ fn launcher_helper() -> TestResult {
     Ok(())
 }
 
-fn assert_disk_file_redirection() -> TestResult {
+#[test]
+fn detached_windows_child_releases_redirected_disk_files() -> TestResult {
     let dir = TempDirGuard::create("disk")?;
     let sock = dir.path().join("barod.sock");
     let auth_path = local_auth_path_for(&sock);
@@ -179,12 +196,13 @@ fn assert_disk_file_redirection() -> TestResult {
     let exe = std::env::current_exe()?;
     // REASON(2026-12-29): Re-executes this test binary with disk-file redirected stdio.
     #[expect(clippy::disallowed_types)]
-    let status = std::process::Command::new(exe)
+    let mut child = std::process::Command::new(exe)
         .args(["--exact", "launcher_helper", "--ignored", "--nocapture"])
         .env(DETACH_SOCKET_ENV, &sock)
         .stdout(Stdio::from(out_file))
         .stderr(Stdio::from(err_file))
-        .status()?;
+        .spawn()?;
+    let status = wait_child_bounded(&mut child, CHECK_TIMEOUT, "disk launcher")?;
     assert_eq!(status.code(), Some(0), "disk launcher exited {status:?}");
     assert!(
         local_auth_ready(&auth_path),
@@ -199,7 +217,8 @@ fn assert_disk_file_redirection() -> TestResult {
     Ok(())
 }
 
-fn assert_pipe_redirection() -> TestResult {
+#[test]
+fn detached_windows_child_releases_redirected_pipes() -> TestResult {
     let dir = TempDirGuard::create("pipe")?;
     let sock = dir.path().join("barod.sock");
     let auth_path = local_auth_path_for(&sock);
@@ -221,7 +240,7 @@ fn assert_pipe_redirection() -> TestResult {
     let stderr = child.stderr.take().ok_or("missing piped stderr")?;
     read_pipe_with_timeout(stdout, "stdout")?;
     read_pipe_with_timeout(stderr, "stderr")?;
-    let status = child.wait()?;
+    let status = wait_child_bounded(&mut child, CHECK_TIMEOUT, "pipe launcher")?;
     assert_eq!(status.code(), Some(0), "pipe launcher exited {status:?}");
     assert!(
         local_auth_ready(&auth_path),
@@ -233,7 +252,8 @@ fn assert_pipe_redirection() -> TestResult {
     Ok(())
 }
 
-fn assert_powershell_start_process_wait() -> TestResult {
+#[test]
+fn detached_windows_child_releases_powershell_start_process_files() -> TestResult {
     let dir = TempDirGuard::create("ps")?;
     let sock = dir.path().join("barod.sock");
     let auth_path = local_auth_path_for(&sock);
@@ -245,6 +265,8 @@ fn assert_powershell_start_process_wait() -> TestResult {
     let exe = std::env::current_exe()?;
     let out_path = dir.path().join("ps.out");
     let err_path = dir.path().join("ps.err");
+    let ps_host_err_path = dir.path().join("ps-host.err");
+    let ps_host_err_file = fs::File::create(&ps_host_err_path)?;
     let script = format!(
         "$p = Start-Process -FilePath {} -ArgumentList '--exact','launcher_helper','--ignored','--nocapture' -NoNewWindow -Wait -PassThru -RedirectStandardOutput {} -RedirectStandardError {}; exit $p.ExitCode",
         ps_single_quote(&exe.to_string_lossy()),
@@ -257,41 +279,18 @@ fn assert_powershell_start_process_wait() -> TestResult {
         .args(["-NoProfile", "-Command", &script])
         .env(DETACH_SOCKET_ENV, &sock)
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::from(ps_host_err_file))
         .spawn()?;
-    let stderr_handle = child.stderr.take().map(|mut err| {
-        thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = err.read_to_string(&mut buf);
-            buf
-        })
-    });
-
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            let stderr = stderr_handle
-                .and_then(|h| h.join().ok())
-                .unwrap_or_default();
-            return Err(format!(
-                "PowerShell Start-Process -Wait hung beyond 15s (stderr={stderr:?})"
-            )
-            .into());
-        }
-        thread::sleep(Duration::from_millis(50));
+    let wait_res = wait_child_bounded(&mut child, CHECK_TIMEOUT, "PowerShell Start-Process -Wait");
+    let stderr_note = fs::read_to_string(&ps_host_err_path).unwrap_or_default();
+    let status = match wait_res {
+        Ok(status) => status,
+        Err(err) => return Err(format!("{err} (stderr={stderr_note:?})").into()),
     };
-    let stderr = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
     assert_eq!(
         status.code(),
         Some(0),
-        "PowerShell Start-Process -Wait exited {status:?} (stderr={stderr:?})"
+        "PowerShell Start-Process -Wait exited {status:?} (stderr={stderr_note:?})"
     );
     assert!(
         local_auth_ready(&auth_path),
@@ -306,9 +305,51 @@ fn assert_powershell_start_process_wait() -> TestResult {
 }
 
 #[test]
-fn detached_windows_child_releases_redirected_stdio_handles() -> TestResult {
-    assert_disk_file_redirection()?;
-    assert_pipe_redirection()?;
-    assert_powershell_start_process_wait()?;
+fn detached_windows_child_releases_cmd_redirected_files() -> TestResult {
+    let dir = TempDirGuard::create("cmd")?;
+    let sock = dir.path().join("barod.sock");
+    let auth_path = local_auth_path_for(&sock);
+    let mut guard = AuthDaemonGuard {
+        auth_path: auth_path.clone(),
+        active: true,
+    };
+
+    let exe = std::env::current_exe()?;
+    let out_path = dir.path().join("cmd.out");
+    let err_path = dir.path().join("cmd.err");
+    let script_path = dir.path().join("run.cmd");
+    let escape_pct = |path: &Path| path.to_string_lossy().replace('%', "%%");
+    let script = format!(
+        "@echo off\r\n\"{}\" --exact launcher_helper --ignored --nocapture > \"{}\" 2> \"{}\"\r\n",
+        escape_pct(&exe),
+        escape_pct(&out_path),
+        escape_pct(&err_path),
+    );
+    fs::write(&script_path, script)?;
+
+    // REASON(2026-12-29): Black-box regression check verifies `cmd.exe` file redirection releases handles.
+    #[expect(clippy::disallowed_types)]
+    let mut child = std::process::Command::new("cmd.exe")
+        .args(["/D", "/C"])
+        .arg(&script_path)
+        .env(DETACH_SOCKET_ENV, &sock)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let status = wait_child_bounded(&mut child, CHECK_TIMEOUT, "cmd.exe redirection")?;
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "cmd.exe redirection exited {status:?}"
+    );
+    assert!(
+        local_auth_ready(&auth_path),
+        "detached barod stopped before cmd.exe exclusive disk-file check"
+    );
+    open_exclusive_and_remove(&out_path, true)?;
+    open_exclusive_and_remove(&err_path, false)?;
+
+    stop_authenticated_local_tcp(&auth_path)?;
+    guard.active = false;
     Ok(())
 }
