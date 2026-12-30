@@ -616,7 +616,7 @@ dependencies = [
 
 [[package]]
 name = "baro-collectors"
-version = "0.1.0-alpha.10"
+version = "0.1.0-alpha.11"
 dependencies = [
  "baro-core",
  "libc",
@@ -628,7 +628,7 @@ dependencies = [
 
 [[package]]
 name = "baro-core"
-version = "0.1.0-alpha.10"
+version = "0.1.0-alpha.11"
 dependencies = [
  "postcard",
  "proptest",
@@ -638,7 +638,7 @@ dependencies = [
 
 [[package]]
 name = "baro-gui"
-version = "0.1.0-alpha.10"
+version = "0.1.0-alpha.11"
 dependencies = [
  "accesskit",
  "baro-core",
@@ -661,7 +661,7 @@ dependencies = [
 
 [[package]]
 name = "baro-tui"
-version = "0.1.0-alpha.10"
+version = "0.1.0-alpha.11"
 dependencies = [
  "baro-collectors",
  "baro-core",
@@ -677,7 +677,7 @@ dependencies = [
 
 [[package]]
 name = "barod"
-version = "0.1.0-alpha.10"
+version = "0.1.0-alpha.11"
 dependencies = [
  "baro-collectors",
  "baro-core",
