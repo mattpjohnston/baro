@@ -1075,35 +1075,46 @@ mod tests {
         let mut hdr_reader = TrickleReader {
             bytes: vec![0, 0, 0, 16, 1, 2, 3, 4],
             pos: 0,
-            delay_per_byte: Duration::from_millis(25),
+            delay_per_byte: Duration::from_millis(40),
         };
         let t0 = Instant::now();
         let hdr_err = read_frame_until::<_, ServerMessage>(
             &mut hdr_reader,
-            Instant::now() + Duration::from_millis(40),
+            Instant::now() + Duration::from_millis(60),
             None,
         )
         .expect_err("trickling header must fail at deadline");
         assert!(hdr_err.to_string().contains("timed out"), "{hdr_err}");
-        assert!(t0.elapsed() < Duration::from_millis(160));
+        assert!(
+            hdr_reader.pos < 4,
+            "header reader consumed {} bytes past deadline",
+            hdr_reader.pos
+        );
+        assert!(t0.elapsed() < Duration::from_millis(600));
 
         // 2. Trickling payload bytes abort at the same absolute deadline without resetting it.
         let mut payload = 32_u32.to_be_bytes().to_vec();
         payload.extend_from_slice(&[0_u8; 32]);
+        let payload_len = payload.len();
         let mut body_reader = TrickleReader {
             bytes: payload,
             pos: 0,
-            delay_per_byte: Duration::from_millis(15),
+            delay_per_byte: Duration::from_millis(20),
         };
         let t1 = Instant::now();
         let body_err = read_frame_until::<_, ServerMessage>(
             &mut body_reader,
-            Instant::now() + Duration::from_millis(90),
+            Instant::now() + Duration::from_millis(100),
             None,
         )
         .expect_err("trickling body must fail at deadline");
         assert!(body_err.to_string().contains("timed out"), "{body_err}");
-        assert!(t1.elapsed() < Duration::from_millis(200));
+        assert!(
+            body_reader.pos < payload_len,
+            "body reader consumed {} of {payload_len} bytes past deadline",
+            body_reader.pos
+        );
+        assert!(t1.elapsed() < Duration::from_millis(600));
     }
 
     struct FinalByteLateReader {
