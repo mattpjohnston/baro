@@ -24,8 +24,7 @@ const EID_PEER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 
 fn temp_dir(tag: &str) -> std::io::Result<PathBuf> {
     let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir =
-        std::env::temp_dir().join(format!("baro-tui-pair-{tag}-{}-{seq}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("bp-{tag}-{}-{seq}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir)?;
     Ok(dir)

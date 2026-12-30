@@ -595,7 +595,7 @@ fn pty_58_column_peer_edits_cancels_saves_and_guards_demo() -> Result<(), Box<dy
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let sandbox = std::env::temp_dir().join(format!(
-        "baro-pty-settings-{}-{}",
+        "bps-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
