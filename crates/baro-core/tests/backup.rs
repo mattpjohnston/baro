@@ -5,12 +5,16 @@ use std::collections::BTreeSet;
 use baro_core::backup::{
     BackupError, BackupMeta, BackupSection, ConflictPolicy, CurrentSettings, EntryAction,
     EntryStatus, ExportSelection, RestoreSelection, SETTINGS_BACKUP_SCHEMA, SectionSet,
-    SettingsBackup, build_backup, plan_restore, preview_restore,
+    SettingsBackup, build_backup, is_portable, plan_restore, preview_restore,
 };
 use baro_core::hosts::{Endpoint, HostEntry, HostRegistry};
-use baro_core::preferences::{ClientPreferences, MotionStyle, TerminalColors, WindowDensity};
+use baro_core::preferences::{
+    AppearanceChoice, ClientPreferences, CursorEffect, DarkTheme, LightTheme, MotionStyle,
+    TerminalColors, WindowDensity,
+};
 use baro_core::profiles::{LensBook, LensConfig, Profile};
 use baro_core::types::{HostId, Lens};
+use proptest::prelude::*;
 
 const EID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -848,4 +852,345 @@ fn rejects_malformed_tcp_authorities_and_accepts_ipv6() {
             .map(ToString::to_string),
         Some(String::from("tcp://[::1]:47621"))
     );
+}
+
+#[derive(Debug, Clone)]
+struct GeneratedHost {
+    label: &'static str,
+    route_mask: u8,
+    tcp_port: Option<u16>,
+    icon: Option<&'static str>,
+    inactive: bool,
+}
+
+fn arb_prefs() -> impl Strategy<Value = ClientPreferences> {
+    (
+        prop::sample::select(AppearanceChoice::ALL.to_vec()),
+        prop::sample::select(LightTheme::ALL.to_vec()),
+        prop::sample::select(DarkTheme::ALL.to_vec()),
+        prop::sample::select(MotionStyle::ALL.to_vec()),
+        any::<bool>(),
+        prop::sample::select(CursorEffect::ALL.to_vec()),
+        any::<bool>(),
+        prop::sample::select(WindowDensity::ALL.to_vec()),
+        prop::sample::select(TerminalColors::ALL.to_vec()),
+    )
+        .prop_map(
+            |(
+                appearance,
+                light_theme,
+                dark_theme,
+                motion,
+                cursor_trail,
+                cursor_effect,
+                glass,
+                window_density,
+                terminal_colors,
+            )| ClientPreferences {
+                appearance,
+                light_theme,
+                dark_theme,
+                motion,
+                cursor_trail,
+                cursor_effect,
+                glass,
+                window_density,
+                terminal_colors,
+            },
+        )
+}
+
+fn arb_host(label: &'static str) -> impl Strategy<Value = Option<GeneratedHost>> {
+    prop::option::of((
+        0_u8..16_u8,
+        prop::option::of(40_000_u16..40_020_u16),
+        prop::sample::select(vec![None, Some("gpu"), Some("server")]),
+        any::<bool>(),
+    ))
+    .prop_map(move |opt| {
+        opt.map(|(route_mask, tcp_port, icon, inactive)| GeneratedHost {
+            label,
+            route_mask,
+            tcp_port,
+            icon,
+            inactive,
+        })
+    })
+}
+
+fn build_generated_hosts(
+    pair_eid: &str,
+    specs: [Option<GeneratedHost>; 3],
+) -> Result<HostRegistry, TestCaseError> {
+    let mut hosts = HostRegistry::default();
+    for spec in specs.into_iter().flatten() {
+        let parse = |uri: String| {
+            Endpoint::parse(&uri)
+                .map_err(|err| TestCaseError::fail(format!("generated endpoint: {err:?}")))
+        };
+        let mut endpoints = Vec::new();
+        if spec.route_mask & 1 != 0 {
+            endpoints.push(parse(format!("unix:///run/baro/{}.sock", spec.label))?);
+        }
+        if spec.route_mask & 2 != 0 {
+            endpoints.push(parse(format!("pair://{pair_eid}?host_id={}", spec.label))?);
+        }
+        if let Some(port) = spec.tcp_port {
+            let tcp = parse(format!("tcp://{}.example.com:{port}", spec.label))?;
+            endpoints.push(tcp.clone());
+            if spec.route_mask & 4 != 0 {
+                endpoints.push(tcp);
+            }
+        }
+        if spec.route_mask & 8 != 0 {
+            endpoints.push(parse(format!("ssh://ops@{}.example.com:2222", spec.label))?);
+        }
+        if endpoints.is_empty() {
+            endpoints.push(parse(format!("pair://{pair_eid}"))?);
+        }
+        hosts.upsert(HostEntry {
+            label: HostId::new(spec.label)
+                .map_err(|err| TestCaseError::fail(format!("generated label: {err:?}")))?,
+            endpoints,
+            icon: spec.icon.map(str::to_owned),
+        });
+        if spec.inactive {
+            hosts.mark_inactive(spec.label);
+        }
+    }
+    Ok(hosts)
+}
+
+fn arb_settings(
+    pair_eid: &'static str,
+    custom_name: &'static str,
+) -> impl Strategy<Value = Result<CurrentSettings, TestCaseError>> {
+    (
+        arb_prefs(),
+        any::<bool>(),
+        Just(vec![
+            Lens::Agents,
+            Lens::MlCompute,
+            Lens::Gaming,
+            Lens::Server,
+        ])
+        .prop_shuffle(),
+        prop::collection::vec(
+            (any::<bool>(), prop::sample::select(vec!["", "cargo", "py"])),
+            4..=4,
+        ),
+        any::<bool>(),
+        0_usize..5,
+        0_usize..5,
+        any::<bool>(),
+        arb_host("lab"),
+        arb_host("ci"),
+        arb_host("edge"),
+    )
+        .prop_map(
+            move |(
+                preferences,
+                hide_auto,
+                preset_order,
+                preset_mods,
+                include_custom,
+                peer_lab_idx,
+                legacy_lab_idx,
+                set_legacy_lab,
+                h_lab,
+                h_ci,
+                h_edge,
+            )| {
+                let mut profiles: Vec<Profile> = preset_order
+                    .into_iter()
+                    .zip(preset_mods)
+                    .map(|(base, (hidden, filter))| {
+                        let mut p = Profile::preset(base);
+                        p.hidden = hidden;
+                        filter.clone_into(&mut p.filter);
+                        p
+                    })
+                    .collect();
+                if include_custom {
+                    let mut custom = Profile::preset(Lens::General);
+                    custom_name.clone_into(&mut custom.name);
+                    custom.filter = String::from("worker");
+                    profiles.push(custom);
+                }
+                let pick_lens = |idx: usize| -> String {
+                    profiles
+                        .get(idx % profiles.len())
+                        .map_or_else(|| String::from("Development"), |p| p.name.clone())
+                };
+                let mut cfg = LensConfig {
+                    hide_auto,
+                    profiles: profiles.clone(),
+                    ..LensConfig::default()
+                };
+                cfg.peer_hosts
+                    .insert(String::from("registry:lab"), pick_lens(peer_lab_idx));
+                if set_legacy_lab {
+                    cfg.hosts
+                        .insert(String::from("lab"), pick_lens(legacy_lab_idx));
+                }
+                Ok(CurrentSettings {
+                    preferences,
+                    lenses: LensBook::try_from(cfg)
+                        .map_err(|err| TestCaseError::fail(format!("generated lenses: {err:?}")))?,
+                    hosts: build_generated_hosts(pair_eid, [h_lab, h_ci, h_edge])?,
+                })
+            },
+        )
+}
+
+fn verify_policy_restore(
+    backup: &SettingsBackup,
+    local: &CurrentSettings,
+    selection: &RestoreSelection,
+    policy: ConflictPolicy,
+) -> Result<CurrentSettings, TestCaseError> {
+    let plan = plan_restore(backup, local, selection, policy)
+        .map_err(|err| TestCaseError::fail(format!("plan failed: {err:?}")))?;
+    prop_assert!(!plan.diff.is_blocked());
+    let applied = CurrentSettings {
+        preferences: plan.preferences.unwrap_or(local.preferences),
+        lenses: plan.lenses.clone().unwrap_or_else(|| local.lenses.clone()),
+        hosts: plan.hosts.clone().unwrap_or_else(|| local.hosts.clone()),
+    };
+
+    for local_host in local.hosts.list() {
+        let expected_non_portable: Vec<&Endpoint> = local_host
+            .endpoints
+            .iter()
+            .filter(|e| !is_portable(e))
+            .collect();
+        let actual = applied.hosts.get(local_host.label.as_str());
+        prop_assert!(actual.is_some());
+        if let Some(actual) = actual {
+            let actual_non_portable: Vec<&Endpoint> = actual
+                .endpoints
+                .iter()
+                .filter(|e| !is_portable(e))
+                .collect();
+            prop_assert_eq!(actual_non_portable, expected_non_portable);
+        }
+    }
+
+    for entry in plan
+        .diff
+        .entries
+        .iter()
+        .filter(|e| e.section == BackupSection::Hosts && e.action == EntryAction::Write)
+    {
+        prop_assert!(applied.hosts.is_inactive(&entry.key));
+    }
+
+    if policy == ConflictPolicy::Skip {
+        for entry in plan
+            .diff
+            .entries
+            .iter()
+            .filter(|e| e.status == EntryStatus::Conflict)
+        {
+            prop_assert_eq!(entry.action, EntryAction::KeepLocal);
+        }
+    }
+    Ok(applied)
+}
+
+const LOCAL_EID: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn prop_backup_export_restore_preserves_trust_inactivity_and_idempotence(
+        source in arb_settings(EID, "Build farm"),
+        local in arb_settings(LOCAL_EID, "Local only"),
+    ) {
+        let (source, local) = (source?, local?);
+        let (backup, report) =
+            build_backup(&source, &ExportSelection::default(), meta()).expect("export");
+        let json = backup.to_json_pretty().expect("serialize");
+
+        // Security boundary: local sockets and pairing trust never leak into backups.
+        prop_assert!(!json.contains("unix://"));
+        prop_assert!(!json.contains("pair://"));
+        prop_assert!(!json.contains(EID));
+
+        let reparsed = SettingsBackup::from_json_str(&json).expect("reparse");
+        prop_assert_eq!(&reparsed, &backup);
+
+        for entry in backup.hosts() {
+            prop_assert!(entry.endpoints.iter().all(is_portable));
+            let unique: BTreeSet<String> =
+                entry.endpoints.iter().map(ToString::to_string).collect();
+            prop_assert_eq!(unique.len(), entry.endpoints.len());
+        }
+        for src_host in source.hosts.list() {
+            let has_portable = src_host.endpoints.iter().any(is_portable);
+            prop_assert_eq!(
+                backup.hosts().iter().any(|h| h.label == src_host.label),
+                has_portable
+            );
+            prop_assert_eq!(
+                report
+                    .omitted_hosts
+                    .iter()
+                    .any(|label| label == src_host.label.as_str()),
+                !has_portable
+            );
+        }
+
+        let selection = RestoreSelection::everything_in(&backup);
+
+        // Fail policy: blocked plans never carry partial file writes, and tally matches entries.
+        let fail_plan =
+            plan_restore(&backup, &local, &selection, ConflictPolicy::Fail).expect("fail plan");
+        let count_status = |st: EntryStatus| {
+            fail_plan
+                .diff
+                .entries
+                .iter()
+                .filter(|e| e.status == st)
+                .count()
+        };
+        prop_assert_eq!(fail_plan.diff.counts.added, count_status(EntryStatus::Added));
+        prop_assert_eq!(
+            fail_plan.diff.counts.updated,
+            count_status(EntryStatus::Updated)
+        );
+        prop_assert_eq!(
+            fail_plan.diff.counts.unchanged,
+            count_status(EntryStatus::Unchanged)
+        );
+        prop_assert_eq!(
+            fail_plan.diff.counts.conflicts,
+            count_status(EntryStatus::Conflict)
+        );
+        if fail_plan.diff.is_blocked() {
+            prop_assert!(!fail_plan.has_writes());
+        }
+
+        // Skip and Overwrite must preserve local trust routes and keep written hosts inactive.
+        let _ = verify_policy_restore(&backup, &local, &selection, ConflictPolicy::Skip)?;
+        let applied =
+            verify_policy_restore(&backup, &local, &selection, ConflictPolicy::Overwrite)?;
+
+        // Applying Overwrite makes an immediate Fail re-plan a clean zero-write no-op.
+        let again = plan_restore(&backup, &applied, &selection, ConflictPolicy::Fail)
+            .expect("idempotent replan");
+        prop_assert!(!again.diff.is_blocked());
+        prop_assert!(!again.has_writes());
+        prop_assert_eq!(again.diff.counts.conflicts, 0);
+        prop_assert_eq!(again.diff.counts.added, 0);
+        prop_assert_eq!(again.diff.counts.updated, 0);
+        prop_assert!(
+            again
+                .diff
+                .entries
+                .iter()
+                .all(|e| e.status == EntryStatus::Unchanged)
+        );
+    }
 }
