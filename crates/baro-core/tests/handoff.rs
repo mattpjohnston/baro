@@ -29,7 +29,15 @@ use proptest::prelude::*;
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn fresh_test_dir(tag: &str) -> std::io::Result<PathBuf> {
+struct HandoffTempDir(PathBuf);
+
+impl Drop for HandoffTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fresh_test_dir(tag: &str) -> std::io::Result<HandoffTempDir> {
     let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
         "baro-core-handoff-{tag}-{}-{seq}",
@@ -37,7 +45,7 @@ fn fresh_test_dir(tag: &str) -> std::io::Result<PathBuf> {
     ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir)?;
-    Ok(dir)
+    Ok(HandoffTempDir(dir))
 }
 
 #[test]
@@ -393,7 +401,7 @@ fn debug_state_validates_redaction_and_writes_atomically() -> Result<(), Box<dyn
     };
 
     let dir = fresh_test_dir("write")?;
-    let dest = dir.join("debug-state.json");
+    let dest = dir.0.join("debug-state.json");
     let written = write_debug_state_file(&dest, &snapshot)?;
     assert!(written > 50);
     let raw = fs::read_to_string(&dest)?;
@@ -404,7 +412,6 @@ fn debug_state_validates_redaction_and_writes_atomically() -> Result<(), Box<dyn
     leaking.active_host = Some(String::from("tcp://10.0.0.8:47621"));
     assert!(leaking.validate().is_err());
 
-    let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
 

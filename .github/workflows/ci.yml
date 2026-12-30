@@ -115,7 +115,7 @@ jobs:
               install.sh|install.ps1|packaging/*|scripts/package|scripts/package-notices|scripts/verify-linux-bundles|tests/test_package.py|tests/test_render_tap.py)
                 package=true
                 ;;
-              *.md|docs/*|mockup.html|LICENSE|LICENSE-*|rustfmt.toml|.githooks/*|scripts/profile-gui-*|scripts/check|test/integration/*)
+              *.md|docs/*|mockup.html|LICENSE|LICENSE-*|rustfmt.toml|.githooks/*|scripts/profile-gui-*|scripts/check|scripts/test-fast|test/integration/*)
                 ;;
               scripts/check-arch|scripts/check-arch-dup-baseline.json|scripts/test-check-arch|tests/test_check_arch.py)
                 arch=true

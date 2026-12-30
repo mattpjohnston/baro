@@ -2,7 +2,8 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::path::PathBuf;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -25,7 +26,29 @@ use baro_core::types::{
 
 static CORE_TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn fresh_core_test_dir(tag: &str) -> std::io::Result<PathBuf> {
+struct CoreTestDir(PathBuf);
+
+impl Deref for CoreTestDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for CoreTestDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for CoreTestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fresh_core_test_dir(tag: &str) -> std::io::Result<CoreTestDir> {
     let seq = CORE_TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
         "baro-core-report-{tag}-{}-{seq}",
@@ -33,7 +56,7 @@ fn fresh_core_test_dir(tag: &str) -> std::io::Result<PathBuf> {
     ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir)?;
-    Ok(dir)
+    Ok(CoreTestDir(dir))
 }
 
 fn build_adversarial_snapshots(count: usize) -> Result<Vec<SystemSnapshot>, String> {
@@ -310,7 +333,6 @@ fn strict_default_redaction_never_leaks_private_fields_and_round_trips_offline()
     let reopened = load_incident_report_file(&file_path).expect("reopen offline");
     assert_eq!(reopened, report);
     assert_eq!(reopened.to_json_pretty().expect("reopened json"), json);
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -539,7 +561,6 @@ fn task_markers_resist_malformed_inputs_and_event_floods_under_strict_bounds() {
         .load_ndjson_file(&huge_path)
         .expect_err("oversized file must fail");
     assert!(matches!(err, MarkerError::InputTooLarge { .. }));
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -634,7 +655,6 @@ fn reopen_rejects_oversized_wrong_schema_auto_upload_and_symlinks() {
             Err(ReportError::Io(_))
         ));
     }
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -871,7 +891,6 @@ fn marker_file_watcher_reloads_appends_without_double_counting_rejects() {
         1,
         "reload must replace counters cleanly instead of double-counting prior malformed lines"
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1153,7 +1172,6 @@ fn backdated_marker_flood_priority_truncation_and_unique_export_hold() {
     let (p2, _) = save_incident_report_unique_in_dir(&dir, &trunc_rep).expect("save 2");
     assert_ne!(p1, p2);
     assert!(p1.is_file() && p2.is_file());
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1285,7 +1303,6 @@ fn round3_stale_marker_file_refresh_is_disclosed_in_exported_report() {
             .iter()
             .any(|u| u.code == "task_markers_stale_source")
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1863,7 +1880,6 @@ fn round7_digitless_nanoid_k8s_endpoint_oversized_refresh_and_mid_interval_sim_w
             .iter()
             .all(|m| m.producer_redacted && m.scope_redacted && m.approved_summary.is_none())
     );
-    let _ = fs::remove_dir_all(&dir);
 
     // Continuous mid-interval simulated window (`0.5s..=5.5s`) expects 5 scheduled ticks and stays Complete.
     let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);

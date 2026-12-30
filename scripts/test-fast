@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+[[ $# == 0 ]] || { echo 'Usage: ./scripts/test-fast' >&2; exit 2; }
+
+cargo fmt --all -- --check
+cargo clippy -p baro-core --all-targets --locked -- -D warnings
+cargo test -p baro-core --locked
+python3 -B tests/test_package.py
+python3 -B tests/test_render_tap.py

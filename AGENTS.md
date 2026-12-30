@@ -22,8 +22,11 @@ Follow the [technology and target policy](PLAN.md#technology-choices-and-release
 
 ## Engineering Rules
 
-- Run `./scripts/check` before concluding any change; it is the single source of truth for the fast verification gate (`fmt`, `check-arch`, `clippy -D warnings`, `test`). Pass `./scripts/check --release` when verifying release binaries (`cargo build --release`, which CI runs on `main` pushes and `v*` tags).
-- Use `.agents/skills/verify-baro/` (via `.agents/skills/verify-baro/scripts/verify-baro`) after changes to CLI subcommands, TUI workflows, `barod` behavior, lenses, hosts, incident reports, or Linux GUI controls to drive the real built app against isolated synthetic telemetry and capture preserved evidence. Run it before you open the PR. If the change makes any of its steps wrong, update them in the same PR.
+- Verification tiers (use the narrowest tier while iterating, then run the full gate before concluding):
+  - **Focused:** `cargo test -p <crate> [--test <target>] [<filter>] --locked` (e.g. `cargo test -p baro-core --test backup --locked`).
+  - **Fast:** `./scripts/test-fast` (`fmt --check`, `baro-core` `clippy -D warnings`, `baro-core` unit/contract/property tests, and fast Python script tests `tests/test_package.py` + `tests/test_render_tap.py`).
+  - **Full gate:** `./scripts/check` (`fmt`, `check-arch`, Python arch/package/tap tests, workspace `clippy -D warnings`, workspace `cargo test`, Linux `test/integration/profile_gui_mem.py`). Pass `./scripts/check --release` for `cargo build --workspace --release --locked` (run on `main` pushes and `v*` tags). CI additionally enforces `cargo deny --all-features check`, `cargo machete`, and pinned `gitleaks` (`hygiene`).
+  - **Real app QA:** `.agents/skills/verify-baro/scripts/verify-baro` (`launch` -> `doctor` -> feature recipes in `.agents/skills/verify-baro/features/README.md` -> `cleanup`) after changes to CLI subcommands, TUI workflows, `barod` behavior, lenses, hosts, incident reports, backups, automation/diagnostics/fleet, or Linux GUI controls to drive the real built app against isolated synthetic telemetry and capture preserved evidence before opening a PR. Update its steps in the same PR when behavior changes.
 - Turn recurring bugs or regressions into types, lints, `scripts/check-arch` rules, or property/contract tests first rather than adding more prose here.
 - Production code must never panic (`unwrap`, `expect`, `panic!`, `todo!`, `dbg!`). Keep invalid states unrepresentable using validated newtypes in `baro-core`.
 - Any `#[allow(...)]`, `#![allow(...)]`, `#[expect(...)]`, or `cfg_attr` suppression inside `crates/**/*.rs` requires an adjacent `// REASON(YYYY-MM-DD): <why>` comment; `scripts/check-arch` rejects undated suppressions.
