@@ -6,6 +6,7 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -46,6 +47,428 @@ const IDLE_CWD_REFRESH_TICKS: u64 = 30;
 const DENIED_RETRY_TICKS: u64 = 60;
 const DEV_DRI_RECHECK_TICKS: u64 = 30;
 const IFACE_KIND_REVALIDATE_TICKS: u64 = 60;
+const FD_RESERVE_HEADROOM: usize = 256;
+const DEFAULT_NOFILE_SOFT_LIMIT: usize = 1024;
+const MAX_FIXED_FD_CAP: usize = 64;
+const MAX_PROC_STAT_FD_CAP: usize = 1024;
+const MAX_PROC_IO_FD_CAP: usize = 384;
+const FIXED_FD_REVALIDATE_TICKS: u64 = 60;
+const PF_KTHREAD: u64 = 0x0020_0000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FdBudget {
+    fixed: usize,
+    stat: usize,
+    io: usize,
+}
+
+impl FdBudget {
+    fn from_soft_limit(soft_limit: usize) -> Self {
+        let usable = soft_limit
+            .saturating_sub(FD_RESERVE_HEADROOM)
+            .min(soft_limit / 2);
+        if usable < 64 {
+            return Self {
+                fixed: 0,
+                stat: 0,
+                io: 0,
+            };
+        }
+        let fixed = (usable / 8).clamp(16, MAX_FIXED_FD_CAP).min(usable);
+        let proc_budget = usable.saturating_sub(fixed);
+        let stat = (proc_budget.saturating_mul(3) / 4).min(MAX_PROC_STAT_FD_CAP);
+        let io = proc_budget.saturating_sub(stat).min(MAX_PROC_IO_FD_CAP);
+        Self { fixed, stat, io }
+    }
+}
+
+fn parse_nofile_soft_limit(text: &str) -> Option<usize> {
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("Max open files") else {
+            continue;
+        };
+        if !rest.bytes().next().is_some_and(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        let token = rest.split_whitespace().next()?;
+        return if token == "unlimited" {
+            Some(usize::MAX)
+        } else {
+            token.parse::<usize>().ok()
+        };
+    }
+    None
+}
+
+fn detect_nofile_soft_limit() -> usize {
+    fs::read_to_string("/proc/self/limits")
+        .ok()
+        .as_deref()
+        .and_then(parse_nofile_soft_limit)
+        .unwrap_or(DEFAULT_NOFILE_SOFT_LIMIT)
+}
+
+fn is_fd_exhausted(err: &std::io::Error) -> bool {
+    // Linux errno values: EMFILE = 24 (per-process FD table), ENFILE = 23 (system-wide FD table).
+    matches!(err.raw_os_error(), Some(24 | 23))
+}
+
+const fn is_kthread_stat(pid: u32, parent_pid: u32, flags: u64) -> bool {
+    pid == 2 || parent_pid == 2 || (flags & PF_KTHREAD) != 0
+}
+
+#[derive(Debug)]
+struct CachedFixedFd {
+    file: File,
+    opened_tick: u64,
+}
+
+#[derive(Debug)]
+struct CachedStatFd {
+    file: File,
+    starttime: u64,
+}
+
+#[derive(Debug)]
+struct CachedIoFd {
+    file: File,
+    last_used_tick: u64,
+}
+
+#[derive(Clone, Copy)]
+struct StatScalars {
+    pid: u32,
+    state: char,
+    ppid: u32,
+    flags: u64,
+    utime: u64,
+    stime: u64,
+    starttime: u64,
+    vsize: u64,
+    rss_pages: u64,
+}
+
+impl StatScalars {
+    fn from_ref_and_save_comm(
+        parsed: crate::parsers::ProcPidStatRef<'_>,
+        comm_buf: &mut String,
+    ) -> Self {
+        comm_buf.clear();
+        comm_buf.push_str(parsed.comm);
+        Self {
+            pid: parsed.pid,
+            state: parsed.state,
+            ppid: parsed.ppid,
+            flags: parsed.flags,
+            utime: parsed.utime,
+            stime: parsed.stime,
+            starttime: parsed.starttime,
+            vsize: parsed.vsize,
+            rss_pages: parsed.rss_pages,
+        }
+    }
+
+    fn into_ref(self, comm: &str) -> crate::parsers::ProcPidStatRef<'_> {
+        crate::parsers::ProcPidStatRef {
+            pid: self.pid,
+            comm,
+            state: self.state,
+            ppid: self.ppid,
+            flags: self.flags,
+            utime: self.utime,
+            stime: self.stime,
+            starttime: self.starttime,
+            vsize: self.vsize,
+            rss_pages: self.rss_pages,
+        }
+    }
+}
+
+fn parse_stat_into_scratch(scratch: &mut ScratchBuffers) -> Option<StatScalars> {
+    let parsed = parse_proc_pid_stat_ref(&scratch.text)?;
+    Some(StatScalars::from_ref_and_save_comm(
+        parsed,
+        &mut scratch.comm,
+    ))
+}
+
+#[derive(Debug)]
+struct LinuxFdCache {
+    fixed_fds: HashMap<PathBuf, CachedFixedFd>,
+    stat_fds: HashMap<u32, CachedStatFd>,
+    io_fds: HashMap<(u32, u64), CachedIoFd>,
+    budget: FdBudget,
+    tick: u64,
+    #[cfg(test)]
+    emfile_countdown: Option<u32>,
+}
+
+impl LinuxFdCache {
+    fn new(budget: FdBudget) -> Self {
+        Self {
+            fixed_fds: HashMap::with_capacity(budget.fixed.min(32)),
+            stat_fds: HashMap::with_capacity(budget.stat.min(512)),
+            io_fds: HashMap::with_capacity(budget.io.min(256)),
+            budget,
+            tick: 0,
+            #[cfg(test)]
+            emfile_countdown: None,
+        }
+    }
+
+    fn set_tick(&mut self, tick: u64) {
+        self.tick = tick;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.fixed_fds.is_empty() && self.stat_fds.is_empty() && self.io_fds.is_empty()
+    }
+
+    fn clear_all(&mut self) {
+        self.io_fds.clear();
+        self.stat_fds.clear();
+        self.fixed_fds.clear();
+    }
+
+    fn cap_budget(&mut self, soft_limit: usize) {
+        let detected = FdBudget::from_soft_limit(soft_limit);
+        self.budget.fixed = (self.budget.fixed / 2).min(detected.fixed);
+        self.budget.stat = (self.budget.stat / 2).min(detected.stat);
+        self.budget.io = (self.budget.io / 2).min(detected.io);
+    }
+
+    #[cfg(test)]
+    fn shed_with_soft_limit(&mut self, soft_limit: usize) {
+        self.clear_all();
+        self.cap_budget(soft_limit);
+    }
+
+    fn shed_on_exhaustion_with(&mut self, detect_limit: impl FnOnce() -> usize) {
+        // Clear cached FDs BEFORE reading `/proc/self/limits` so that probe cannot hit EMFILE.
+        self.clear_all();
+        let soft_limit = detect_limit();
+        self.cap_budget(soft_limit);
+    }
+
+    fn shed_on_exhaustion(&mut self) {
+        self.shed_on_exhaustion_with(detect_nofile_soft_limit);
+    }
+
+    #[cfg(test)]
+    fn take_injected_emfile(&mut self) -> bool {
+        match self.emfile_countdown {
+            Some(0) => {
+                self.emfile_countdown = None;
+                true
+            }
+            Some(n) => {
+                self.emfile_countdown = Some(n - 1);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn retry_with_shed<T>(
+        &mut self,
+        mut op: impl FnMut() -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        #[cfg(test)]
+        let first = if self.take_injected_emfile() {
+            Err(std::io::Error::from_raw_os_error(24))
+        } else {
+            op()
+        };
+        #[cfg(not(test))]
+        let first = op();
+        match first {
+            Ok(val) => Ok(val),
+            Err(err) if is_fd_exhausted(&err) && !self.is_empty() => {
+                self.shed_on_exhaustion();
+                op()
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn open_with_shed(&mut self, path: &Path) -> std::io::Result<File> {
+        self.retry_with_shed(|| File::open(path))
+    }
+
+    fn read_dir_with_shed(&mut self, path: &Path) -> std::io::Result<fs::ReadDir> {
+        self.retry_with_shed(|| fs::read_dir(path))
+    }
+
+    fn read_uncached_small_str<'a>(
+        &mut self,
+        path: &Path,
+        scratch: &'a mut ScratchBuffers,
+    ) -> std::io::Result<&'a str> {
+        let file = self.open_with_shed(path)?;
+        scratch.fill_small_str_at_zero(&file)?;
+        Ok(scratch.text())
+    }
+
+    fn read_uncached_to_bytes<'a>(
+        &mut self,
+        path: &Path,
+        scratch: &'a mut ScratchBuffers,
+    ) -> std::io::Result<&'a [u8]> {
+        let mut file = self.open_with_shed(path)?;
+        scratch.read_file_to_bytes(&mut file)
+    }
+
+    fn read_fixed_with<'a>(
+        &mut self,
+        path: &Path,
+        scratch: &'a mut ScratchBuffers,
+        reader: impl Fn(&mut ScratchBuffers, &File) -> std::io::Result<()>,
+    ) -> std::io::Result<&'a str> {
+        let hit = if let Some(entry) = self.fixed_fds.get(path) {
+            self.tick.saturating_sub(entry.opened_tick) < FIXED_FD_REVALIDATE_TICKS
+                && reader(scratch, &entry.file).is_ok()
+        } else {
+            false
+        };
+        if hit {
+            return Ok(scratch.text());
+        }
+        let _ = self.fixed_fds.remove(path);
+        let file = self.open_with_shed(path)?;
+        reader(scratch, &file)?;
+        if self.fixed_fds.len() < self.budget.fixed {
+            let _ = self.fixed_fds.insert(
+                path.to_path_buf(),
+                CachedFixedFd {
+                    file,
+                    opened_tick: self.tick,
+                },
+            );
+        }
+        Ok(scratch.text())
+    }
+
+    fn read_fixed_small_str<'a>(
+        &mut self,
+        path: &Path,
+        scratch: &'a mut ScratchBuffers,
+    ) -> std::io::Result<&'a str> {
+        self.read_fixed_with(path, scratch, ScratchBuffers::fill_small_str_at_zero)
+    }
+
+    fn read_fixed_to_string<'a>(
+        &mut self,
+        path: &Path,
+        scratch: &'a mut ScratchBuffers,
+    ) -> std::io::Result<&'a str> {
+        self.read_fixed_with(path, scratch, ScratchBuffers::fill_to_string_at_zero)
+    }
+
+    fn read_proc_stat<'a>(
+        &mut self,
+        pid_raw: u32,
+        stat_path: &Path,
+        scratch: &'a mut ScratchBuffers,
+    ) -> Option<crate::parsers::ProcPidStatRef<'a>> {
+        let hit_scalars = if let Some(cached) = self.stat_fds.get(&pid_raw) {
+            scratch
+                .fill_small_str_at_zero(&cached.file)
+                .ok()
+                .and_then(|()| parse_stat_into_scratch(scratch))
+                .filter(|parsed| parsed.pid == pid_raw && parsed.starttime == cached.starttime)
+        } else {
+            None
+        };
+        if let Some(scalars) = hit_scalars {
+            return Some(scalars.into_ref(&scratch.comm));
+        }
+        if let Some(old) = self.stat_fds.remove(&pid_raw) {
+            // Exited or reused PIDs pin dead inodes; drop any io FD from the prior instance too.
+            let _ = self.io_fds.remove(&(pid_raw, old.starttime));
+        }
+
+        let file = self.open_with_shed(stat_path).ok()?;
+        scratch.fill_small_str_at_zero(&file).ok()?;
+        let scalars = parse_stat_into_scratch(scratch)?;
+        let is_kthread = is_kthread_stat(scalars.pid, scalars.ppid, scalars.flags);
+        // Pin live PIDs instead of LRU-evicting during sequential /proc scans.
+        if !is_kthread
+            && scalars.vsize > 0
+            && scalars.pid == pid_raw
+            && self.stat_fds.len() < self.budget.stat
+        {
+            let _ = self.stat_fds.insert(
+                pid_raw,
+                CachedStatFd {
+                    file,
+                    starttime: scalars.starttime,
+                },
+            );
+        }
+        Some(scalars.into_ref(&scratch.comm))
+    }
+
+    fn read_proc_io<'a>(
+        &mut self,
+        key: (u32, u64),
+        io_path: &Path,
+        is_active: bool,
+        tick_counter: u64,
+        scratch: &'a mut ScratchBuffers,
+    ) -> std::io::Result<&'a str> {
+        let hit = if let Some(cached) = self.io_fds.get_mut(&key) {
+            if scratch.fill_small_str_at_zero(&cached.file).is_ok() {
+                cached.last_used_tick = tick_counter;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if hit {
+            return Ok(scratch.text());
+        }
+        let _ = self.io_fds.remove(&key);
+        let file = self.open_with_shed(io_path)?;
+        scratch.fill_small_str_at_zero(&file)?;
+        if self.budget.io > 0 {
+            if self.io_fds.len() < self.budget.io {
+                let _ = self.io_fds.insert(
+                    key,
+                    CachedIoFd {
+                        file,
+                        last_used_tick: tick_counter,
+                    },
+                );
+            } else if is_active {
+                let evict_key = self
+                    .io_fds
+                    .iter()
+                    .filter(|(_, entry)| tick_counter.saturating_sub(entry.last_used_tick) >= 2)
+                    .min_by_key(|(_, entry)| entry.last_used_tick)
+                    .map(|(k, _)| *k);
+                if let Some(old_key) = evict_key {
+                    let _ = self.io_fds.remove(&old_key);
+                    let _ = self.io_fds.insert(
+                        key,
+                        CachedIoFd {
+                            file,
+                            last_used_tick: tick_counter,
+                        },
+                    );
+                }
+            }
+        }
+        Ok(scratch.text())
+    }
+
+    fn retain_live(&mut self, live_keys: &HashSet<(u32, u64)>) {
+        self.stat_fds
+            .retain(|pid, entry| live_keys.contains(&(*pid, entry.starttime)));
+        self.io_fds.retain(|key, _| live_keys.contains(key));
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CachedIfaceKind {
@@ -175,8 +598,9 @@ struct CachedProcMeta {
 
 struct ScratchBuffers {
     text: String,
+    comm: String,
     bytes: Vec<u8>,
-    small_buf: [u8; 4096],
+    small_buf: [u8; 8192],
 }
 
 impl std::fmt::Debug for ScratchBuffers {
@@ -185,52 +609,87 @@ impl std::fmt::Debug for ScratchBuffers {
     }
 }
 
+fn read_at_retry(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    loop {
+        match file.read_at(buf, offset) {
+            Ok(count) => return Ok(count),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn set_text_from_bytes(text: &mut String, bytes: &[u8]) {
+    text.clear();
+    match std::str::from_utf8(bytes) {
+        Ok(valid) => text.push_str(valid),
+        Err(_) => text.push_str(&String::from_utf8_lossy(bytes)),
+    }
+}
+
 impl ScratchBuffers {
     fn new() -> Self {
         Self {
             text: String::with_capacity(8192),
+            comm: String::with_capacity(32),
             bytes: Vec::with_capacity(8192),
-            small_buf: [0; 4096],
+            small_buf: [0; 8192],
         }
     }
 
-    fn read_to_string(&mut self, path: &Path) -> std::io::Result<&str> {
-        self.text.clear();
-        let mut file = File::open(path)?;
-        let _ = file.read_to_string(&mut self.text)?;
-        Ok(&self.text)
+    fn text(&self) -> &str {
+        &self.text
     }
 
-    /// Single-`read(2)` fast path for small procfs/sysfs records (`< 4 KiB`), falling back to EOF.
-    fn read_small_str(&mut self, path: &Path) -> std::io::Result<&str> {
+    /// Single-`pread64` fast path for small procfs/sysfs records (`< 8 KiB`), continuing by offset to EOF.
+    fn fill_small_str_at_zero(&mut self, file: &File) -> std::io::Result<()> {
         self.text.clear();
-        let mut file = File::open(path)?;
-        let n = loop {
-            match file.read(&mut self.small_buf) {
-                Ok(count) => break count,
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(err) => return Err(err),
+        let n = read_at_retry(file, &mut self.small_buf, 0)?;
+        if n < self.small_buf.len() {
+            if let Some(slice) = self.small_buf.get(..n) {
+                set_text_from_bytes(&mut self.text, slice);
             }
-        };
-        if n < self.small_buf.len()
-            && let Some(slice) = self.small_buf.get(..n)
-            && let Ok(text) = std::str::from_utf8(slice)
-        {
-            self.text.push_str(text);
-            return Ok(&self.text);
+            return Ok(());
         }
+        // `pread64` never advances `f_pos`, so overflow reads must track `offset` explicitly.
         self.bytes.clear();
-        if let Some(head) = self.small_buf.get(..n) {
-            self.bytes.extend_from_slice(head);
+        self.bytes.extend_from_slice(&self.small_buf);
+        let mut offset = n as u64;
+        loop {
+            let more = read_at_retry(file, &mut self.small_buf, offset)?;
+            if more == 0 {
+                break;
+            }
+            if let Some(slice) = self.small_buf.get(..more) {
+                self.bytes.extend_from_slice(slice);
+            }
+            offset = offset.saturating_add(more as u64);
         }
-        let _ = file.read_to_end(&mut self.bytes)?;
-        self.text.push_str(&String::from_utf8_lossy(&self.bytes));
-        Ok(&self.text)
+        set_text_from_bytes(&mut self.text, &self.bytes);
+        Ok(())
     }
 
-    fn read_to_bytes(&mut self, path: &Path) -> std::io::Result<&[u8]> {
+    /// Reads a multi-line procfs `seq_file` from offset 0 until EOF (`seq_read_iter` may short-read).
+    fn fill_to_string_at_zero(&mut self, file: &File) -> std::io::Result<()> {
+        self.text.clear();
         self.bytes.clear();
-        let mut file = File::open(path)?;
+        let mut offset = 0_u64;
+        loop {
+            let n = read_at_retry(file, &mut self.small_buf, offset)?;
+            if n == 0 {
+                break;
+            }
+            if let Some(slice) = self.small_buf.get(..n) {
+                self.bytes.extend_from_slice(slice);
+            }
+            offset = offset.saturating_add(n as u64);
+        }
+        set_text_from_bytes(&mut self.text, &self.bytes);
+        Ok(())
+    }
+
+    fn read_file_to_bytes(&mut self, file: &mut File) -> std::io::Result<&[u8]> {
+        self.bytes.clear();
         let _ = file.read_to_end(&mut self.bytes)?;
         Ok(&self.bytes)
     }
@@ -260,6 +719,7 @@ pub struct LinuxCollector {
     nvml: Option<nvml_wrapper::Nvml>,
     host_info_cache: Option<(HostId, String, String)>,
     counter_outcomes: LinuxCounterOutcomes,
+    fd_cache: LinuxFdCache,
     scratch: ScratchBuffers,
 }
 
@@ -311,11 +771,11 @@ struct SystemPsi {
     io_err: Option<crate::LinuxProbeOutcome>,
 }
 
-fn read_system_psi(scratch: &mut ScratchBuffers) -> SystemPsi {
-    let (cpu, cpu_err) = read_psi_file(scratch, Path::new("/proc/pressure/cpu"));
-    let (irq, irq_err) = read_psi_file(scratch, Path::new("/proc/pressure/irq"));
-    let (memory, memory_err) = read_psi_file(scratch, Path::new("/proc/pressure/memory"));
-    let (io, io_err) = read_psi_file(scratch, Path::new("/proc/pressure/io"));
+fn read_system_psi(fd_cache: &mut LinuxFdCache, scratch: &mut ScratchBuffers) -> SystemPsi {
+    let (cpu, cpu_err) = read_psi_file(fd_cache, scratch, Path::new("/proc/pressure/cpu"));
+    let (irq, irq_err) = read_psi_file(fd_cache, scratch, Path::new("/proc/pressure/irq"));
+    let (memory, memory_err) = read_psi_file(fd_cache, scratch, Path::new("/proc/pressure/memory"));
+    let (io, io_err) = read_psi_file(fd_cache, scratch, Path::new("/proc/pressure/io"));
     SystemPsi {
         cpu,
         cpu_err,
@@ -331,8 +791,8 @@ fn read_system_psi(scratch: &mut ScratchBuffers) -> SystemPsi {
 impl LinuxCollector {
     fn collect_network(&mut self, start: Instant) -> NetworkMetrics {
         let net_ifaces = self
-            .scratch
-            .read_to_string(Path::new("/proc/net/dev"))
+            .fd_cache
+            .read_fixed_to_string(Path::new("/proc/net/dev"), &mut self.scratch)
             .map_or_default(parse_net_dev);
         let (mut network, next_net) = compute_net_deltas(
             self.prev_net.as_ref(),
@@ -365,6 +825,7 @@ impl LinuxCollector {
         let cpu_temp_path = discover_cpu_temp_path();
         let rapl_energy_path = discover_rapl_path();
         let page_size_bytes = detect_page_size();
+        let fd_cache = LinuxFdCache::new(FdBudget::from_soft_limit(detect_nofile_soft_limit()));
 
         Self {
             prev_cpu: None,
@@ -389,6 +850,7 @@ impl LinuxCollector {
             nvml,
             host_info_cache: None,
             counter_outcomes: LinuxCounterOutcomes::default(),
+            fd_cache,
             scratch: ScratchBuffers::new(),
         }
     }
@@ -418,7 +880,7 @@ impl LinuxCollector {
             self.counter_outcomes.cpu_power = None;
             return None;
         };
-        let text = match self.scratch.read_small_str(path) {
+        let text = match self.fd_cache.read_fixed_small_str(path, &mut self.scratch) {
             Ok(text) => {
                 self.counter_outcomes.cpu_power = None;
                 text
@@ -449,71 +911,21 @@ impl Default for LinuxCollector {
     }
 }
 
-impl Collector for LinuxCollector {
-    fn collect(&mut self) -> Result<SystemSnapshot, CollectError> {
-        let start = Instant::now();
-        self.tick_counter = self.tick_counter.saturating_add(1);
-        let timestamp_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64);
-
-        let stat_text = self
-            .scratch
-            .read_to_string(Path::new("/proc/stat"))
-            .map_err(|e| CollectError::Io(e.to_string()))?;
-        let cpu_raw = parse_proc_stat(stat_text)
-            .ok_or_else(|| CollectError::Parse(String::from("missing aggregate cpu line")))?;
-
-        let mem_text = self
-            .scratch
-            .read_to_string(Path::new("/proc/meminfo"))
-            .map_err(|e| CollectError::Io(e.to_string()))?;
-        let mem_raw = parse_meminfo(mem_text)
-            .ok_or_else(|| CollectError::Parse(String::from("missing MemTotal in meminfo")))?;
-
-        let uptime_secs = self
-            .scratch
-            .read_small_str(Path::new("/proc/uptime"))
-            .ok()
-            .and_then(parse_uptime_secs)
-            .unwrap_or(0);
-
-        let (total_pct, per_core_pct) = compute_cpu_deltas(self.prev_cpu.as_ref(), &cpu_raw);
-        let total_cpu_delta = self
-            .prev_total_ticks
-            .map(|prev| cpu_raw.aggregate.total.saturating_sub(prev));
-        let cpu_cores = cpu_raw.per_core.len().max(1);
-
-        let psi = read_system_psi(&mut self.scratch);
-        self.counter_outcomes.cpu_psi = psi.cpu_err;
-        self.counter_outcomes.irq_psi = psi.irq_err;
-        self.counter_outcomes.mem_psi = psi.memory_err;
-        self.counter_outcomes.io_psi = psi.io_err;
-
-        let disk_devices = self
-            .scratch
-            .read_to_string(Path::new("/proc/diskstats"))
-            .map_or_default(parse_diskstats);
-        let (storage, next_disks) =
-            compute_disk_deltas(self.prev_disks.as_ref(), &disk_devices, psi.io, start);
-
-        let network = self.collect_network(start);
-
-        let memory = build_memory_metrics(mem_raw, psi.memory);
-        let gpu_collect = self.collect_gpus();
-
-        let cpu_temp_c = self
-            .cpu_temp_path
-            .as_ref()
-            .and_then(|p| read_hwmon_temp_millic(&mut self.scratch, p));
-        let cpu_power_w = self.read_cpu_power(start);
-
+impl LinuxCollector {
+    fn collect_process_list(
+        &mut self,
+        gpu_collect: &GpuCollectResult,
+        total_cpu_delta: Option<u64>,
+        cpu_cores: usize,
+        start: Instant,
+    ) -> Vec<ProcessSample> {
         let (processes, vram_growth_deferred) = collect_processes(&mut ProcessCollectCtx {
             prev_ticks: &mut self.prev_proc_ticks,
             prev_io: &mut self.prev_proc_io,
             meta_cache: &mut self.proc_meta,
             known_kthreads: &mut self.known_kthreads,
             nvml_proc_vram: &gpu_collect.nvml_proc_vram,
+            fd_cache: &mut self.fd_cache,
             scratch: &mut self.scratch,
             total_cpu_delta,
             cpu_cores,
@@ -527,6 +939,71 @@ impl Collector for LinuxCollector {
             self.drm_vram_growth
                 .finish_tick(vram_used, self.tick_counter, vram_growth_deferred);
         }
+        processes
+    }
+}
+
+impl Collector for LinuxCollector {
+    fn collect(&mut self) -> Result<SystemSnapshot, CollectError> {
+        let start = Instant::now();
+        self.tick_counter = self.tick_counter.saturating_add(1);
+        self.fd_cache.set_tick(self.tick_counter);
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+
+        let stat_text = self
+            .fd_cache
+            .read_fixed_to_string(Path::new("/proc/stat"), &mut self.scratch)
+            .map_err(|e| CollectError::Io(e.to_string()))?;
+        let cpu_raw = parse_proc_stat(stat_text)
+            .ok_or_else(|| CollectError::Parse(String::from("missing aggregate cpu line")))?;
+
+        let mem_text = self
+            .fd_cache
+            .read_fixed_to_string(Path::new("/proc/meminfo"), &mut self.scratch)
+            .map_err(|e| CollectError::Io(e.to_string()))?;
+        let mem_raw = parse_meminfo(mem_text)
+            .ok_or_else(|| CollectError::Parse(String::from("missing MemTotal in meminfo")))?;
+
+        let uptime_secs = self
+            .fd_cache
+            .read_fixed_small_str(Path::new("/proc/uptime"), &mut self.scratch)
+            .ok()
+            .and_then(parse_uptime_secs)
+            .unwrap_or(0);
+
+        let (total_pct, per_core_pct) = compute_cpu_deltas(self.prev_cpu.as_ref(), &cpu_raw);
+        let total_cpu_delta = self
+            .prev_total_ticks
+            .map(|prev| cpu_raw.aggregate.total.saturating_sub(prev));
+        let cpu_cores = cpu_raw.per_core.len().max(1);
+
+        let psi = read_system_psi(&mut self.fd_cache, &mut self.scratch);
+        self.counter_outcomes.cpu_psi = psi.cpu_err;
+        self.counter_outcomes.irq_psi = psi.irq_err;
+        self.counter_outcomes.mem_psi = psi.memory_err;
+        self.counter_outcomes.io_psi = psi.io_err;
+
+        let disk_devices = self
+            .fd_cache
+            .read_fixed_to_string(Path::new("/proc/diskstats"), &mut self.scratch)
+            .map_or_default(parse_diskstats);
+        let (storage, next_disks) =
+            compute_disk_deltas(self.prev_disks.as_ref(), &disk_devices, psi.io, start);
+
+        let network = self.collect_network(start);
+
+        let memory = build_memory_metrics(mem_raw, psi.memory);
+        let gpu_collect = self.collect_gpus();
+
+        let cpu_temp_c = self
+            .cpu_temp_path
+            .as_ref()
+            .and_then(|p| read_hwmon_temp_millic(&mut self.fd_cache, &mut self.scratch, p));
+        let cpu_power_w = self.read_cpu_power(start);
+
+        let processes = self.collect_process_list(&gpu_collect, total_cpu_delta, cpu_cores, start);
 
         self.prev_total_ticks = Some(cpu_raw.aggregate.total);
         self.prev_cpu = Some(cpu_raw.clone());
@@ -591,7 +1068,7 @@ impl LinuxCollector {
             discover_drm_cards,
         );
 
-        let mut gpus = read_amd_gpus(&self.drm_cards, &mut self.scratch);
+        let mut gpus = read_amd_gpus(&self.drm_cards, &mut self.fd_cache, &mut self.scratch);
         let (drm_vram_used, drm_vram_growth_epoch) = if self.drm_cards.is_empty() {
             self.drm_vram_growth.reset();
             (None, None)
@@ -646,10 +1123,11 @@ fn refresh_drm_discovery<T>(
 }
 
 fn read_psi_file(
+    fd_cache: &mut LinuxFdCache,
     scratch: &mut ScratchBuffers,
     path: &Path,
 ) -> (Option<PsiMetric>, Option<crate::LinuxProbeOutcome>) {
-    match scratch.read_small_str(path) {
+    match fd_cache.read_fixed_small_str(path, scratch) {
         Ok(text) => (parse_psi(text), None),
         Err(err) => (None, Some(crate::classify_io_error_kind(err.kind()))),
     }
@@ -996,8 +1474,12 @@ fn discover_rapl_path() -> Option<PathBuf> {
     fs::read_to_string(&candidate).ok().map(|_| candidate)
 }
 
-fn read_hwmon_temp_millic(scratch: &mut ScratchBuffers, path: &Path) -> Option<Celsius> {
-    let raw = scratch.read_small_str(path).ok()?;
+fn read_hwmon_temp_millic(
+    fd_cache: &mut LinuxFdCache,
+    scratch: &mut ScratchBuffers,
+    path: &Path,
+) -> Option<Celsius> {
+    let raw = fd_cache.read_fixed_small_str(path, scratch).ok()?;
     let millic = raw.trim().parse::<f32>().ok()?;
     Celsius::new(millic / 1000.0)
 }
@@ -1102,18 +1584,22 @@ fn discover_hwmon_sensor_paths(
     (edge, junction, power_path, fan_rpm_path)
 }
 
-fn read_amd_gpus(cards: &[DrmCardInfo], scratch: &mut ScratchBuffers) -> Vec<GpuMetrics> {
+fn read_amd_gpus(
+    cards: &[DrmCardInfo],
+    fd_cache: &mut LinuxFdCache,
+    scratch: &mut ScratchBuffers,
+) -> Vec<GpuMetrics> {
     let mut gpus = Vec::with_capacity(cards.len());
 
     for (seq_idx, card) in cards.iter().enumerate() {
-        let busy_pct = scratch
-            .read_small_str(&card.busy_path)
+        let busy_pct = fd_cache
+            .read_fixed_small_str(&card.busy_path, scratch)
             .ok()
             .and_then(|s| s.trim().parse::<f32>().ok())
             .map_or(Percent::ZERO, Percent::new);
 
-        let vram_used = scratch
-            .read_small_str(&card.vram_used_path)
+        let vram_used = fd_cache
+            .read_fixed_small_str(&card.vram_used_path, scratch)
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
             .unwrap_or(0);
@@ -1122,21 +1608,21 @@ fn read_amd_gpus(cards: &[DrmCardInfo], scratch: &mut ScratchBuffers) -> Vec<Gpu
         let temp_c = card
             .edge_temp_path
             .as_deref()
-            .and_then(|p| read_hwmon_temp_millic(scratch, p));
+            .and_then(|p| read_hwmon_temp_millic(fd_cache, scratch, p));
         let junction_temp_c = card
             .junction_temp_path
             .as_deref()
-            .and_then(|p| read_hwmon_temp_millic(scratch, p));
+            .and_then(|p| read_hwmon_temp_millic(fd_cache, scratch, p));
         let power_w = card
             .power_path
             .as_deref()
-            .and_then(|p| scratch.read_small_str(p).ok())
+            .and_then(|p| fd_cache.read_fixed_small_str(p, scratch).ok())
             .and_then(|s| s.trim().parse::<f32>().ok())
             .map(|uw| Watts::new(uw / 1_000_000.0));
         let fan_rpm = card
             .fan_rpm_path
             .as_deref()
-            .and_then(|p| scratch.read_small_str(p).ok())
+            .and_then(|p| fd_cache.read_fixed_small_str(p, scratch).ok())
             .and_then(|s| s.trim().parse::<u32>().ok());
 
         let throttled = junction_temp_c.is_some_and(|t| t.value() >= 105.0);
@@ -1269,6 +1755,7 @@ struct ProcessCollectCtx<'a> {
     meta_cache: &'a mut HashMap<(u32, u64), CachedProcMeta>,
     known_kthreads: &'a mut HashSet<u32>,
     nvml_proc_vram: &'a HashMap<u32, u64>,
+    fd_cache: &'a mut LinuxFdCache,
     scratch: &'a mut ScratchBuffers,
     total_cpu_delta: Option<u64>,
     cpu_cores: usize,
@@ -1286,7 +1773,7 @@ struct ProcTickState {
 }
 
 fn collect_processes(ctx: &mut ProcessCollectCtx<'_>) -> (Vec<ProcessSample>, bool) {
-    let Ok(entries) = fs::read_dir("/proc") else {
+    let Ok(entries) = ctx.fd_cache.read_dir_with_shed(Path::new("/proc")) else {
         return (Vec::new(), false);
     };
 
@@ -1331,6 +1818,7 @@ fn collect_processes(ctx: &mut ProcessCollectCtx<'_>) -> (Vec<ProcessSample>, bo
     ctx.prev_io.retain(|k, _| out.live_keys.contains(k));
     ctx.meta_cache.retain(|k, _| out.live_keys.contains(k));
     ctx.known_kthreads.retain(|k| out.seen_kthreads.contains(k));
+    ctx.fd_cache.retain_live(&out.live_keys);
     (samples, out.vram_growth_deferred)
 }
 
@@ -1341,14 +1829,12 @@ fn collect_single_process(
     pid_raw: u32,
     out: &mut ProcTickState,
 ) -> Option<ProcessSample> {
-    const PF_KTHREAD: u64 = 0x0020_0000;
-
     proc_dir.push("stat");
-    let stat_res = ctx.scratch.read_small_str(proc_dir);
+    let stat_opt = ctx.fd_cache.read_proc_stat(pid_raw, proc_dir, ctx.scratch);
     let _ = proc_dir.pop();
-    let stat = parse_proc_pid_stat_ref(stat_res.ok()?)?;
+    let stat = stat_opt?;
 
-    let is_kthread = stat.pid == 2 || stat.ppid == 2 || (stat.flags & PF_KTHREAD) != 0;
+    let is_kthread = is_kthread_stat(stat.pid, stat.ppid, stat.flags);
     if is_kthread {
         let _ = ctx.known_kthreads.insert(pid_raw);
         let _ = out.seen_kthreads.insert(pid_raw);
@@ -1393,11 +1879,13 @@ fn collect_single_process(
             drm_vram_growth_epoch: ctx.drm_vram_growth_epoch,
             can_have_dri: ctx.can_have_dri,
         },
+        ctx.fd_cache,
         ctx.scratch,
     );
     out.vram_growth_deferred |= vram_deferred;
     let mut io_sample = ProcIoSample {
         prev_io: ctx.prev_io,
+        fd_cache: ctx.fd_cache,
         scratch: ctx.scratch,
         now: ctx.now,
         tick_counter: ctx.tick_counter,
@@ -1411,13 +1899,15 @@ fn collect_single_process(
         stat_state,
     );
 
-    let (mut vram, stale_fds) = read_proc_drm_vram(proc_dir, &mut meta.dri_fds, ctx.scratch);
+    let (mut vram, stale_fds) =
+        read_proc_drm_vram(proc_dir, &mut meta.dri_fds, ctx.fd_cache, ctx.scratch);
     if stale_fds && ctx.can_have_dri && !meta.denied.is_fd() {
-        let (rescanned, denied) = scan_dri_fds(proc_dir, ctx.scratch);
+        let (rescanned, denied) = scan_dri_fds(proc_dir, ctx.fd_cache, ctx.scratch);
         meta.dri_fds = rescanned;
         meta.denied.set_fd(denied);
         meta.last_fd_scan_tick = ctx.tick_counter;
-        let (refreshed_vram, _) = read_proc_drm_vram(proc_dir, &mut meta.dri_fds, ctx.scratch);
+        let (refreshed_vram, _) =
+            read_proc_drm_vram(proc_dir, &mut meta.dri_fds, ctx.fd_cache, ctx.scratch);
         vram = refreshed_vram;
     }
     if let Some(&nvml_vram) = ctx.nvml_proc_vram.get(&pid_raw) {
@@ -1440,6 +1930,7 @@ fn collect_single_process(
 
 struct ProcIoSample<'a> {
     prev_io: &'a mut HashMap<(u32, u64), (u64, Instant)>,
+    fd_cache: &'a mut LinuxFdCache,
     scratch: &'a mut ScratchBuffers,
     now: Instant,
     tick_counter: u64,
@@ -1456,11 +1947,12 @@ fn sample_proc_io(
     if meta.denied.is_io() {
         return 0;
     }
+    let is_active = is_active_or_new || meta.last_io_bps > 0 || stat_state == 'D';
     let staggered = (io.tick_counter.saturating_add(u64::from(key.0))) % IDLE_IO_STAGGER_TICKS == 0;
-    if !is_active_or_new && meta.last_io_bps == 0 && stat_state != 'D' && !staggered {
+    if !is_active && !staggered {
         return 0;
     }
-    match collect_proc_io_rate(proc_dir, key, io.prev_io, io.scratch, io.now) {
+    match collect_proc_io_rate(io, proc_dir, key, is_active) {
         Ok(rate) => {
             meta.last_io_bps = rate;
             rate
@@ -1476,14 +1968,15 @@ fn sample_proc_io(
 }
 
 fn collect_proc_io_rate(
+    io: &mut ProcIoSample<'_>,
     proc_dir: &mut PathBuf,
     key: (u32, u64),
-    prev_io: &mut HashMap<(u32, u64), (u64, Instant)>,
-    scratch: &mut ScratchBuffers,
-    now: Instant,
+    is_active: bool,
 ) -> Result<u64, bool> {
     proc_dir.push("io");
-    let io_res = scratch.read_small_str(proc_dir);
+    let io_res = io
+        .fd_cache
+        .read_proc_io(key, proc_dir, is_active, io.tick_counter, io.scratch);
     let _ = proc_dir.pop();
     let io_text = match io_res {
         Ok(text) => text,
@@ -1493,10 +1986,10 @@ fn collect_proc_io_rate(
         return Ok(0);
     };
     let total_b = read_b.saturating_add(write_b);
-    let prev_sample = prev_io.insert(key, (total_b, now));
+    let prev_sample = io.prev_io.insert(key, (total_b, io.now));
 
     if let Some((prev_b, prev_at)) = prev_sample {
-        let dt = now.duration_since(prev_at).as_secs_f64();
+        let dt = io.now.duration_since(prev_at).as_secs_f64();
         if dt > 0.001 {
             return Ok((total_b.saturating_sub(prev_b) as f64 / dt) as u64);
         }
@@ -1578,6 +2071,7 @@ fn get_or_refresh_meta<'a>(
     proc_dir: &mut PathBuf,
     fresh_name: Option<Arc<str>>,
     refresh: MetaRefreshCtx,
+    fd_cache: &mut LinuxFdCache,
     scratch: &mut ScratchBuffers,
 ) -> (&'a mut CachedProcMeta, bool) {
     match cache.entry(key) {
@@ -1591,6 +2085,7 @@ fn get_or_refresh_meta<'a>(
                     refresh.tick_counter,
                     refresh.can_have_dri,
                     refresh.drm_vram_growth_epoch.unwrap_or(0),
+                    fd_cache,
                     scratch,
                 );
                 return (entry, false);
@@ -1598,7 +2093,7 @@ fn get_or_refresh_meta<'a>(
             let mut deferred = false;
             match decide_dri_fd_rescan(entry, key.0, refresh) {
                 DriScanDecision::Scan => {
-                    let (dri_fds, fd_denied) = scan_dri_fds(proc_dir, scratch);
+                    let (dri_fds, fd_denied) = scan_dri_fds(proc_dir, fd_cache, scratch);
                     entry.dri_fds = dri_fds;
                     entry.denied.set_fd(fd_denied);
                     entry.last_fd_scan_tick = refresh.tick_counter;
@@ -1645,6 +2140,7 @@ fn get_or_refresh_meta<'a>(
                     refresh.tick_counter,
                     refresh.can_have_dri,
                     refresh.drm_vram_growth_epoch.unwrap_or(0),
+                    fd_cache,
                     scratch,
                 )),
                 false,
@@ -1659,25 +2155,28 @@ fn read_fresh_proc_meta(
     tick_counter: u64,
     can_have_dri: bool,
     vram_growth_epoch: u64,
+    fd_cache: &mut LinuxFdCache,
     scratch: &mut ScratchBuffers,
 ) -> CachedProcMeta {
     proc_dir.push("cmdline");
-    let cmdline: Arc<str> = scratch.read_to_bytes(proc_dir).map_or_else(
-        |_| Arc::clone(&name),
-        |bytes| {
-            let text = bytes
-                .split(|b| *b == 0)
-                .filter(|part| !part.is_empty())
-                .map(|part| String::from_utf8_lossy(part).into_owned())
-                .collect::<Vec<_>>()
-                .join(" ");
-            if text.is_empty() {
-                Arc::clone(&name)
-            } else {
-                Arc::from(text)
-            }
-        },
-    );
+    let cmdline: Arc<str> = fd_cache
+        .read_uncached_to_bytes(proc_dir, scratch)
+        .map_or_else(
+            |_| Arc::clone(&name),
+            |bytes| {
+                let text = bytes
+                    .split(|b| *b == 0)
+                    .filter(|part| !part.is_empty())
+                    .map(|part| String::from_utf8_lossy(part).into_owned())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if text.is_empty() {
+                    Arc::clone(&name)
+                } else {
+                    Arc::from(text)
+                }
+            },
+        );
     let _ = proc_dir.pop();
 
     proc_dir.push("cwd");
@@ -1688,15 +2187,15 @@ fn read_fresh_proc_meta(
     let _ = proc_dir.pop();
 
     proc_dir.push("environ");
-    let session_tag = scratch
-        .read_to_bytes(proc_dir)
+    let session_tag = fd_cache
+        .read_uncached_to_bytes(proc_dir, scratch)
         .ok()
         .and_then(parse_environ_session_tag)
         .map(Arc::from);
     let _ = proc_dir.pop();
 
     let (dri_fds, fd_denied) = if can_have_dri {
-        scan_dri_fds(proc_dir, scratch)
+        scan_dri_fds(proc_dir, fd_cache, scratch)
     } else {
         (Vec::new(), false)
     };
@@ -1720,9 +2219,13 @@ fn read_fresh_proc_meta(
     }
 }
 
-fn scan_dri_fds(proc_dir: &mut PathBuf, scratch: &mut ScratchBuffers) -> (Vec<OsString>, bool) {
+fn scan_dri_fds(
+    proc_dir: &mut PathBuf,
+    fd_cache: &mut LinuxFdCache,
+    scratch: &mut ScratchBuffers,
+) -> (Vec<OsString>, bool) {
     proc_dir.push("fd");
-    let fd_dir = match fs::read_dir(&*proc_dir) {
+    let fd_dir = match fd_cache.read_dir_with_shed(&*proc_dir) {
         Ok(iter) => iter,
         Err(err) => {
             let _ = proc_dir.pop();
@@ -1755,7 +2258,7 @@ fn scan_dri_fds(proc_dir: &mut PathBuf, scratch: &mut ScratchBuffers) -> (Vec<Os
     proc_dir.push("fdinfo");
     for fd_name in candidates {
         proc_dir.push(&fd_name);
-        let read_res = scratch.read_small_str(proc_dir);
+        let read_res = fd_cache.read_uncached_small_str(proc_dir, scratch);
         let _ = proc_dir.pop();
         if let Ok(text) = read_res
             && parse_drm_fdinfo(text).has_drm_fields()
@@ -1780,6 +2283,7 @@ fn fd_still_points_to_dri(proc_dir: &mut PathBuf, fd_name: &OsString) -> bool {
 fn read_proc_drm_vram(
     proc_dir: &mut PathBuf,
     dri_fds: &mut Vec<OsString>,
+    fd_cache: &mut LinuxFdCache,
     scratch: &mut ScratchBuffers,
 ) -> (u64, bool) {
     if dri_fds.is_empty() {
@@ -1792,7 +2296,7 @@ fn read_proc_drm_vram(
     proc_dir.push("fdinfo");
     for (idx, fd_name) in dri_fds.iter().enumerate() {
         proc_dir.push(fd_name);
-        let read_res = scratch.read_small_str(proc_dir);
+        let read_res = fd_cache.read_uncached_small_str(proc_dir, scratch);
         let _ = proc_dir.pop();
         let Ok(text) = read_res else {
             stale_fds = true;
@@ -1989,17 +2493,19 @@ mod tests {
         .expect("write fdinfo 4");
 
         let mut proc_dir = base.clone();
+        let mut fd_cache = LinuxFdCache::new(FdBudget::from_soft_limit(4096));
         let mut scratch = ScratchBuffers::new();
 
         // scan_dri_fds filters out non-fdinfo fd 3 and keeps amdgpu fd 4.
-        let (scanned, denied) = scan_dri_fds(&mut proc_dir, &mut scratch);
+        let (scanned, denied) = scan_dri_fds(&mut proc_dir, &mut fd_cache, &mut scratch);
         assert!(!denied);
         assert_eq!(scanned, vec![OsString::from("4")]);
 
         // Even if fd 3 is present in dri_fds while still pointing to /dev/dri/*,
         // read_proc_drm_vram drops it cleanly without flagging stale_fds = true.
         let mut dri_fds = vec![OsString::from("3"), OsString::from("4")];
-        let (vram, stale) = read_proc_drm_vram(&mut proc_dir, &mut dri_fds, &mut scratch);
+        let (vram, stale) =
+            read_proc_drm_vram(&mut proc_dir, &mut dri_fds, &mut fd_cache, &mut scratch);
         assert_eq!(vram, 1024 * 1024 * 1024);
         assert!(!stale);
         assert_eq!(dri_fds, vec![OsString::from("4")]);
@@ -2009,7 +2515,8 @@ mod tests {
         symlink("/dev/null", base.join("fd/4")).expect("symlink null");
         fs::write(base.join("fdinfo/4"), "pos:\t0\nflags:\t02000002\n")
             .expect("overwrite fdinfo 4");
-        let (vram2, stale2) = read_proc_drm_vram(&mut proc_dir, &mut dri_fds, &mut scratch);
+        let (vram2, stale2) =
+            read_proc_drm_vram(&mut proc_dir, &mut dri_fds, &mut fd_cache, &mut scratch);
         assert_eq!(vram2, 0);
         assert!(stale2);
         assert_eq!(dri_fds, [] as [OsString; 0]);
@@ -2023,6 +2530,7 @@ mod tests {
         fs::write(base.join("io"), "read_bytes: 1000\nwrite_bytes: 5000\n").expect("write io 1");
 
         let mut prev_io = HashMap::new();
+        let mut fd_cache = LinuxFdCache::new(FdBudget::from_soft_limit(4096));
         let mut scratch = ScratchBuffers::new();
         let t0 = Instant::now();
         let mut meta = CachedProcMeta {
@@ -2040,93 +2548,46 @@ mod tests {
             pending_vram_growth: false,
         };
         let mut proc_dir = base.clone();
+        let mut poll = |prev_io: &mut HashMap<(u32, u64), (u64, Instant)>,
+                        meta: &mut CachedProcMeta,
+                        tick: u64,
+                        state: char| {
+            sample_proc_io(
+                &mut ProcIoSample {
+                    prev_io,
+                    fd_cache: &mut fd_cache,
+                    scratch: &mut scratch,
+                    now: t0 + Duration::from_secs(tick.saturating_sub(1)),
+                    tick_counter: tick,
+                },
+                &mut proc_dir,
+                key,
+                meta,
+                false,
+                state,
+            )
+        };
 
         // Tick 1 (tick_counter=1, (1+42)%4 == 3): primes baseline on 'D' state despite !is_active_or_new.
-        let r0 = sample_proc_io(
-            &mut ProcIoSample {
-                prev_io: &mut prev_io,
-                scratch: &mut scratch,
-                now: t0,
-                tick_counter: 1,
-            },
-            &mut proc_dir,
-            key,
-            &mut meta,
-            false,
-            'D',
-        );
-        assert_eq!(r0, 0);
+        assert_eq!(poll(&mut prev_io, &mut meta, 1, 'D'), 0);
         assert!(prev_io.contains_key(&key));
 
-        // Tick 2 (tick_counter=3, (3+42)%4 == 1): polled on 'D' state despite non-staggered parity.
+        // Tick 2 (tick_counter=2 -> 1s dt): polled on 'D' state despite non-staggered parity.
         fs::write(base.join("io"), "read_bytes: 1000\nwrite_bytes: 1005000\n").expect("write io 2");
-        let r1 = sample_proc_io(
-            &mut ProcIoSample {
-                prev_io: &mut prev_io,
-                scratch: &mut scratch,
-                now: t0 + Duration::from_secs(1),
-                tick_counter: 3,
-            },
-            &mut proc_dir,
-            key,
-            &mut meta,
-            false,
-            'D',
-        );
-        assert_eq!(r1, 1_000_000);
+        assert_eq!(poll(&mut prev_io, &mut meta, 2, 'D'), 1_000_000);
         assert_eq!(meta.last_io_bps, 1_000_000);
 
-        // Tick 3 (tick_counter=4, (4+42)%4 == 2): after leaving 'D' to 'S' with 0 CPU ticks,
-        // last_io_bps > 0 keeps polling continuously so hysteresis never flickers to 0.
+        // Tick 3: after leaving 'D' to 'S' with 0 CPU ticks, last_io_bps > 0 keeps polling.
         fs::write(base.join("io"), "read_bytes: 1000\nwrite_bytes: 2005000\n").expect("write io 3");
-        let r2 = sample_proc_io(
-            &mut ProcIoSample {
-                prev_io: &mut prev_io,
-                scratch: &mut scratch,
-                now: t0 + Duration::from_secs(2),
-                tick_counter: 4,
-            },
-            &mut proc_dir,
-            key,
-            &mut meta,
-            false,
-            'S',
-        );
-        assert_eq!(r2, 1_000_000);
+        assert_eq!(poll(&mut prev_io, &mut meta, 3, 'S'), 1_000_000);
 
-        // Tick 4 (tick_counter=5, (5+42)%4 == 3): unchanged counters drop last_io_bps back to 0.
-        let r3 = sample_proc_io(
-            &mut ProcIoSample {
-                prev_io: &mut prev_io,
-                scratch: &mut scratch,
-                now: t0 + Duration::from_secs(3),
-                tick_counter: 5,
-            },
-            &mut proc_dir,
-            key,
-            &mut meta,
-            false,
-            'S',
-        );
-        assert_eq!(r3, 0);
+        // Tick 4: unchanged counters drop last_io_bps back to 0.
+        assert_eq!(poll(&mut prev_io, &mut meta, 4, 'S'), 0);
         assert_eq!(meta.last_io_bps, 0);
 
-        // Tick 5 (tick_counter=7, (7+42)%4 == 1): idle 'S' proc with last_io_bps == 0 skips non-staggered read.
+        // Tick 5 (tick_counter=5, (5+42)%12 == 11): idle 'S' proc with last_io_bps == 0 skips read.
         fs::write(base.join("io"), "read_bytes: 1000\nwrite_bytes: 3005000\n").expect("write io 5");
-        let r4 = sample_proc_io(
-            &mut ProcIoSample {
-                prev_io: &mut prev_io,
-                scratch: &mut scratch,
-                now: t0 + Duration::from_secs(4),
-                tick_counter: 7,
-            },
-            &mut proc_dir,
-            key,
-            &mut meta,
-            false,
-            'S',
-        );
-        assert_eq!(r4, 0);
+        assert_eq!(poll(&mut prev_io, &mut meta, 5, 'S'), 0);
     }
 
     #[test]
@@ -2138,6 +2599,7 @@ mod tests {
         let mut meta_cache = HashMap::new();
         let mut known_kthreads = HashSet::new();
         let nvml_proc_vram = HashMap::new();
+        let mut fd_cache = LinuxFdCache::new(FdBudget::from_soft_limit(4096));
         let mut scratch = ScratchBuffers::new();
         let mut out = ProcTickState {
             live_keys: HashSet::new(),
@@ -2158,6 +2620,7 @@ mod tests {
             meta_cache: &mut meta_cache,
             known_kthreads: &mut known_kthreads,
             nvml_proc_vram: &nvml_proc_vram,
+            fd_cache: &mut fd_cache,
             scratch: &mut scratch,
             total_cpu_delta: Some(100),
             cpu_cores: 4,
@@ -2203,9 +2666,16 @@ mod tests {
         fs::create_dir_all(base.join("fdinfo")).expect("mkdir fdinfo");
 
         let mut proc_dir = base.clone();
+        let mut fd_cache = LinuxFdCache::new(FdBudget::from_soft_limit(4096));
         let mut scratch = ScratchBuffers::new();
         let mut meta_cache = HashMap::new();
         let key1 = (42_u32, 100_u64);
+        let ctx = |tick, epoch| MetaRefreshCtx {
+            tick_counter: tick,
+            is_active_or_new: true,
+            drm_vram_growth_epoch: epoch,
+            can_have_dri: true,
+        };
 
         // Tick 1: process spawns without any DRM descriptors yet.
         let (m1, def1) = get_or_refresh_meta(
@@ -2213,12 +2683,8 @@ mod tests {
             key1,
             &mut proc_dir,
             Some(Arc::from("ffmpeg")),
-            MetaRefreshCtx {
-                tick_counter: 1,
-                is_active_or_new: true,
-                drm_vram_growth_epoch: None,
-                can_have_dri: true,
-            },
+            ctx(1, None),
+            &mut fd_cache,
             &mut scratch,
         );
         assert!(!def1);
@@ -2239,50 +2705,32 @@ mod tests {
             key1,
             &mut proc_dir,
             None,
-            MetaRefreshCtx {
-                tick_counter: 2,
-                is_active_or_new: true,
-                drm_vram_growth_epoch: None,
-                can_have_dri: true,
-            },
+            ctx(2, None),
+            &mut fd_cache,
             &mut scratch,
         );
         assert!(!def2);
         assert_eq!(m2.dri_fds, vec![OsString::from("4")]);
-        let (vram1, stale1) = read_proc_drm_vram(&mut proc_dir, &mut m2.dri_fds, &mut scratch);
+        let (vram1, stale1) =
+            read_proc_drm_vram(&mut proc_dir, &mut m2.dri_fds, &mut fd_cache, &mut scratch);
         assert_eq!(vram1, 139_888 * 1024);
         assert!(!stale1);
 
         // Long-running active process ignores normal non-matching ticks, then rescans on VRAM growth.
         let key2 = (500_u32, 777_u64);
-        let _ = meta_cache.insert(
-            key2,
-            CachedProcMeta {
-                name: Arc::from("long_proc"),
-                cmdline: Arc::from("long_proc"),
-                session_tag: None,
-                cwd: None,
-                dri_fds: Vec::new(),
-                denied: ProcDeniedFlags::default(),
-                last_io_bps: 0,
-                first_seen_tick: 1,
-                last_refresh_tick: 90,
-                last_fd_scan_tick: 90,
-                last_vram_growth_epoch: 0,
-                pending_vram_growth: false,
-            },
-        );
+        let mut seeded = sample_meta(1);
+        seeded.name = Arc::from("long_proc");
+        seeded.cmdline = Arc::from("long_proc");
+        seeded.last_refresh_tick = 90;
+        seeded.last_fd_scan_tick = 90;
+        let _ = meta_cache.insert(key2, seeded);
         let (m3, def3) = get_or_refresh_meta(
             &mut meta_cache,
             key2,
             &mut proc_dir,
             None,
-            MetaRefreshCtx {
-                tick_counter: 101,
-                is_active_or_new: true,
-                drm_vram_growth_epoch: None,
-                can_have_dri: true,
-            },
+            ctx(101, None),
+            &mut fd_cache,
             &mut scratch,
         );
         assert!(!def3);
@@ -2293,17 +2741,14 @@ mod tests {
             key2,
             &mut proc_dir,
             None,
-            MetaRefreshCtx {
-                tick_counter: 102,
-                is_active_or_new: true,
-                drm_vram_growth_epoch: Some(1),
-                can_have_dri: true,
-            },
+            ctx(102, Some(1)),
+            &mut fd_cache,
             &mut scratch,
         );
         assert!(!def4);
         assert_eq!(m4.dri_fds, vec![OsString::from("4")]);
-        let (vram2, stale2) = read_proc_drm_vram(&mut proc_dir, &mut m4.dri_fds, &mut scratch);
+        let (vram2, stale2) =
+            read_proc_drm_vram(&mut proc_dir, &mut m4.dri_fds, &mut fd_cache, &mut scratch);
         assert_eq!(vram2, 139_888 * 1024);
         assert!(!stale2);
     }
@@ -2399,6 +2844,7 @@ mod tests {
         )
         .expect("write fdinfo 4");
         let mut proc_dir = base.clone();
+        let mut fd_cache = LinuxFdCache::new(FdBudget::from_soft_limit(4096));
         let mut scratch = ScratchBuffers::new();
         let mut cache = HashMap::new();
         let proc_key = (77_u32, 1000_u64);
@@ -2418,6 +2864,7 @@ mod tests {
                 drm_vram_growth_epoch: Some(1),
                 can_have_dri: true,
             },
+            &mut fd_cache,
             &mut scratch,
         );
         assert!(def1);
@@ -2436,6 +2883,7 @@ mod tests {
                 drm_vram_growth_epoch: Some(1),
                 can_have_dri: true,
             },
+            &mut fd_cache,
             &mut scratch,
         );
         assert!(def2);
@@ -2453,6 +2901,7 @@ mod tests {
                 drm_vram_growth_epoch: Some(1),
                 can_have_dri: true,
             },
+            &mut fd_cache,
             &mut scratch,
         );
         assert!(!def3);
@@ -2771,5 +3220,499 @@ mod tests {
             map3.get("enp3s0").map(|i| i.kind),
             Some(InterfaceKind::Wireless)
         );
+    }
+
+    fn write_in_place(path: &Path, content: &str) {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open existing file for in-place write");
+        file.seek(SeekFrom::Start(0)).expect("seek start");
+        file.write_all(content.as_bytes()).expect("write bytes");
+        file.set_len(content.len() as u64).expect("truncate len");
+    }
+
+    fn format_fake_stat(
+        pid: u32,
+        comm: &str,
+        parent_pid: u32,
+        flags: u64,
+        utime: u64,
+        starttime: u64,
+        vsize: u64,
+    ) -> String {
+        // Fields after `(comm)`: 0=state, 1=ppid, 6=flags, 11=utime, 12=stime, 19=starttime, 20=vsize, 21=rss.
+        format!(
+            "{pid} ({comm}) R {parent_pid} 1 1 0 -1 {flags} 0 0 0 0 {utime} 0 0 0 20 0 1 0 {starttime} {vsize} 1024\n"
+        )
+    }
+
+    #[test]
+    fn nofile_soft_limit_parser_and_budget_respect_headroom_and_bounds() {
+        assert_eq!(
+            parse_nofile_soft_limit(
+                "Limit                     Soft Limit           Hard Limit           Units\n\
+                 Max open files            524287               524288               files\n"
+            ),
+            Some(524_287)
+        );
+        assert_eq!(
+            parse_nofile_soft_limit(
+                "Max open files            1024                 4096                 files\n"
+            ),
+            Some(1024)
+        );
+        assert_eq!(
+            parse_nofile_soft_limit(
+                "Max open files            unlimited            unlimited            files\n"
+            ),
+            Some(usize::MAX)
+        );
+        assert_eq!(
+            parse_nofile_soft_limit(
+                "Max open files_extra      1024                 4096                 files\n"
+            ),
+            None
+        );
+        assert_eq!(parse_nofile_soft_limit(""), None);
+
+        assert_eq!(
+            FdBudget::from_soft_limit(256),
+            FdBudget {
+                fixed: 0,
+                stat: 0,
+                io: 0,
+            }
+        );
+        assert_eq!(
+            FdBudget::from_soft_limit(512),
+            FdBudget {
+                fixed: 32,
+                stat: 168,
+                io: 56,
+            }
+        );
+        assert_eq!(
+            FdBudget::from_soft_limit(1024),
+            FdBudget {
+                fixed: 64,
+                stat: 336,
+                io: 112,
+            }
+        );
+        assert_eq!(
+            FdBudget::from_soft_limit(4096),
+            FdBudget {
+                fixed: 64,
+                stat: 1024,
+                io: 384,
+            }
+        );
+        assert_eq!(
+            FdBudget::from_soft_limit(usize::MAX),
+            FdBudget {
+                fixed: 64,
+                stat: 1024,
+                io: 384,
+            }
+        );
+    }
+
+    #[test]
+    fn pread_helpers_read_small_and_multi_chunk_files_without_offset_drift() {
+        use std::fmt::Write as _;
+
+        let guard = make_unique_temp_dir("baro_pread_chunks");
+        let path = guard.0.join("big.txt");
+        let mut payload = String::with_capacity(26_000);
+        for idx in 0..400 {
+            let _ = writeln!(
+                payload,
+                "line-{idx:04} 0123456789abcdef0123456789abcdef0123456789abcdef"
+            );
+        }
+        payload.push_str("TAIL-MARKER\n");
+        assert!(payload.len() > 20_000);
+        fs::write(&path, &payload).expect("write big file");
+
+        let file = File::open(&path).expect("open big file");
+        let mut scratch = ScratchBuffers::new();
+        for _ in 0..2 {
+            scratch
+                .fill_small_str_at_zero(&file)
+                .expect("fill_small_str_at_zero");
+            assert_eq!(scratch.text(), payload);
+        }
+        for _ in 0..2 {
+            scratch
+                .fill_to_string_at_zero(&file)
+                .expect("fill_to_string_at_zero");
+            assert_eq!(scratch.text(), payload);
+        }
+
+        let short = "updated-short-record\n";
+        write_in_place(&path, short);
+        scratch
+            .fill_small_str_at_zero(&file)
+            .expect("fill_small_str_at_zero after overwrite");
+        assert_eq!(scratch.text(), short);
+        scratch
+            .fill_to_string_at_zero(&file)
+            .expect("fill_to_string_at_zero after overwrite");
+        assert_eq!(scratch.text(), short);
+    }
+
+    #[test]
+    fn proc_fd_cache_reuses_fds_handles_pid_reuse_and_prunes_exited_entries() {
+        let guard = make_unique_temp_dir("baro_proc_fd_cache");
+        let stat_path = guard.0.join("stat");
+        let io_path = guard.0.join("io");
+        let kthread_path = guard.0.join("kthread_stat");
+        let zombie_path = guard.0.join("zombie_stat");
+
+        fs::write(
+            &stat_path,
+            format_fake_stat(42, "worker", 1, 0, 10, 100, 4096),
+        )
+        .expect("write stat");
+        fs::write(&io_path, "read_bytes: 100\nwrite_bytes: 200\n").expect("write io");
+        fs::write(
+            &kthread_path,
+            format_fake_stat(43, "kworker", 2, PF_KTHREAD, 0, 50, 0),
+        )
+        .expect("write kthread");
+        fs::write(
+            &zombie_path,
+            format_fake_stat(44, "defunct", 1, 0, 0, 60, 0),
+        )
+        .expect("write zombie");
+
+        let mut cache = LinuxFdCache::new(FdBudget::from_soft_limit(4096));
+        let mut scratch = ScratchBuffers::new();
+
+        // Tick 1 caches stat and io FDs for normal user process.
+        let s1 = cache
+            .read_proc_stat(42, &stat_path, &mut scratch)
+            .expect("stat tick 1");
+        assert_eq!((s1.pid, s1.starttime, s1.utime), (42, 100, 10));
+        let io1 = cache
+            .read_proc_io((42, 100), &io_path, true, 1, &mut scratch)
+            .expect("io tick 1");
+        assert!(io1.contains("read_bytes: 100"));
+        assert_eq!((cache.stat_fds.len(), cache.io_fds.len()), (1, 1));
+
+        // In-place updates are observed through the cached FDs without adding entries.
+        write_in_place(
+            &stat_path,
+            &format_fake_stat(42, "worker", 1, 0, 25, 100, 4096),
+        );
+        write_in_place(&io_path, "read_bytes: 500\nwrite_bytes: 600\n");
+        let s2 = cache
+            .read_proc_stat(42, &stat_path, &mut scratch)
+            .expect("stat tick 2");
+        assert_eq!((s2.pid, s2.starttime, s2.utime), (42, 100, 25));
+        let io2 = cache
+            .read_proc_io((42, 100), &io_path, true, 2, &mut scratch)
+            .expect("io tick 2");
+        assert!(io2.contains("read_bytes: 500"));
+        assert_eq!((cache.stat_fds.len(), cache.io_fds.len()), (1, 1));
+
+        // In-place starttime change (simulating PID reuse) evicts old stat + io FDs and reopens.
+        let reuse_path = guard.0.join("reuse_stat");
+        fs::write(&reuse_path, format_fake_stat(77, "old", 1, 0, 1, 200, 4096))
+            .expect("write reuse_stat");
+        let _ = cache
+            .read_proc_stat(77, &reuse_path, &mut scratch)
+            .expect("cache pid 77");
+        let _ = cache
+            .read_proc_io((77, 200), &io_path, true, 3, &mut scratch)
+            .expect("cache pid 77 io");
+        assert!(cache.stat_fds.contains_key(&77));
+        assert!(cache.io_fds.contains_key(&(77, 200)));
+
+        write_in_place(
+            &reuse_path,
+            &format_fake_stat(77, "new", 1, 0, 3, 555, 8192),
+        );
+        let reused = cache
+            .read_proc_stat(77, &reuse_path, &mut scratch)
+            .expect("reopen pid 77");
+        assert_eq!(
+            (reused.comm, reused.starttime, reused.utime),
+            ("new", 555, 3)
+        );
+        assert_eq!(cache.stat_fds.get(&77).map(|e| e.starttime), Some(555));
+        assert!(!cache.io_fds.contains_key(&(77, 200)));
+
+        // Kthreads and vsize == 0 zombies are never cached in stat_fds.
+        let _ = cache
+            .read_proc_stat(43, &kthread_path, &mut scratch)
+            .expect("read kthread");
+        let _ = cache
+            .read_proc_stat(44, &zombie_path, &mut scratch)
+            .expect("read zombie");
+        assert!(!cache.stat_fds.contains_key(&43));
+        assert!(!cache.stat_fds.contains_key(&44));
+
+        // retain_live prunes exited PIDs from both maps.
+        let live_keys = HashSet::from([(42, 100)]);
+        cache.retain_live(&live_keys);
+        assert!(cache.stat_fds.contains_key(&42));
+        assert!(cache.io_fds.contains_key(&(42, 100)));
+        assert!(!cache.stat_fds.contains_key(&77));
+    }
+
+    #[test]
+    fn proc_fd_cache_enforces_caps_without_stat_thrashing_and_prefers_active_io() {
+        let guard = make_unique_temp_dir("baro_fd_caps");
+        let p1 = guard.0.join("s1");
+        let p2 = guard.0.join("s2");
+        let p3 = guard.0.join("s3");
+        let io1 = guard.0.join("io1");
+        let io2 = guard.0.join("io2");
+
+        fs::write(&p1, format_fake_stat(101, "a", 1, 0, 1, 10, 4096)).expect("s1");
+        fs::write(&p2, format_fake_stat(102, "b", 1, 0, 1, 20, 4096)).expect("s2");
+        fs::write(&p3, format_fake_stat(103, "c", 1, 0, 1, 30, 4096)).expect("s3");
+        fs::write(&io1, "read_bytes: 1\nwrite_bytes: 1\n").expect("io1");
+        fs::write(&io2, "read_bytes: 2\nwrite_bytes: 2\n").expect("io2");
+
+        let mut cache = LinuxFdCache::new(FdBudget {
+            fixed: 16,
+            stat: 2,
+            io: 1,
+        });
+        let mut scratch = ScratchBuffers::new();
+
+        // stat_fds pins first two live PIDs and never thrashes when scanning a third.
+        for _ in 0..2 {
+            assert!(cache.read_proc_stat(101, &p1, &mut scratch).is_some());
+            assert!(cache.read_proc_stat(102, &p2, &mut scratch).is_some());
+            assert!(cache.read_proc_stat(103, &p3, &mut scratch).is_some());
+            assert_eq!(cache.stat_fds.len(), 2);
+            assert!(cache.stat_fds.contains_key(&101));
+            assert!(cache.stat_fds.contains_key(&102));
+            assert!(!cache.stat_fds.contains_key(&103));
+        }
+
+        // io_fds cap 1 refuses to evict an active peer (age < 2) but reclaims a stale idle slot.
+        let _ = cache
+            .read_proc_io((101, 10), &io1, true, 1, &mut scratch)
+            .expect("io1 tick 1");
+        assert!(cache.io_fds.contains_key(&(101, 10)));
+
+        let _ = cache
+            .read_proc_io((102, 20), &io2, true, 2, &mut scratch)
+            .expect("io2 tick 2");
+        assert_eq!(cache.io_fds.len(), 1);
+        assert!(cache.io_fds.contains_key(&(101, 10)));
+
+        let _ = cache
+            .read_proc_io((102, 20), &io2, true, 3, &mut scratch)
+            .expect("io2 tick 3");
+        assert_eq!(cache.io_fds.len(), 1);
+        assert!(cache.io_fds.contains_key(&(102, 20)));
+
+        // Exhaustion shedding halves budgets under high soft limit and snaps to zero under low limit.
+        cache.shed_with_soft_limit(4096);
+        assert!(cache.is_empty());
+        assert_eq!(
+            cache.budget,
+            FdBudget {
+                fixed: 8,
+                stat: 1,
+                io: 0,
+            }
+        );
+        cache.shed_with_soft_limit(12);
+        assert_eq!(
+            cache.budget,
+            FdBudget {
+                fixed: 0,
+                stat: 0,
+                io: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn fixed_fd_cache_reopens_after_replacement_and_reads_live_proc_self() {
+        let guard = make_unique_temp_dir("baro_fixed_fd");
+        let fixed = guard.0.join("sensor");
+        fs::write(&fixed, "42000\n").expect("write sensor");
+
+        let mut cache = LinuxFdCache::new(FdBudget::from_soft_limit(4096));
+        let mut scratch = ScratchBuffers::new();
+        cache.set_tick(1);
+        assert_eq!(
+            cache
+                .read_fixed_small_str(&fixed, &mut scratch)
+                .expect("sensor tick 1"),
+            "42000\n"
+        );
+        assert_eq!(cache.fixed_fds.len(), 1);
+
+        write_in_place(&fixed, "43500\n");
+        cache.set_tick(2);
+        assert_eq!(
+            cache
+                .read_fixed_small_str(&fixed, &mut scratch)
+                .expect("sensor tick 2"),
+            "43500\n"
+        );
+        assert_eq!(cache.fixed_fds.len(), 1);
+
+        // Replacing the inode leaves the old FD readable until revalidation expires at +60 ticks.
+        fs::remove_file(&fixed).expect("remove old sensor");
+        fs::write(&fixed, "49000\n").expect("write replacement sensor");
+        cache.set_tick(1 + FIXED_FD_REVALIDATE_TICKS);
+        assert_eq!(
+            cache
+                .read_fixed_small_str(&fixed, &mut scratch)
+                .expect("sensor after inode replacement"),
+            "49000\n"
+        );
+        assert_eq!(cache.fixed_fds.len(), 1);
+
+        // Live LinuxCollector collects two consecutive ticks via cached pread64 FDs within budget.
+        let mut collector = LinuxCollector::new();
+        let self_stat = fs::read_to_string("/proc/self/stat").expect("read /proc/self/stat");
+        let self_pid = parse_proc_pid_stat_ref(&self_stat)
+            .expect("parse /proc/self/stat")
+            .pid;
+        let snap1 = collector.collect().expect("collect tick 1");
+        let snap2 = collector.collect().expect("collect tick 2");
+        assert!(snap1.processes.iter().any(|p| p.pid.get() == self_pid));
+        assert!(snap2.processes.iter().any(|p| p.pid.get() == self_pid));
+        if collector.fd_cache.budget.fixed > 0 {
+            assert!(
+                collector
+                    .fd_cache
+                    .fixed_fds
+                    .contains_key(Path::new("/proc/stat"))
+            );
+            assert!(
+                collector
+                    .fd_cache
+                    .fixed_fds
+                    .contains_key(Path::new("/proc/meminfo"))
+            );
+            assert!(
+                collector
+                    .fd_cache
+                    .fixed_fds
+                    .contains_key(Path::new("/proc/diskstats"))
+            );
+            assert!(
+                collector
+                    .fd_cache
+                    .fixed_fds
+                    .contains_key(Path::new("/proc/net/dev"))
+            );
+            assert!(
+                collector
+                    .fd_cache
+                    .fixed_fds
+                    .contains_key(Path::new("/proc/uptime"))
+            );
+        }
+        assert!(collector.fd_cache.fixed_fds.len() <= collector.fd_cache.budget.fixed);
+        assert!(collector.fd_cache.stat_fds.len() <= collector.fd_cache.budget.stat);
+        assert!(collector.fd_cache.io_fds.len() <= collector.fd_cache.budget.io);
+    }
+
+    fn path_is_open_in_self(target: &Path) -> bool {
+        let canonical = fs::canonicalize(target).expect("canonicalize target");
+        let entries = fs::read_dir("/proc/self/fd").expect("read /proc/self/fd");
+        entries
+            .map(|entry| entry.expect("read /proc/self/fd entry"))
+            .any(|entry| fs::read_link(entry.path()).is_ok_and(|link| link == canonical))
+    }
+
+    fn warm_cache_with_sensor(sensor: &Path) -> (LinuxFdCache, ScratchBuffers) {
+        let mut cache = LinuxFdCache::new(FdBudget::from_soft_limit(4096));
+        let mut scratch = ScratchBuffers::new();
+        assert!(cache.read_fixed_small_str(sensor, &mut scratch).is_ok());
+        assert!(!cache.is_empty());
+        (cache, scratch)
+    }
+
+    #[test]
+    fn fd_cache_sheds_and_retries_all_paths_and_clears_before_limit_probe() {
+        let guard = make_unique_temp_dir("baro_emfile_shed");
+        let base = &guard.0;
+        let sensor = base.join("sensor");
+        fs::write(&sensor, "1\n").expect("write sensor");
+        fs::create_dir_all(base.join("fd")).expect("mkdir fd");
+        fs::create_dir_all(base.join("fdinfo")).expect("mkdir fdinfo");
+        fs::write(base.join("cmdline"), b"python3\0train.py\0").expect("write cmdline");
+        fs::write(base.join("environ"), b"BARO_WORKLOAD=exp-1\0").expect("write environ");
+        symlink("/dev/dri/renderD128", base.join("fd/4")).expect("symlink dri");
+        fs::write(
+            base.join("fdinfo/4"),
+            "drm-driver:\tamdgpu\ndrm-pdev:\t0000:28:00.0\ndrm-client-id:\t4\ndrm-resident-vram:\t64 MiB\n",
+        )
+        .expect("write fdinfo");
+
+        // 1. Kernel FD table confirms cached FD is closed BEFORE limit detection runs.
+        let (mut cache, _scratch) = warm_cache_with_sensor(&sensor);
+        assert!(path_is_open_in_self(&sensor));
+        let mut saw_closed_in_detector = false;
+        cache.shed_on_exhaustion_with(|| {
+            saw_closed_in_detector = !path_is_open_in_self(&sensor);
+            12
+        });
+        assert!(saw_closed_in_detector);
+        assert!(cache.is_empty());
+        assert_eq!(cache.budget, FdBudget::from_soft_limit(12));
+
+        // 2. Directory enumeration sheds and succeeds on EMFILE.
+        let (mut cache, _scratch) = warm_cache_with_sensor(&sensor);
+        cache.emfile_countdown = Some(0);
+        assert!(cache.read_dir_with_shed(base).is_ok());
+        assert!(cache.is_empty());
+
+        // 3. cmdline (countdown 0) and environ (countdown 1) shed and preserve real metadata.
+        for (countdown, check_session) in [(0, false), (1, true)] {
+            let (mut cache, mut scratch) = warm_cache_with_sensor(&sensor);
+            let mut proc_dir = base.clone();
+            cache.emfile_countdown = Some(countdown);
+            let meta = read_fresh_proc_meta(
+                &mut proc_dir,
+                Arc::from("py"),
+                1,
+                false,
+                0,
+                &mut cache,
+                &mut scratch,
+            );
+            assert_eq!(meta.cmdline.as_ref(), "python3 train.py");
+            if check_session {
+                assert_eq!(meta.session_tag.as_deref(), Some("baro:exp-1"));
+            }
+            assert!(cache.is_empty());
+        }
+
+        // 4. DRI fd scan (countdown 0 = fd dir, 1 = fdinfo open) and VRAM read shed cleanly.
+        let mut proc_dir = base.clone();
+        let mut dri_fds = Vec::new();
+        for countdown in [0, 1] {
+            let (mut cache, mut scratch) = warm_cache_with_sensor(&sensor);
+            cache.emfile_countdown = Some(countdown);
+            let (scanned, denied) = scan_dri_fds(&mut proc_dir, &mut cache, &mut scratch);
+            assert!(!denied);
+            assert_eq!(scanned, vec![OsString::from("4")]);
+            assert!(cache.is_empty());
+            dri_fds = scanned;
+        }
+
+        let (mut cache, mut scratch) = warm_cache_with_sensor(&sensor);
+        cache.emfile_countdown = Some(0);
+        let (vram, stale) =
+            read_proc_drm_vram(&mut proc_dir, &mut dri_fds, &mut cache, &mut scratch);
+        assert_eq!(vram, 64 * 1024 * 1024);
+        assert!(!stale);
+        assert!(cache.is_empty());
     }
 }
