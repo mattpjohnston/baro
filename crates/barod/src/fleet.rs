@@ -220,6 +220,29 @@ pub fn default_local_daemon_endpoints() -> Vec<Endpoint> {
     }
 }
 
+/// Probes the default local `barod` endpoint within `timeout` using bounded connection
+/// establishment and returns its latest snapshot only when it is live (non-simulated) and
+/// satisfies the tick-aware freshness policy (`compute_probe_age_ms <= effective_stale_threshold_ms`).
+#[must_use]
+pub fn probe_fresh_local_snapshot(timeout: Duration) -> Option<SystemSnapshot> {
+    let endpoints = default_local_daemon_endpoints();
+    let cancel = AtomicBool::new(false);
+    let children = Arc::new(ActiveChildren::default());
+    let ctx = PoolContext {
+        deadline: Instant::now() + timeout,
+        cancel: &cancel,
+        children: &children,
+        timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+    };
+    let outcome = probe_endpoints_latest(&endpoints, &ctx).ok()?;
+    if is_simulated_snapshot(&outcome.snapshot) {
+        return None;
+    }
+    let age_ms = compute_probe_age_ms(&outcome.snapshot, outcome.server_ts_ms);
+    let stale_after_ms = effective_stale_threshold_ms(outcome.tick_ms);
+    (age_ms <= stale_after_ms).then_some(outcome.snapshot)
+}
+
 /// Loads `hosts.json` from the default path and probes local + active saved hosts concurrently.
 ///
 /// # Errors

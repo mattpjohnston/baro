@@ -931,15 +931,24 @@ fn run_host_once(
     Ok(())
 }
 
-fn emit_local_once_or_debug_state(
-    cli: &Cli,
-    palette: ThemePalette,
-) -> Result<(), Box<dyn std::error::Error>> {
+const LOCAL_ONCE_DAEMON_TIMEOUT: Duration = Duration::from_millis(200);
+
+fn collect_local_once_snapshot() -> Result<SystemSnapshot, baro_core::collector::CollectError> {
+    if let Some(snap) = barod::fleet::probe_fresh_local_snapshot(LOCAL_ONCE_DAEMON_TIMEOUT) {
+        return Ok(snap);
+    }
     // Two short samples give `--once` populated CPU/disk/network delta rates.
     let mut native = NativeCollector::new();
     let _ = native.collect()?;
     std::thread::sleep(Duration::from_millis(80));
-    let snap = native.collect()?;
+    native.collect()
+}
+
+fn emit_local_once_or_debug_state(
+    cli: &Cli,
+    palette: ThemePalette,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let snap = collect_local_once_snapshot()?;
     if cli.debug_state {
         let mut state = AppState::with_palette(palette).with_lenses(load_lenses()?);
         state.push_snapshot(snap);

@@ -24,5 +24,8 @@ unicode-width.workspace = true
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true
 
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { workspace = true, features = ["net"] }
+
 [lints]
 workspace = true
