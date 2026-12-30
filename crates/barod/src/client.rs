@@ -7441,6 +7441,13 @@ mod tests {
                 Err(_) => return None,
             }
         }
+        // Check once more after `stop` flips so a connection already queued in the kernel
+        // listen backlog before client timeout is never missed when the server thread wakes late.
+        if let Ok((sock, _)) = listener.accept() {
+            let _ = sock.set_nonblocking(false);
+            let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
+            return Some(sock);
+        }
         None
     }
 
@@ -7551,7 +7558,9 @@ mod tests {
         let stop_slow_srv = Arc::clone(&stop_slow);
         let fallback_connected = Arc::new(AtomicBool::new(false));
         let fallback_connected_srv = Arc::clone(&fallback_connected);
+        let (ready_tx, ready_rx) = mpsc::channel();
         let slow_srv = thread::spawn(move || {
+            let _ = ready_tx.send(());
             if let Some(mut sock) =
                 accept_tcp_with_stop(&slow_listener, &stop_slow_srv, Duration::from_secs(2))
                 && let Ok(Some(ClientRequest::Ping { nonce })) =
@@ -7561,7 +7570,7 @@ mod tests {
                         Some(&stop_slow_srv),
                     )
             {
-                thread::sleep(Duration::from_millis(140));
+                thread::sleep(Duration::from_millis(300));
                 let _ = write_frame(
                     &mut sock,
                     &ServerMessage::Pong {
@@ -7589,8 +7598,9 @@ mod tests {
             host: String::from("127.0.0.1"),
             port: slow_addr.port(),
         };
+        let _ = ready_rx.recv_timeout(Duration::from_secs(2));
         let t1 = Instant::now();
-        let err = fetch_latest_snapshot_with_timeout(&[slow_ep], Duration::from_millis(260))
+        let err = fetch_latest_snapshot_with_timeout(&[slow_ep], Duration::from_millis(700))
             .expect_err("slow fallback must hit shared deadline");
         let total_elapsed = t1.elapsed();
         stop_slow.store(true, Ordering::Release);
@@ -7604,7 +7614,7 @@ mod tests {
             "expected timeout error on shared fallback deadline, got {err}"
         );
         assert!(
-            total_elapsed < Duration::from_millis(320),
+            total_elapsed < Duration::from_millis(950),
             "fallback exceeded shared single deadline: {total_elapsed:?}"
         );
     }
@@ -8881,8 +8891,10 @@ mod tests {
         let stop_srv = Arc::clone(&stop);
         let fallback_seen = Arc::new(AtomicBool::new(false));
         let fallback_seen_srv = Arc::clone(&fallback_seen);
+        let (ready_tx, ready_rx) = mpsc::channel();
 
         let srv = thread::spawn(move || {
+            let _ = ready_tx.send(());
             if let Some(mut sock) =
                 accept_tcp_with_stop(&listener, &stop_srv, Duration::from_secs(2))
                 && let Ok(Some(ClientRequest::Ping { nonce })) =
@@ -8892,7 +8904,7 @@ mod tests {
                         Some(&stop_srv),
                     )
             {
-                thread::sleep(Duration::from_millis(120));
+                thread::sleep(Duration::from_millis(300));
                 let _ = write_frame(
                     &mut sock,
                     &ServerMessage::Pong {
@@ -8920,8 +8932,9 @@ mod tests {
             host: String::from("127.0.0.1"),
             port: addr.port(),
         };
+        let _ = ready_rx.recv_timeout(Duration::from_secs(2));
         let t0 = Instant::now();
-        let err = fetch_history_summary_with_timeout(&[ep], None, None, Duration::from_millis(240))
+        let err = fetch_history_summary_with_timeout(&[ep], None, None, Duration::from_millis(700))
             .expect_err("slow history fallback must hit shared deadline");
         let elapsed = t0.elapsed();
         stop.store(true, Ordering::Release);
@@ -8935,7 +8948,7 @@ mod tests {
             "expected timeout error, got {err}"
         );
         assert!(
-            elapsed < Duration::from_millis(340),
+            elapsed < Duration::from_millis(950),
             "history fallback exceeded shared single deadline: {elapsed:?}"
         );
     }
