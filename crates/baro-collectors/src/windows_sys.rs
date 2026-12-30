@@ -33,7 +33,7 @@ use windows::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2,
 };
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
-use windows::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
+use windows::Win32::Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Environment::GetCommandLineW;
@@ -251,21 +251,26 @@ pub(crate) enum WindowsProcMetaOutcome {
     StaleGeneration,
 }
 
-/// Null child stdio alone still lets Windows copy the caller's inheritable pipes,
-/// keeping scripts waiting for EOF until the daemon exits.
+/// Null child stdio alone still lets Windows copy the caller's inheritable pipe or disk-file
+/// handles (for example `Start-Process -RedirectStandardOutput` or `cmd.exe > out.txt`), keeping
+/// callers waiting for EOF or holding file locks until the detached daemon exits.
 ///
 /// # Errors
-/// Returns an OS error if a redirected pipe cannot be made private.
-pub fn prevent_stdio_pipe_inheritance() -> std::io::Result<()> {
+/// Returns an OS error if a redirected pipe or disk-file handle cannot be made private.
+pub fn prevent_stdio_handle_inheritance() -> std::io::Result<()> {
     for raw in [
         std::io::stdin().as_raw_handle(),
         std::io::stdout().as_raw_handle(),
         std::io::stderr().as_raw_handle(),
     ] {
         let handle = HANDLE(raw);
-        // SAFETY: Standard handles belong to the process. Neither call takes ownership.
+        // SAFETY: Standard handles belong to the process. Neither call takes ownership. Only
+        // `FILE_TYPE_PIPE` and `FILE_TYPE_DISK` are updated so console pseudo-handles
+        // (`FILE_TYPE_CHAR`) are left untouched.
         unsafe {
-            if !handle.is_invalid() && GetFileType(handle) == FILE_TYPE_PIPE {
+            if !handle.is_invalid()
+                && matches!(GetFileType(handle), FILE_TYPE_PIPE | FILE_TYPE_DISK)
+            {
                 SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0))?;
             }
         }

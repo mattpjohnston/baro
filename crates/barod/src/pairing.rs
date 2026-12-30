@@ -9,6 +9,7 @@ use std::net::SocketAddr;
 #[cfg(not(unix))]
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -2624,16 +2625,6 @@ fn spawn_pair_helper_command(
     let mut cmd = std::process::Command::new(bin);
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    #[cfg(windows)]
-    {
-        baro_collectors::windows::prevent_stdio_pipe_inheritance().map_err(|err| {
-            PairHelperError::Transport(format!("prevent stdio pipe inheritance: {err}"))
-        })?;
-        std::os::windows::process::CommandExt::creation_flags(
-            &mut cmd,
-            windows_sys::Win32::System::Threading::CREATE_NO_WINDOW,
-        );
-    }
     cmd.arg("--uds-path")
         .arg(&cfg.socket_path)
         .arg("--state-dir")
@@ -2663,11 +2654,19 @@ fn spawn_pair_helper_command(
             "{BARO_PAIR_ADMIN_SERVICE_NAME}=baro_remote_config={admin_target}"
         ));
     }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|err| PairHelperError::Transport(format!("spawn {}: {err}", bin.display())))
+    #[cfg(windows)]
+    {
+        crate::client::spawn_detached_windows_command(&mut cmd)
+            .map_err(|err| PairHelperError::Transport(format!("spawn {}: {err}", bin.display())))
+    }
+    #[cfg(not(windows))]
+    {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| PairHelperError::Transport(format!("spawn {}: {err}", bin.display())))
+    }
 }
 
 #[derive(Debug, Serialize)]
