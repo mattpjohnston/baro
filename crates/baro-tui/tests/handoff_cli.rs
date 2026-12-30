@@ -37,10 +37,7 @@ struct CliSandbox(PathBuf);
 impl CliSandbox {
     fn new(tag: &str) -> io::Result<Self> {
         let seq = TUI_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "baro-tui-handoff-{tag}-{}-{seq}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("bh-{tag}-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir)?;
         Ok(Self(dir))
@@ -438,7 +435,7 @@ fn expired_explicit_timestamps_report_unavailable_and_unwritable_output_fails_no
 #[test]
 fn local_cli_handoff_resolves_window_against_retained_daemon_history()
 -> Result<(), Box<dyn std::error::Error>> {
-    let cli = CliSandbox::new("local-backfill")?;
+    let cli = CliSandbox::new("lb")?;
     let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
     let preseed = sim.preseed_history(120);
     let from_ts = preseed.get(30).ok_or("frame 30")?.timestamp_ms;

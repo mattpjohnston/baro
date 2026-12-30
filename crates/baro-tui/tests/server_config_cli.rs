@@ -18,7 +18,7 @@ impl Sandbox {
     fn new(tag: &str) -> io::Result<Self> {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let root = std::env::temp_dir().join(format!(
-            "baro-srv-cfg-{tag}-{}-{}",
+            "bsc-{tag}-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
