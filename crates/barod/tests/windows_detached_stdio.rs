@@ -268,12 +268,12 @@ fn detached_windows_child_releases_powershell_start_process_files() -> TestResul
     let ps_host_err_path = dir.path().join("ps-host.err");
     let ps_host_err_file = fs::File::create(&ps_host_err_path)?;
     let script = format!(
-        "$p = Start-Process -FilePath {} -ArgumentList '--exact','launcher_helper','--ignored','--nocapture' -NoNewWindow -Wait -PassThru -RedirectStandardOutput {} -RedirectStandardError {}; exit $p.ExitCode",
+        "$p = Start-Process -FilePath {} -ArgumentList '--exact','launcher_helper','--ignored','--nocapture' -NoNewWindow -PassThru -RedirectStandardOutput {} -RedirectStandardError {}; $null = $p.Handle; if (-not $p.WaitForExit(15000)) {{ exit 124 }}; $p.Refresh(); exit $p.ExitCode",
         ps_single_quote(&exe.to_string_lossy()),
         ps_single_quote(&out_path.to_string_lossy()),
         ps_single_quote(&err_path.to_string_lossy()),
     );
-    // REASON(2026-12-29): Black-box regression check invokes PowerShell `Start-Process -Wait -RedirectStandardOutput`.
+    // REASON(2026-12-29): Black-box regression check invokes PowerShell `Start-Process -PassThru -RedirectStandardOutput`.
     #[expect(clippy::disallowed_types)]
     let mut child = std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-Command", &script])
@@ -281,7 +281,11 @@ fn detached_windows_child_releases_powershell_start_process_files() -> TestResul
         .stdout(Stdio::null())
         .stderr(Stdio::from(ps_host_err_file))
         .spawn()?;
-    let wait_res = wait_child_bounded(&mut child, CHECK_TIMEOUT, "PowerShell Start-Process -Wait");
+    let wait_res = wait_child_bounded(
+        &mut child,
+        CHECK_TIMEOUT,
+        "PowerShell Start-Process -PassThru",
+    );
     let stderr_note = fs::read_to_string(&ps_host_err_path).unwrap_or_default();
     let status = match wait_res {
         Ok(status) => status,
@@ -290,7 +294,7 @@ fn detached_windows_child_releases_powershell_start_process_files() -> TestResul
     assert_eq!(
         status.code(),
         Some(0),
-        "PowerShell Start-Process -Wait exited {status:?} (stderr={stderr_note:?})"
+        "PowerShell Start-Process -PassThru exited {status:?} (stderr={stderr_note:?})"
     );
     assert!(
         local_auth_ready(&auth_path),

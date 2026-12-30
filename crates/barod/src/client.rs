@@ -810,8 +810,14 @@ fn spawn_ssh_stdio_command(target: &str, port: Option<u16>, remote_bin: &str) ->
 
 /// Spawns a detached Windows child without inheriting redirected pipe or disk-file stdio handles.
 ///
-/// Attempts `CREATE_BREAKAWAY_FROM_JOB` so wrappers like PowerShell `Start-Process -Wait` return
-/// once the launcher exits, falling back without breakaway when a caller Job Object forbids it.
+/// Clears `HANDLE_FLAG_INHERIT` on redirected `FILE_TYPE_PIPE` and `FILE_TYPE_DISK` standard handles
+/// (`stdin`/`stdout`/`stderr`). Non-standard inheritable handles leaked from an outer wrapper
+/// remain governed by stable Rust's `CreateProcessW(..., bInheritHandles = TRUE)`.
+///
+/// Attempts `CREATE_BREAKAWAY_FROM_JOB` when permitted by the caller's Job Object, falling back to
+/// `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` on `PermissionDenied`. Wrappers enforcing a
+/// non-breakaway Job Object (such as Windows PowerShell `Start-Process -Wait`) still wait for the
+/// job by design, while redirected stdio handles are released as soon as the launcher exits.
 ///
 /// # Errors
 /// Returns an `io::Error` if clearing handle inheritance or spawning the child fails.
