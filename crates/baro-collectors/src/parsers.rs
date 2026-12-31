@@ -790,28 +790,35 @@ pub enum MacosSmcPowerDomain {
     PackageSoc,
 }
 
-/// Tracks whether macOS `IOReport` `CPU Energy` is actively ticking or frozen at zero.
+const MACOS_CPU_ENERGY_STALL_MS: u64 = 2_800;
+
+/// Tracks whether macOS `IOReport` `CPU Energy` is actively ticking or stalled at zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MacosCpuEnergyState {
     seen_nonzero: bool,
-    consecutive_zeros: u8,
+    stalled_ms: u64,
 }
 
 impl MacosCpuEnergyState {
-    /// Updates liveness state with one `IOReport` `CPU Energy` sample in watts.
+    /// Updates liveness state with one `IOReport` `CPU Energy` sample in watts assuming a 1 s interval.
     pub fn record_sample(&mut self, cpu_w: Option<f32>) {
+        self.record_sample_with_dt_ms(cpu_w, 1_000);
+    }
+
+    /// Updates liveness state with one `IOReport` `CPU Energy` sample and its elapsed interval in milliseconds.
+    pub fn record_sample_with_dt_ms(&mut self, cpu_w: Option<f32>, dt_ms: u64) {
         if cpu_w.is_some_and(|w| w.is_finite() && w > 0.0) {
             self.seen_nonzero = true;
-            self.consecutive_zeros = 0;
+            self.stalled_ms = 0;
         } else {
-            self.consecutive_zeros = self.consecutive_zeros.saturating_add(1);
+            self.stalled_ms = self.stalled_ms.saturating_add(dt_ms.max(1));
         }
     }
 
-    /// Returns `true` when `CPU Energy` has produced positive watts and has not stalled for 3+ consecutive non-positive or missing ticks.
+    /// Returns `true` when `CPU Energy` has produced positive watts and has stayed stalled for less than `2.8 s`.
     #[must_use]
     pub const fn is_alive(self) -> bool {
-        self.seen_nonzero && self.consecutive_zeros < 3
+        self.seen_nonzero && self.stalled_ms < MACOS_CPU_ENERGY_STALL_MS
     }
 }
 

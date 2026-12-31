@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::mem::{self, MaybeUninit, offset_of};
 use std::ptr::{self, NonNull};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::parsers::{
     MacosCpuEnergyState, MacosEnergyChannel, MacosProcArgs, MacosSmcPowerDomain, MacosTempKind,
@@ -21,6 +21,7 @@ type CfStringRef = *const c_void;
 type CfDictionaryRef = *const c_void;
 type CfMutableDictionaryRef = *mut c_void;
 type CfArrayRef = *const c_void;
+type CfMutableArrayRef = *mut c_void;
 type CfNumberRef = *const c_void;
 type CfDataRef = *const c_void;
 
@@ -62,6 +63,7 @@ fn current_mach_task() -> MachPort {
 unsafe extern "C" {
     static kCFTypeDictionaryKeyCallBacks: c_void;
     static kCFTypeDictionaryValueCallBacks: c_void;
+    static kCFTypeArrayCallBacks: c_void;
 
     fn CFRetain(cf: CfTypeRef) -> CfTypeRef;
     fn CFRelease(cf: CfTypeRef);
@@ -96,6 +98,11 @@ unsafe extern "C" {
         key_callbacks: *const c_void,
         value_callbacks: *const c_void,
     ) -> CfMutableDictionaryRef;
+    fn CFDictionaryCreateMutableCopy(
+        allocator: CfAllocatorRef,
+        capacity: isize,
+        the_dict: CfDictionaryRef,
+    ) -> CfMutableDictionaryRef;
     fn CFDictionarySetValue(
         the_dict: CfMutableDictionaryRef,
         key: *const c_void,
@@ -103,6 +110,12 @@ unsafe extern "C" {
     );
     fn CFDictionaryGetValue(the_dict: CfDictionaryRef, key: *const c_void) -> *const c_void;
     fn CFArrayGetTypeID() -> usize;
+    fn CFArrayCreateMutable(
+        allocator: CfAllocatorRef,
+        capacity: isize,
+        call_backs: *const c_void,
+    ) -> CfMutableArrayRef;
+    fn CFArrayAppendValue(the_array: CfMutableArrayRef, value: *const c_void);
     fn CFArrayGetCount(the_array: CfArrayRef) -> isize;
     fn CFArrayGetValueAtIndex(the_array: CfArrayRef, idx: isize) -> *const c_void;
     fn CFDataGetTypeID() -> usize;
@@ -369,14 +382,18 @@ fn cf_to_string(ptr: CfTypeRef) -> Option<String> {
     None
 }
 
-fn cf_dict_get(dict: CfDictionaryRef, key: &str) -> Option<CfTypeRef> {
+fn cf_dict_get_key(dict: CfDictionaryRef, key: &CfRef) -> Option<CfTypeRef> {
     if dict.is_null() {
         return None;
     }
-    let cf_key = cf_str(key)?;
-    // SAFETY: Both `dict` and `cf_key` are valid `CoreFoundation` references.
-    let val = unsafe { CFDictionaryGetValue(dict, cf_key.as_ptr()) };
+    // SAFETY: Both `dict` and `key` are valid `CoreFoundation` references.
+    let val = unsafe { CFDictionaryGetValue(dict, key.as_ptr()) };
     (!val.is_null()).then_some(val)
+}
+
+fn cf_dict_get(dict: CfDictionaryRef, key: &str) -> Option<CfTypeRef> {
+    let cf_key = cf_str(key)?;
+    cf_dict_get_key(dict, &cf_key)
 }
 
 fn cf_dict_str(dict: CfDictionaryRef, key: &str) -> Option<String> {
@@ -407,8 +424,8 @@ fn cf_number_to_u64(val: CfTypeRef) -> Option<u64> {
     None
 }
 
-fn cf_dict_u64(dict: CfDictionaryRef, key: &str) -> Option<u64> {
-    cf_dict_get(dict, key).and_then(cf_number_to_u64)
+fn cf_dict_u64_key(dict: CfDictionaryRef, key: &CfRef) -> Option<u64> {
+    cf_dict_get_key(dict, key).and_then(cf_number_to_u64)
 }
 
 fn cf_val_u64_or_le_data(val: CfTypeRef) -> Option<u64> {
@@ -447,19 +464,23 @@ fn cf_val_u64_or_le_data(val: CfTypeRef) -> Option<u64> {
     }
 }
 
-fn cf_dict_u64_or_le_data(dict: CfDictionaryRef, key: &str) -> Option<u64> {
-    cf_dict_get(dict, key).and_then(cf_val_u64_or_le_data)
+fn cf_dict_u64_or_le_data_key(dict: CfDictionaryRef, key: &CfRef) -> Option<u64> {
+    cf_dict_get_key(dict, key).and_then(cf_val_u64_or_le_data)
 }
 
-fn cf_dict_vram_bytes(dict: CfDictionaryRef) -> Option<u64> {
-    cf_dict_u64_or_le_data(dict, "VRAM,totalMB")
+fn cf_dict_vram_bytes_keys(
+    dict: CfDictionaryRef,
+    total_mb: &CfRef,
+    total_size: &CfRef,
+) -> Option<u64> {
+    cf_dict_u64_or_le_data_key(dict, total_mb)
         .map(|mb| mb.saturating_mul(1024 * 1024))
         .filter(|&bytes| bytes > 0)
-        .or_else(|| cf_dict_u64_or_le_data(dict, "VRAM,totalsize").filter(|&bytes| bytes > 0))
+        .or_else(|| cf_dict_u64_or_le_data_key(dict, total_size).filter(|&bytes| bytes > 0))
 }
 
-fn cf_dict_f32(dict: CfDictionaryRef, key: &str) -> Option<f32> {
-    let val = cf_dict_get(dict, key)?;
+fn cf_dict_f32_key(dict: CfDictionaryRef, key: &CfRef) -> Option<f32> {
+    let val = cf_dict_get_key(dict, key)?;
     // SAFETY: `val` is a non-null `CFTypeRef` from `dict`.
     if unsafe { CFGetTypeID(val) != CFNumberGetTypeID() } {
         return None;
@@ -486,26 +507,30 @@ fn io_entry_properties(entry: &IoObject) -> Option<CfRef> {
     CfRef::from_owned(props.cast_const())
 }
 
-fn io_entry_property(entry: &IoObject, key: &str) -> Option<CfRef> {
-    let cf_key = cf_str(key)?;
-    // SAFETY: `entry.0` is an active owned `IOKit` registry entry and `cf_key` is a valid `CFStringRef`.
+fn io_entry_property_key(entry: &IoObject, key: &CfRef) -> Option<CfRef> {
+    // SAFETY: `entry.0` is an active owned `IOKit` registry entry and `key` is a valid `CFStringRef`.
     let raw = unsafe {
-        IORegistryEntryCreateCFProperty(entry.0, cf_key.as_ptr(), K_CF_ALLOCATOR_DEFAULT, 0)
+        IORegistryEntryCreateCFProperty(entry.0, key.as_ptr(), K_CF_ALLOCATOR_DEFAULT, 0)
     };
     CfRef::from_owned(raw)
+}
+
+fn io_entry_property(entry: &IoObject, key: &str) -> Option<CfRef> {
+    let cf_key = cf_str(key)?;
+    io_entry_property_key(entry, &cf_key)
 }
 
 fn io_entry_str(entry: &IoObject, key: &str) -> Option<String> {
     io_entry_property(entry, key).and_then(|prop| cf_to_string(prop.as_ptr()))
 }
 
-fn io_entry_vram_bytes(entry: &IoObject) -> Option<u64> {
-    io_entry_property(entry, "VRAM,totalMB")
+fn io_entry_vram_bytes_keys(entry: &IoObject, total_mb: &CfRef, total_size: &CfRef) -> Option<u64> {
+    io_entry_property_key(entry, total_mb)
         .and_then(|prop| cf_val_u64_or_le_data(prop.as_ptr()))
         .map(|mb| mb.saturating_mul(1024 * 1024))
         .filter(|&bytes| bytes > 0)
         .or_else(|| {
-            io_entry_property(entry, "VRAM,totalsize")
+            io_entry_property_key(entry, total_size)
                 .and_then(|prop| cf_val_u64_or_le_data(prop.as_ptr()))
                 .filter(|&bytes| bytes > 0)
         })
@@ -523,6 +548,15 @@ fn copy_c_char_into_stack(buf: &[c_char], out: &mut [u8; 32]) -> u8 {
         len += 1;
     }
     len as u8
+}
+
+fn copy_proc_name(pbi_name: &[c_char], pbi_comm: &[c_char]) -> ([u8; 32], u8) {
+    let mut name_buf = [0_u8; 32];
+    let mut name_len = copy_c_char_into_stack(pbi_name, &mut name_buf);
+    if name_len == 0 {
+        name_len = copy_c_char_into_stack(pbi_comm, &mut name_buf);
+    }
+    (name_buf, name_len)
 }
 
 /// Returns current effective user ID cleanly without heap allocation.
@@ -610,21 +644,40 @@ pub(crate) fn sysctl_u64(name: &CStr) -> Option<u64> {
     }
 }
 
-/// Reads a 32-bit signed integer `sysctl` value.
-pub(crate) fn sysctl_i32(name: &CStr) -> Option<i32> {
-    let mut val = 0_i32;
-    let mut size = mem::size_of::<i32>();
-    // SAFETY: `val` receives 4 bytes from `sysctlbyname`.
-    let ok = unsafe {
-        libc::sysctlbyname(
-            name.as_ptr(),
-            (&raw mut val).cast(),
-            &raw mut size,
-            ptr::null_mut(),
-            0,
-        )
-    };
-    (ok == 0 && size == mem::size_of::<i32>()).then_some(val)
+/// Pre-resolved numeric `sysctl` MIB avoiding repeated name-to-MIB kernel lookups on warm ticks.
+#[derive(Debug, Clone)]
+pub(crate) struct SysctlMib {
+    mib: [c_int; 8],
+    len: usize,
+}
+
+impl SysctlMib {
+    pub(crate) fn resolve(name: &CStr) -> Option<Self> {
+        let mut mib = [0_i32; 8];
+        let mut len = mib.len();
+        // SAFETY: `name` is NUL-terminated and `mib` holds `len` writable `c_int` slots.
+        let rc = unsafe { libc::sysctlnametomib(name.as_ptr(), mib.as_mut_ptr(), &raw mut len) };
+        (rc == 0 && len > 0 && len <= mib.len()).then_some(Self { mib, len })
+    }
+
+    pub(crate) fn read_i32(&self) -> Option<i32> {
+        let mut mib = self.mib;
+        let namelen = u32::try_from(self.len).ok()?;
+        let mut val = 0_i32;
+        let mut size = mem::size_of::<i32>();
+        // SAFETY: `mib` contains `namelen` initialized elements resolved from `sysctlnametomib`.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                namelen,
+                (&raw mut val).cast(),
+                &raw mut size,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        (rc == 0 && size == mem::size_of::<i32>()).then_some(val)
+    }
 }
 
 /// Reads kernel boot timestamp (`KERN_BOOTTIME`) in seconds since Unix epoch.
@@ -855,8 +908,36 @@ const _: () = {
 };
 
 /// Reads 64-bit interface traffic counters from `NET_RT_IFLIST2` skipping loopback and virtual interfaces.
-pub(crate) fn read_net_ifaces() -> Vec<NetIfaceRaw> {
+///
+/// Reuses `scratch` to avoid per-tick allocation and issues a single `sysctl` call once warm.
+pub(crate) fn read_net_ifaces_with_scratch(scratch: &mut Vec<u8>) -> Vec<NetIfaceRaw> {
+    const MIN_WARM_CAP: usize = 8_192;
+    const MAX_CAP: usize = 4 * 1024 * 1024;
+
     let mut mib = [libc::CTL_NET, libc::PF_ROUTE, 0, 0, libc::NET_RT_IFLIST2, 0];
+    if scratch.len() >= MIN_WARM_CAP {
+        let mut actual_len = scratch.len();
+        // SAFETY: `scratch` provides `actual_len` writable bytes for `NET_RT_IFLIST2`.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                6,
+                scratch.as_mut_ptr().cast(),
+                &raw mut actual_len,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 {
+            return parse_macos_iflist2(
+                scratch.get(..actual_len.min(scratch.len())).unwrap_or(&[]),
+            );
+        }
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOMEM) {
+            return Vec::new();
+        }
+    }
+
     let mut len = 0_usize;
     // SAFETY: Null output buffer probes routing table size for `NET_RT_IFLIST2`.
     let probe = unsafe {
@@ -873,15 +954,15 @@ pub(crate) fn read_net_ifaces() -> Vec<NetIfaceRaw> {
         return Vec::new();
     }
 
-    let cap = len.saturating_add(1024).min(4 * 1024 * 1024);
-    let mut buf = vec![0_u8; cap];
-    let mut actual_len = buf.len();
-    // SAFETY: `buf` provides `actual_len` writable bytes for `NET_RT_IFLIST2`.
+    let cap = len.saturating_add(1024).clamp(MIN_WARM_CAP, MAX_CAP);
+    scratch.resize(cap, 0);
+    let mut actual_len = scratch.len();
+    // SAFETY: `scratch` provides `actual_len` writable bytes for `NET_RT_IFLIST2`.
     let rc = unsafe {
         libc::sysctl(
             mib.as_mut_ptr(),
             6,
-            buf.as_mut_ptr().cast(),
+            scratch.as_mut_ptr().cast(),
             &raw mut actual_len,
             ptr::null_mut(),
             0,
@@ -891,8 +972,10 @@ pub(crate) fn read_net_ifaces() -> Vec<NetIfaceRaw> {
         return Vec::new();
     }
 
-    parse_macos_iflist2(buf.get(..actual_len.min(buf.len())).unwrap_or(&[]))
+    parse_macos_iflist2(scratch.get(..actual_len.min(scratch.len())).unwrap_or(&[]))
 }
+
+const IOKIT_TOPOLOGY_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Cumulative I/O counters for one physical `IOBlockStorageDriver` service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -937,69 +1020,163 @@ fn is_virtual_block_driver(driver_entry: &IoObject) -> bool {
         .is_some_and(|loc| matches!(loc.as_str(), "File" | "Virtual"))
 }
 
-/// Enumerates physical `IOBlockStorageDriver` entries via `IOKit` (excluding `.dmg` and virtual backing images).
-pub(crate) fn read_storage_drivers() -> Vec<MacosBlockDevRaw> {
-    let mut devs = Vec::new();
-    // SAFETY: Static C string passed to `IOServiceMatching`; reference ownership passes to `IOServiceGetMatchingServices`.
-    let matching = unsafe { IOServiceMatching(c"IOBlockStorageDriver".as_ptr()) };
-    if matching.is_null() {
-        return devs;
+struct StorageCfKeys {
+    statistics: CfRef,
+    bytes_read: CfRef,
+    bytes_write: CfRef,
+    ops_read: CfRef,
+    ops_write: CfRef,
+    time_read: CfRef,
+    time_write: CfRef,
+}
+
+impl StorageCfKeys {
+    fn new() -> Option<Self> {
+        Some(Self {
+            statistics: cf_str("Statistics")?,
+            bytes_read: cf_str("Bytes (Read)")?,
+            bytes_write: cf_str("Bytes (Write)")?,
+            ops_read: cf_str("Operations (Read)")?,
+            ops_write: cf_str("Operations (Write)")?,
+            time_read: cf_str("Total Time (Read)")?,
+            time_write: cf_str("Total Time (Write)")?,
+        })
+    }
+}
+
+struct CachedBlockDriver {
+    entry_id: u64,
+    svc: IoObject,
+}
+
+/// Caches physical `IOBlockStorageDriver` `IoObject` handles and pre-created CF keys so warm
+/// ticks call only `IORegistryEntryCreateCFProperty("Statistics")` without re-matching `IOKit`.
+#[derive(Default)]
+pub(crate) struct StorageDriverCache {
+    drivers: Vec<CachedBlockDriver>,
+    keys: Option<StorageCfKeys>,
+    last_discovery: Option<Instant>,
+}
+
+// SAFETY: `StorageDriverCache` exclusively owns its Mach `IOKit` handles and immutable `CFStringRef`
+// keys and only mutates them under `&mut self` on the collector thread.
+unsafe impl Send for StorageDriverCache {}
+
+impl std::fmt::Debug for StorageDriverCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StorageDriverCache")
+            .field("driver_count", &self.drivers.len())
+            .field("has_keys", &self.keys.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl StorageDriverCache {
+    fn refresh(&mut self, now: Instant) {
+        if self.keys.is_none() {
+            self.keys = StorageCfKeys::new();
+        }
+        let Some(keys) = self.keys.as_ref() else {
+            return;
+        };
+        let stats_key = &keys.statistics;
+        // SAFETY: Static C string passed to `IOServiceMatching`; reference ownership passes to `IOServiceGetMatchingServices`.
+        let matching = unsafe { IOServiceMatching(c"IOBlockStorageDriver".as_ptr()) };
+        if matching.is_null() {
+            return;
+        }
+        let mut iter: IoIteratorT = 0;
+        let port = K_IO_MAIN_PORT_DEFAULT;
+        // SAFETY: Consumes `matching` reference and populates `iter`.
+        if unsafe { IOServiceGetMatchingServices(port, matching, &raw mut iter) } != 0 {
+            return;
+        }
+        let Some(_iter_guard) = IoObject::new(iter) else {
+            return;
+        };
+        let mut next = Vec::new();
+        loop {
+            // SAFETY: `iter` is an active `IOKit` iterator kept alive by `_iter_guard`.
+            let handle = unsafe { IOIteratorNext(iter) };
+            let Some(svc) = IoObject::new(handle) else {
+                break;
+            };
+            if is_virtual_block_driver(&svc) {
+                continue;
+            }
+            let mut entry_id = 0_u64;
+            // SAFETY: `svc.0` is a valid `IOKit` registry entry.
+            if unsafe { IORegistryEntryGetRegistryEntryID(svc.0, &raw mut entry_id) } != 0 {
+                continue;
+            }
+            let has_stats = io_entry_property_key(&svc, stats_key).is_some_and(|prop| {
+                // SAFETY: `prop` is a non-null owned `CFTypeRef`.
+                unsafe { CFGetTypeID(prop.as_ptr()) == CFDictionaryGetTypeID() }
+            });
+            if has_stats {
+                next.push(CachedBlockDriver { entry_id, svc });
+            }
+        }
+        self.drivers = next;
+        self.last_discovery = Some(now);
     }
 
-    let mut iter: IoIteratorT = 0;
-    let port = K_IO_MAIN_PORT_DEFAULT;
-    // SAFETY: Consumes `matching` reference and populates `iter`.
-    let kr = unsafe { IOServiceGetMatchingServices(port, matching, &raw mut iter) };
-    if kr != 0 {
-        return devs;
+    pub(crate) fn read(&mut self, now: Instant) -> Vec<MacosBlockDevRaw> {
+        let mut refreshed = false;
+        if self
+            .last_discovery
+            .is_none_or(|at| now.duration_since(at) >= IOKIT_TOPOLOGY_REFRESH_INTERVAL)
+        {
+            self.refresh(now);
+            refreshed = true;
+        }
+        if self.keys.is_none() {
+            self.keys = StorageCfKeys::new();
+        }
+        let Some(keys) = self.keys.as_ref() else {
+            return Vec::new();
+        };
+        let (devs, stale) = read_cached_block_drivers(&self.drivers, keys);
+        if stale && !refreshed {
+            self.refresh(now);
+            let Some(keys) = self.keys.as_ref() else {
+                return Vec::new();
+            };
+            return read_cached_block_drivers(&self.drivers, keys).0;
+        }
+        devs
     }
-    let Some(_iter_guard) = IoObject::new(iter) else {
-        return devs;
-    };
+}
 
-    loop {
-        // SAFETY: `iter` is an active `IOKit` iterator kept alive by `_iter_guard`.
-        let next = unsafe { IOIteratorNext(iter) };
-        let Some(svc) = IoObject::new(next) else {
-            break;
-        };
-        if is_virtual_block_driver(&svc) {
-            continue;
-        }
-        let mut entry_id = 0_u64;
-        // SAFETY: `svc.0` is a valid `IOKit` registry entry.
-        if unsafe { IORegistryEntryGetRegistryEntryID(svc.0, &raw mut entry_id) } != 0 {
-            continue;
-        }
-        let Some(props) = io_entry_properties(&svc) else {
+fn read_cached_block_drivers(
+    drivers: &[CachedBlockDriver],
+    keys: &StorageCfKeys,
+) -> (Vec<MacosBlockDevRaw>, bool) {
+    let mut devs = Vec::with_capacity(drivers.len());
+    let mut stale = false;
+    for drv in drivers {
+        let Some(stats_ref) = io_entry_property_key(&drv.svc, &keys.statistics) else {
+            stale = true;
             continue;
         };
-        let Some(stats_ptr) = cf_dict_get(props.as_ptr(), "Statistics") else {
-            continue;
-        };
-        // SAFETY: `stats_ptr` is a non-null `CFTypeRef` from `props`.
+        let stats_ptr = stats_ref.as_ptr();
+        // SAFETY: `stats_ptr` is a non-null `CFTypeRef` owned by `stats_ref`.
         if unsafe { CFGetTypeID(stats_ptr) != CFDictionaryGetTypeID() } {
+            stale = true;
             continue;
         }
-        let read_bytes = cf_dict_u64(stats_ptr, "Bytes (Read)").unwrap_or(0);
-        let write_bytes = cf_dict_u64(stats_ptr, "Bytes (Write)").unwrap_or(0);
-        let read_ops = cf_dict_u64(stats_ptr, "Operations (Read)").unwrap_or(0);
-        let write_ops = cf_dict_u64(stats_ptr, "Operations (Write)").unwrap_or(0);
-        let total_time_ns = cf_dict_u64(stats_ptr, "Total Time (Read)")
-            .unwrap_or(0)
-            .saturating_add(cf_dict_u64(stats_ptr, "Total Time (Write)").unwrap_or(0));
-
         devs.push(MacosBlockDevRaw {
-            entry_id,
-            read_bytes,
-            write_bytes,
-            read_ops,
-            write_ops,
-            total_time_ns,
+            entry_id: drv.entry_id,
+            read_bytes: cf_dict_u64_key(stats_ptr, &keys.bytes_read).unwrap_or(0),
+            write_bytes: cf_dict_u64_key(stats_ptr, &keys.bytes_write).unwrap_or(0),
+            read_ops: cf_dict_u64_key(stats_ptr, &keys.ops_read).unwrap_or(0),
+            write_ops: cf_dict_u64_key(stats_ptr, &keys.ops_write).unwrap_or(0),
+            total_time_ns: cf_dict_u64_key(stats_ptr, &keys.time_read)
+                .unwrap_or(0)
+                .saturating_add(cf_dict_u64_key(stats_ptr, &keys.time_write).unwrap_or(0)),
         });
     }
-
-    devs
+    (devs, stale)
 }
 
 /// Raw GPU device telemetry extracted from `IOAccelerator`.
@@ -1011,87 +1188,202 @@ pub(crate) struct MacosGpuRaw {
     pub(crate) vram_total: Option<u64>,
 }
 
-/// Queries `IOAccelerator` utilization and memory without scanning per-client user nodes.
-pub(crate) fn read_gpu_accelerators() -> Vec<MacosGpuRaw> {
-    let mut gpus = Vec::new();
-    // SAFETY: Static C string passed to `IOServiceMatching`; reference ownership passes to `IOServiceGetMatchingServices`.
-    let matching = unsafe { IOServiceMatching(c"IOAccelerator".as_ptr()) };
-    if matching.is_null() {
-        return gpus;
-    }
+struct GpuCfKeys {
+    perf_stats: CfRef,
+    dev_util: CfRef,
+    renderer_util: CfRef,
+    tiler_util: CfRef,
+    in_use_sys: CfRef,
+    in_use_sys_drv: CfRef,
+    vram_used_bytes: CfRef,
+    alloc_sys: CfRef,
+    vram_total_mb: CfRef,
+    vram_total_size: CfRef,
+}
 
-    let mut iter: IoIteratorT = 0;
-    let port = K_IO_MAIN_PORT_DEFAULT;
-    // SAFETY: Consumes `matching` reference and populates `iter`.
-    let kr = unsafe { IOServiceGetMatchingServices(port, matching, &raw mut iter) };
-    if kr != 0 {
-        return gpus;
+impl GpuCfKeys {
+    fn new() -> Option<Self> {
+        Some(Self {
+            perf_stats: cf_str("PerformanceStatistics")?,
+            dev_util: cf_str("Device Utilization %")?,
+            renderer_util: cf_str("Renderer Utilization %")?,
+            tiler_util: cf_str("Tiler Utilization %")?,
+            in_use_sys: cf_str("In use system memory")?,
+            in_use_sys_drv: cf_str("In use system memory (driver)")?,
+            vram_used_bytes: cf_str("vramUsedBytes")?,
+            alloc_sys: cf_str("Alloc system memory")?,
+            vram_total_mb: cf_str("VRAM,totalMB")?,
+            vram_total_size: cf_str("VRAM,totalsize")?,
+        })
     }
-    let Some(_iter_guard) = IoObject::new(iter) else {
-        return gpus;
-    };
+}
 
-    loop {
-        // SAFETY: `iter` is kept alive by `_iter_guard`.
-        let next = unsafe { IOIteratorNext(iter) };
-        let Some(svc) = IoObject::new(next) else {
-            break;
+struct CachedGpuAccelerator {
+    svc: IoObject,
+    name: String,
+    static_vram_total: Option<u64>,
+    has_perf_stats: bool,
+}
+
+/// Caches `IOAccelerator` `IoObject` handles and static GPU metadata (`model`, static VRAM size)
+/// so warm ticks query only `PerformanceStatistics`.
+#[derive(Default)]
+pub(crate) struct GpuAcceleratorCache {
+    accelerators: Vec<CachedGpuAccelerator>,
+    keys: Option<GpuCfKeys>,
+    last_discovery: Option<Instant>,
+}
+
+// SAFETY: `GpuAcceleratorCache` exclusively owns its Mach `IOKit` handles and immutable `CFStringRef`
+// keys and only mutates them under `&mut self` on the collector thread.
+unsafe impl Send for GpuAcceleratorCache {}
+
+impl std::fmt::Debug for GpuAcceleratorCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuAcceleratorCache")
+            .field("accelerator_count", &self.accelerators.len())
+            .field("has_keys", &self.keys.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl GpuAcceleratorCache {
+    fn refresh(&mut self, now: Instant) {
+        if self.keys.is_none() {
+            self.keys = GpuCfKeys::new();
+        }
+        let Some(keys) = self.keys.as_ref() else {
+            return;
         };
-        let parent_pci = {
-            let mut parent_raw: IoObjectT = 0;
-            // SAFETY: Queries direct `IOService` parent entry; non-zero return means no parent.
-            let kr = unsafe {
-                IORegistryEntryGetParentEntry(svc.0, c"IOService".as_ptr(), &raw mut parent_raw)
+        // SAFETY: Static C string passed to `IOServiceMatching`; reference ownership passes to `IOServiceGetMatchingServices`.
+        let matching = unsafe { IOServiceMatching(c"IOAccelerator".as_ptr()) };
+        if matching.is_null() {
+            return;
+        }
+        let mut iter: IoIteratorT = 0;
+        let port = K_IO_MAIN_PORT_DEFAULT;
+        // SAFETY: Consumes `matching` reference and populates `iter`.
+        if unsafe { IOServiceGetMatchingServices(port, matching, &raw mut iter) } != 0 {
+            return;
+        }
+        let Some(_iter_guard) = IoObject::new(iter) else {
+            return;
+        };
+        let mut next = Vec::new();
+        loop {
+            // SAFETY: `iter` is kept alive by `_iter_guard`.
+            let handle = unsafe { IOIteratorNext(iter) };
+            let Some(svc) = IoObject::new(handle) else {
+                break;
             };
-            (kr == 0)
-                .then(|| IoObject::new(parent_raw))
-                .flatten()
-                .filter(|parent| {
-                    // SAFETY: `parent.0` is an open `IOKit` object checked for `IOPCIDevice` conformance.
-                    unsafe { IOObjectConformsTo(parent.0, c"IOPCIDevice".as_ptr()) != 0 }
-                })
-        };
-        let name = io_entry_str(&svc, "model")
-            .or_else(|| parent_pci.as_ref().and_then(|p| io_entry_str(p, "model")))
-            .or_else(|| io_entry_str(&svc, "IOName"))
-            .or_else(|| io_entry_str(&svc, "IOClass"))
-            .unwrap_or_else(|| String::from("Apple GPU"));
+            let parent_pci = {
+                let mut parent_raw: IoObjectT = 0;
+                // SAFETY: Queries direct `IOService` parent entry; non-zero return means no parent.
+                let kr = unsafe {
+                    IORegistryEntryGetParentEntry(svc.0, c"IOService".as_ptr(), &raw mut parent_raw)
+                };
+                (kr == 0)
+                    .then(|| IoObject::new(parent_raw))
+                    .flatten()
+                    .filter(|parent| {
+                        // SAFETY: `parent.0` is an open `IOKit` object checked for `IOPCIDevice` conformance.
+                        unsafe { IOObjectConformsTo(parent.0, c"IOPCIDevice".as_ptr()) != 0 }
+                    })
+            };
+            let name = io_entry_str(&svc, "model")
+                .or_else(|| parent_pci.as_ref().and_then(|p| io_entry_str(p, "model")))
+                .or_else(|| io_entry_str(&svc, "IOName"))
+                .or_else(|| io_entry_str(&svc, "IOClass"))
+                .unwrap_or_else(|| String::from("Apple GPU"));
+            let static_vram_total =
+                io_entry_vram_bytes_keys(&svc, &keys.vram_total_mb, &keys.vram_total_size).or_else(
+                    || {
+                        parent_pci.as_ref().and_then(|p| {
+                            io_entry_vram_bytes_keys(p, &keys.vram_total_mb, &keys.vram_total_size)
+                        })
+                    },
+                );
+            let has_perf_stats = io_entry_property_key(&svc, &keys.perf_stats).is_some_and(|p| {
+                // SAFETY: `p` is a non-null owned `CFTypeRef`.
+                unsafe { CFGetTypeID(p.as_ptr()) == CFDictionaryGetTypeID() }
+            });
+            next.push(CachedGpuAccelerator {
+                svc,
+                name,
+                static_vram_total,
+                has_perf_stats,
+            });
+        }
+        self.accelerators = next;
+        self.last_discovery = Some(now);
+    }
 
-        let stats_ref = io_entry_property(&svc, "PerformanceStatistics").filter(|prop| {
+    pub(crate) fn read(&mut self, now: Instant) -> Vec<MacosGpuRaw> {
+        let mut refreshed = false;
+        if self
+            .last_discovery
+            .is_none_or(|at| now.duration_since(at) >= IOKIT_TOPOLOGY_REFRESH_INTERVAL)
+        {
+            self.refresh(now);
+            refreshed = true;
+        }
+        if self.keys.is_none() {
+            self.keys = GpuCfKeys::new();
+        }
+        let Some(keys) = self.keys.as_ref() else {
+            return Vec::new();
+        };
+        let (gpus, stale) = read_cached_gpu_accelerators(&self.accelerators, keys);
+        if stale && !refreshed {
+            self.refresh(now);
+            let Some(keys) = self.keys.as_ref() else {
+                return Vec::new();
+            };
+            return read_cached_gpu_accelerators(&self.accelerators, keys).0;
+        }
+        gpus
+    }
+}
+
+fn read_cached_gpu_accelerators(
+    accelerators: &[CachedGpuAccelerator],
+    keys: &GpuCfKeys,
+) -> (Vec<MacosGpuRaw>, bool) {
+    let mut gpus = Vec::with_capacity(accelerators.len());
+    let mut stale = false;
+    for acc in accelerators {
+        let stats_ref = io_entry_property_key(&acc.svc, &keys.perf_stats).filter(|prop| {
             // SAFETY: Non-null `CFTypeRef` check against `CFDictionaryGetTypeID`.
             unsafe { CFGetTypeID(prop.as_ptr()) == CFDictionaryGetTypeID() }
         });
-
+        if acc.has_perf_stats && stats_ref.is_none() {
+            stale = true;
+            continue;
+        }
         let (busy_pct, vram_used, stats_total) = if let Some(sref) = &stats_ref {
             let sdict = sref.as_ptr();
-            let busy = cf_dict_f32(sdict, "Device Utilization %")
-                .or_else(|| cf_dict_f32(sdict, "Renderer Utilization %"))
-                .or_else(|| cf_dict_f32(sdict, "Tiler Utilization %"))
+            let busy = cf_dict_f32_key(sdict, &keys.dev_util)
+                .or_else(|| cf_dict_f32_key(sdict, &keys.renderer_util))
+                .or_else(|| cf_dict_f32_key(sdict, &keys.tiler_util))
                 .unwrap_or(0.0);
-            let used = cf_dict_u64(sdict, "In use system memory")
-                .or_else(|| cf_dict_u64(sdict, "In use system memory (driver)"))
-                .or_else(|| cf_dict_u64(sdict, "vramUsedBytes"))
-                .or_else(|| cf_dict_u64(sdict, "Alloc system memory"))
+            let used = cf_dict_u64_key(sdict, &keys.in_use_sys)
+                .or_else(|| cf_dict_u64_key(sdict, &keys.in_use_sys_drv))
+                .or_else(|| cf_dict_u64_key(sdict, &keys.vram_used_bytes))
+                .or_else(|| cf_dict_u64_key(sdict, &keys.alloc_sys))
                 .unwrap_or(0);
-            let total = cf_dict_vram_bytes(sdict);
+            let total = cf_dict_vram_bytes_keys(sdict, &keys.vram_total_mb, &keys.vram_total_size);
             (busy, used, total)
         } else {
             (0.0, 0, None)
         };
-
-        let vram_total = stats_total
-            .or_else(|| io_entry_vram_bytes(&svc))
-            .or_else(|| parent_pci.as_ref().and_then(io_entry_vram_bytes));
-
         gpus.push(MacosGpuRaw {
-            name,
+            name: acc.name.clone(),
             busy_pct,
             vram_used,
-            vram_total,
+            vram_total: stats_total.or(acc.static_vram_total),
         });
     }
-
-    gpus
+    (gpus, stale)
 }
 
 /// Raw process counters gathered from `libproc` with stack-buffered name and explicit privilege status.
@@ -1111,6 +1403,10 @@ pub(crate) struct MacosProcRaw {
 }
 
 impl MacosProcRaw {
+    pub(crate) fn name_bytes(&self) -> ([u8; 32], u8) {
+        (self.name_buf, self.name_len)
+    }
+
     pub(crate) fn name_cow(&self) -> Cow<'_, str> {
         let len = usize::from(self.name_len).min(self.name_buf.len());
         match self.name_buf.get(..len) {
@@ -1143,33 +1439,81 @@ impl MacosProcRaw {
     }
 }
 
-/// Lists all active PIDs on the macOS host via `proc_listallpids`.
-pub(crate) fn list_all_pids() -> Vec<i32> {
+/// Process counters and identity fingerprints obtained from a single `proc_pid_rusage(RUSAGE_INFO_V2)` call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MacosProcRusage {
+    pub(crate) start_abstime: u64,
+    pub(crate) exit_abstime: u64,
+    pub(crate) uuid: [u8; 16],
+    pub(crate) cpu_time_raw: u64,
+    pub(crate) rss_bytes: u64,
+    pub(crate) io_bytes_total: u64,
+}
+
+/// Lightweight BSD identity fields returned by `PROC_PIDTBSDINFO` during staggered warm refreshes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MacosProcBsdLite {
+    pub(crate) pid: u32,
+    pub(crate) ppid: u32,
+    pub(crate) start_tvsec: u64,
+    pub(crate) start_tvusec: u64,
+    pub(crate) name_buf: [u8; 32],
+    pub(crate) name_len: u8,
+    pub(crate) is_zombie: bool,
+}
+
+/// Outcome of a cold `libproc` probe distinguishing readable processes, `EPERM`-denied PIDs, and gone/zombie PIDs.
+#[derive(Debug, Clone)]
+pub(crate) enum MacosProcProbe {
+    Sample {
+        raw: MacosProcRaw,
+        rusage: Option<MacosProcRusage>,
+    },
+    DeniedUnreadable,
+    Gone,
+}
+
+enum ProcInfoFailure {
+    PermissionDenied,
+    Gone,
+}
+
+fn classify_proc_info_error() -> ProcInfoFailure {
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(libc::EPERM | libc::EACCES) => ProcInfoFailure::PermissionDenied,
+        _ => ProcInfoFailure::Gone,
+    }
+}
+
+/// Lists all active PIDs on the macOS host via `proc_listallpids`, reusing `out` capacity.
+pub(crate) fn list_all_pids_into(out: &mut Vec<i32>) {
+    out.clear();
     // SAFETY: Null buffer queries current number of PIDs.
     let count_est = unsafe { libc::proc_listallpids(ptr::null_mut(), 0) };
     if count_est <= 0 {
-        return Vec::new();
+        return;
     }
     let cap = usize::try_from(count_est)
         .unwrap_or(0)
         .saturating_add(128)
         .min(65_536);
-    let mut pids = vec![0_i32; cap];
+    out.resize(cap, 0);
     let byte_cap = i32::try_from(cap.saturating_mul(mem::size_of::<i32>())).unwrap_or(i32::MAX);
-    // SAFETY: `pids` provides `byte_cap` writable bytes for `proc_listallpids`.
-    let actual_count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), byte_cap) };
+    // SAFETY: `out` provides `byte_cap` writable bytes for `proc_listallpids`.
+    let actual_count = unsafe { libc::proc_listallpids(out.as_mut_ptr().cast(), byte_cap) };
     if actual_count <= 0 {
-        return Vec::new();
+        out.clear();
+        return;
     }
-    let actual_usize = usize::try_from(actual_count).unwrap_or(0).min(pids.len());
-    pids.truncate(actual_usize);
-    pids.retain(|&p| p > 0);
-    pids
+    let actual_usize = usize::try_from(actual_count).unwrap_or(0).min(out.len());
+    out.truncate(actual_usize);
+    out.retain(|&p| p > 0);
 }
 
-fn read_proc_bsd(pid: i32) -> Option<libc::proc_bsdinfo> {
+fn read_proc_bsd_checked(pid: i32) -> Result<libc::proc_bsdinfo, ProcInfoFailure> {
     let mut bsd_info = MaybeUninit::<libc::proc_bsdinfo>::zeroed();
-    let bsd_size = i32::try_from(mem::size_of::<libc::proc_bsdinfo>()).ok()?;
+    let bsd_size =
+        i32::try_from(mem::size_of::<libc::proc_bsdinfo>()).map_err(|_| ProcInfoFailure::Gone)?;
     // SAFETY: `bsd_info` receives `PROC_PIDTBSDINFO` for `pid`.
     let ret = unsafe {
         libc::proc_pidinfo(
@@ -1180,16 +1524,22 @@ fn read_proc_bsd(pid: i32) -> Option<libc::proc_bsdinfo> {
             bsd_size,
         )
     };
+    if ret <= 0 {
+        return Err(classify_proc_info_error());
+    }
     if ret != bsd_size {
-        return None;
+        return Err(ProcInfoFailure::Gone);
     }
     // SAFETY: Kernel initialized full `proc_bsdinfo` structure on success.
-    Some(unsafe { bsd_info.assume_init() })
+    Ok(unsafe { bsd_info.assume_init() })
 }
 
-fn read_proc_taskall(pid: i32) -> Option<(libc::proc_bsdinfo, libc::proc_taskinfo)> {
+fn read_proc_taskall_checked(
+    pid: i32,
+) -> Result<(libc::proc_bsdinfo, libc::proc_taskinfo), ProcInfoFailure> {
     let mut all_info = MaybeUninit::<libc::proc_taskallinfo>::zeroed();
-    let all_size = i32::try_from(mem::size_of::<libc::proc_taskallinfo>()).ok()?;
+    let all_size = i32::try_from(mem::size_of::<libc::proc_taskallinfo>())
+        .map_err(|_| ProcInfoFailure::Gone)?;
     // SAFETY: `all_info` receives `PROC_PIDTASKALLINFO` for `pid`.
     let ret = unsafe {
         libc::proc_pidinfo(
@@ -1200,71 +1550,136 @@ fn read_proc_taskall(pid: i32) -> Option<(libc::proc_bsdinfo, libc::proc_taskinf
             all_size,
         )
     };
+    if ret <= 0 {
+        return Err(classify_proc_info_error());
+    }
     if ret != all_size {
-        return None;
+        return Err(ProcInfoFailure::Gone);
     }
     // SAFETY: Kernel initialized full `proc_taskallinfo` structure on success.
     let info = unsafe { all_info.assume_init() };
-    Some((info.pbsd, info.ptinfo))
+    Ok((info.pbsd, info.ptinfo))
 }
 
-/// Samples BSD metadata, Mach CPU ticks, footprint RSS, and cumulative disk IO for one PID.
-pub(crate) fn read_proc_sample(pid: i32, skip_privileged: bool, euid: u32) -> Option<MacosProcRaw> {
-    let (bsd, task_opt) = if skip_privileged && euid != 0 {
-        let bsd = read_proc_bsd(pid)?;
-        if bsd.pbi_status == libc::SZOMB || bsd.pbi_pid == 0 {
-            return None;
-        }
-        if bsd.pbi_uid != euid {
-            return Some(build_denied_proc_raw(&bsd));
-        }
-        (bsd, read_proc_taskall(pid).map(|(_, task)| task))
-    } else if let Some((bsd, task)) = read_proc_taskall(pid) {
-        (bsd, Some(task))
-    } else {
-        (read_proc_bsd(pid)?, None)
-    };
-
-    if bsd.pbi_status == libc::SZOMB || bsd.pbi_pid == 0 {
+/// Reads `RUSAGE_INFO_V2` for one PID in a single syscall.
+pub(crate) fn read_proc_rusage(pid: i32) -> Option<MacosProcRusage> {
+    let mut rusage = MaybeUninit::<libc::rusage_info_v2>::zeroed();
+    let rusage_ptr = rusage.as_mut_ptr().cast::<libc::rusage_info_t>();
+    // SAFETY: `rusage` receives `RUSAGE_INFO_V2` for `pid`.
+    let rusage_ret = unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V2, rusage_ptr) };
+    if rusage_ret != 0 {
         return None;
     }
+    // SAFETY: Kernel initialized full `rusage_info_v2` structure on success.
+    let ru = unsafe { rusage.assume_init() };
+    let rss_bytes = if ru.ri_phys_footprint > 0 {
+        ru.ri_phys_footprint
+    } else {
+        ru.ri_resident_size
+    };
+    Some(MacosProcRusage {
+        start_abstime: ru.ri_proc_start_abstime,
+        exit_abstime: ru.ri_proc_exit_abstime,
+        uuid: ru.ri_uuid,
+        cpu_time_raw: ru.ri_user_time.saturating_add(ru.ri_system_time),
+        rss_bytes,
+        io_bytes_total: ru
+            .ri_diskio_bytesread
+            .saturating_add(ru.ri_diskio_byteswritten),
+    })
+}
 
-    let task_denied = task_opt.is_none() && euid != 0 && bsd.pbi_uid != euid;
-    let can_rusage = task_opt.is_some() || euid == 0 || bsd.pbi_uid == euid;
-    let (cpu_time_raw, rss_bytes, io_bytes_total) =
-        read_proc_resource_usage(pid, task_opt, can_rusage);
-
-    let mut name_buf = [0_u8; 32];
-    let mut name_len = copy_c_char_into_stack(&bsd.pbi_name, &mut name_buf);
-    if name_len == 0 {
-        name_len = copy_c_char_into_stack(&bsd.pbi_comm, &mut name_buf);
+/// Reads current runnable thread count (`pti_numrunning`) via `PROC_PIDTASKINFO`.
+pub(crate) fn read_proc_runnable_threads(pid: i32) -> Option<u32> {
+    let mut info = MaybeUninit::<libc::proc_taskinfo>::zeroed();
+    let info_size = i32::try_from(mem::size_of::<libc::proc_taskinfo>()).ok()?;
+    let info_ptr = info.as_mut_ptr().cast();
+    // SAFETY: `info` receives `PROC_PIDTASKINFO` for `pid`.
+    let ret = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTASKINFO, 0, info_ptr, info_size) };
+    if ret != info_size {
+        return None;
     }
+    // SAFETY: Kernel initialized full `proc_taskinfo` structure on success.
+    let task = unsafe { info.assume_init() };
+    u32::try_from(task.pti_numrunning.max(0)).ok()
+}
 
-    let runnable_threads = task_opt
-        .and_then(|t| u32::try_from(t.pti_numrunning.max(0)).ok())
-        .unwrap_or(0);
-
-    Some(MacosProcRaw {
+/// Refreshes lightweight BSD metadata (`ppid`, `name`, start time, zombie flag) for a warm PID.
+pub(crate) fn read_proc_bsd_refresh(pid: i32) -> Option<MacosProcBsdLite> {
+    let bsd = read_proc_bsd_checked(pid).ok()?;
+    let (name_buf, name_len) = copy_proc_name(&bsd.pbi_name, &bsd.pbi_comm);
+    Some(MacosProcBsdLite {
         pid: bsd.pbi_pid,
         ppid: bsd.pbi_ppid,
         start_tvsec: bsd.pbi_start_tvsec,
         start_tvusec: bsd.pbi_start_tvusec,
         name_buf,
         name_len,
-        cpu_time_raw,
-        rss_bytes,
-        io_bytes_total,
-        runnable_threads,
-        task_denied,
+        is_zombie: bsd.pbi_status == libc::SZOMB || bsd.pbi_pid == 0,
     })
 }
 
-fn build_denied_proc_raw(bsd: &libc::proc_bsdinfo) -> MacosProcRaw {
-    let mut name_buf = [0_u8; 32];
-    let mut name_len = copy_c_char_into_stack(&bsd.pbi_name, &mut name_buf);
-    if name_len == 0 {
-        name_len = copy_c_char_into_stack(&bsd.pbi_comm, &mut name_buf);
+/// Cold probe reading full BSD/task metadata plus `rusage_info_v2`, surfacing `EPERM` distinctly.
+pub(crate) fn read_proc_sample_cold(pid: i32, euid: u32) -> MacosProcProbe {
+    let (bsd, task_opt) = match read_proc_taskall_checked(pid) {
+        Ok((bsd, task)) => (bsd, Some(task)),
+        Err(ProcInfoFailure::Gone) => return MacosProcProbe::Gone,
+        Err(ProcInfoFailure::PermissionDenied) => match read_proc_bsd_checked(pid) {
+            Ok(bsd) => (bsd, None),
+            Err(ProcInfoFailure::PermissionDenied) if euid != 0 => {
+                return MacosProcProbe::DeniedUnreadable;
+            }
+            Err(_) => return MacosProcProbe::Gone,
+        },
+    };
+
+    if bsd.pbi_status == libc::SZOMB || bsd.pbi_pid == 0 {
+        return MacosProcProbe::Gone;
     }
+
+    if task_opt.is_none() && euid != 0 && bsd.pbi_uid != euid {
+        return MacosProcProbe::Sample {
+            raw: build_denied_proc_raw(&bsd),
+            rusage: None,
+        };
+    }
+
+    let rusage = read_proc_rusage(pid);
+    let (cpu_time_raw, rss_bytes, io_bytes_total) = match (&rusage, task_opt) {
+        (Some(ru), _) => (Some(ru.cpu_time_raw), ru.rss_bytes, Some(ru.io_bytes_total)),
+        (None, Some(task)) => (
+            Some(task.pti_total_user.saturating_add(task.pti_total_system)),
+            task.pti_resident_size,
+            None,
+        ),
+        (None, None) => (None, 0, None),
+    };
+
+    let (name_buf, name_len) = copy_proc_name(&bsd.pbi_name, &bsd.pbi_comm);
+    let runnable_threads = task_opt
+        .and_then(|t| u32::try_from(t.pti_numrunning.max(0)).ok())
+        .unwrap_or(0);
+
+    MacosProcProbe::Sample {
+        raw: MacosProcRaw {
+            pid: bsd.pbi_pid,
+            ppid: bsd.pbi_ppid,
+            start_tvsec: bsd.pbi_start_tvsec,
+            start_tvusec: bsd.pbi_start_tvusec,
+            name_buf,
+            name_len,
+            cpu_time_raw,
+            rss_bytes,
+            io_bytes_total,
+            runnable_threads,
+            task_denied: false,
+        },
+        rusage,
+    }
+}
+
+fn build_denied_proc_raw(bsd: &libc::proc_bsdinfo) -> MacosProcRaw {
+    let (name_buf, name_len) = copy_proc_name(&bsd.pbi_name, &bsd.pbi_comm);
     MacosProcRaw {
         pid: bsd.pbi_pid,
         ppid: bsd.pbi_ppid,
@@ -1277,51 +1692,6 @@ fn build_denied_proc_raw(bsd: &libc::proc_bsdinfo) -> MacosProcRaw {
         io_bytes_total: None,
         runnable_threads: 0,
         task_denied: true,
-    }
-}
-
-fn read_proc_resource_usage(
-    pid: i32,
-    task_opt: Option<libc::proc_taskinfo>,
-    can_rusage: bool,
-) -> (Option<u64>, u64, Option<u64>) {
-    if can_rusage {
-        let mut rusage = MaybeUninit::<libc::rusage_info_v4>::zeroed();
-        // SAFETY: `rusage` receives `RUSAGE_INFO_V4` for `pid`.
-        let rusage_ret = unsafe {
-            libc::proc_pid_rusage(
-                pid,
-                libc::RUSAGE_INFO_V4,
-                rusage.as_mut_ptr().cast::<libc::rusage_info_t>(),
-            )
-        };
-        if rusage_ret == 0 {
-            // SAFETY: Kernel initialized full `rusage_info_v4` structure on success.
-            let ru = unsafe { rusage.assume_init() };
-            let rss = if ru.ri_phys_footprint > 0 {
-                ru.ri_phys_footprint
-            } else {
-                ru.ri_resident_size
-            };
-            return (
-                Some(ru.ri_user_time.saturating_add(ru.ri_system_time)),
-                rss,
-                Some(
-                    ru.ri_diskio_bytesread
-                        .saturating_add(ru.ri_diskio_byteswritten),
-                ),
-            );
-        }
-    }
-
-    if let Some(task) = task_opt {
-        (
-            Some(task.pti_total_user.saturating_add(task.pti_total_system)),
-            task.pti_resident_size,
-            None,
-        )
-    } else {
-        (None, 0, None)
     }
 }
 
@@ -1452,10 +1822,17 @@ pub(crate) struct MacosPowerRaw {
     pub(crate) priming: bool,
 }
 
+const IOREPORT_POLL_INTERVAL: Duration = Duration::from_millis(2_850);
+
 /// Dynamic `libIOReport.dylib` sampler providing sudoless Apple Silicon CPU and GPU package watts.
+///
+/// Subscribes only to matching CPU/GPU energy channels and refreshes on a ~3s cadence to keep
+/// kernel sample overhead low while avoiding 1 Hz timer-jitter beat.
 pub(crate) struct IoReportSampler {
     prev_sample: Option<(CfRef, Instant)>,
+    cached_power: Option<(MacosPowerRaw, Instant)>,
     cpu_energy_state: MacosCpuEnergyState,
+    channels_key: CfRef,
     subbed: CfRef,
     sub: CfRef,
     create_samples: FnSamp,
@@ -1474,8 +1851,61 @@ impl std::fmt::Debug for IoReportSampler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IoReportSampler")
             .field("has_prev_sample", &self.prev_sample.is_some())
+            .field("has_cached_power", &self.cached_power.is_some())
             .finish_non_exhaustive()
     }
+}
+
+fn filter_energy_channels(
+    channels_dict: &CfRef,
+    channels_key: &CfRef,
+    channel_name: FnChName,
+) -> Option<CfRef> {
+    let arr_ptr = cf_dict_get_key(channels_dict.as_ptr(), channels_key)?;
+    // SAFETY: Validates `arr_ptr` is a `CFArrayRef` before indexing.
+    if unsafe { CFGetTypeID(arr_ptr) != CFArrayGetTypeID() } {
+        return None;
+    }
+    // SAFETY: Creates mutable CFArray using standard CoreFoundation retain/release callbacks.
+    let filtered_raw = unsafe {
+        CFArrayCreateMutable(
+            K_CF_ALLOCATOR_DEFAULT,
+            8,
+            (&raw const kCFTypeArrayCallBacks).cast(),
+        )
+    };
+    let filtered = CfRef::from_owned(filtered_raw.cast_const())?;
+    // SAFETY: Verified `arr_ptr` is a `CFArrayRef`.
+    let count = unsafe { CFArrayGetCount(arr_ptr) };
+    for idx in 0..count {
+        // SAFETY: `idx` is within `0..count`.
+        let chan = unsafe { CFArrayGetValueAtIndex(arr_ptr, idx) };
+        if chan.is_null() {
+            continue;
+        }
+        // SAFETY: Validates `chan` is a `CFDictionaryRef` before passing to `channel_name`.
+        if unsafe { CFGetTypeID(chan) != CFDictionaryGetTypeID() } {
+            continue;
+        }
+        // SAFETY: `chan` is a verified `IOReport` channel dictionary.
+        let name_ptr = unsafe { channel_name(chan) };
+        if cf_to_string(name_ptr).is_some_and(|name| classify_macos_energy_channel(&name).is_some())
+        {
+            // SAFETY: `filtered` is an owned mutable `CFArrayRef` using `kCFTypeArrayCallBacks`.
+            unsafe { CFArrayAppendValue(filtered.as_mut_ptr(), chan) };
+        }
+    }
+    // SAFETY: `filtered` is an owned `CFArrayRef`.
+    if unsafe { CFArrayGetCount(filtered.as_ptr()) } == 0 {
+        return None;
+    }
+    let dict = channels_dict.as_ptr();
+    // SAFETY: Clones `channels_dict` into a mutable copy so `filtered` can replace the full array.
+    let copy_raw = unsafe { CFDictionaryCreateMutableCopy(K_CF_ALLOCATOR_DEFAULT, 0, dict) };
+    let copy = CfRef::from_owned(copy_raw.cast_const())?;
+    // SAFETY: Sets `"IOReportChannels"` to the retained subset array on the owned mutable copy.
+    unsafe { CFDictionarySetValue(copy.as_mut_ptr(), channels_key.as_ptr(), filtered.as_ptr()) };
+    Some(copy)
 }
 
 impl IoReportSampler {
@@ -1499,16 +1929,18 @@ impl IoReportSampler {
         let simple_int: FnChInt = unsafe { dylib.symbol(c"IOReportSimpleGetIntegerValue") }?;
 
         let group = cf_str("Energy Model")?;
+        let channels_key = cf_str("IOReportChannels")?;
         // SAFETY: Valid `CFStringRef` energy group name returns owned `IOReport` channels dictionary.
         let chan_raw = unsafe { copy_ch(group.as_ptr(), ptr::null(), 0, 0, 0) };
         let channels = CfRef::from_owned(chan_raw)?;
+        let filtered_channels = filter_energy_channels(&channels, &channels_key, channel_name)?;
 
         let mut subbed_raw: CfMutableDictionaryRef = ptr::null_mut();
-        // SAFETY: Creates `IOReport` subscription against `channels` and populates `subbed_raw`.
+        // SAFETY: Creates `IOReport` subscription against the subsetted channels dictionary.
         let sub_raw = unsafe {
             create_sub(
                 ptr::null(),
-                channels.as_mut_ptr(),
+                filtered_channels.as_mut_ptr(),
                 &raw mut subbed_raw,
                 0,
                 ptr::null(),
@@ -1524,7 +1956,9 @@ impl IoReportSampler {
 
         Some(Self {
             prev_sample,
+            cached_power: None,
             cpu_energy_state: MacosCpuEnergyState::default(),
+            channels_key,
             subbed,
             sub,
             create_samples,
@@ -1537,62 +1971,92 @@ impl IoReportSampler {
         })
     }
 
-    pub(crate) fn sample_watts(&mut self, now: Instant) -> MacosPowerRaw {
+    /// Returns `(reading, refreshed)` where `refreshed` is `true` only when new kernel energy
+    /// samples were read on this tick.
+    pub(crate) fn sample_watts(&mut self, now: Instant) -> (MacosPowerRaw, bool) {
+        if let Some((cached, at)) = self.cached_power
+            && now.duration_since(at) < IOREPORT_POLL_INTERVAL
+        {
+            return (cached, false);
+        }
+
         if self
             .prev_sample
             .as_ref()
             .is_some_and(|(_, prev_at)| now.duration_since(*prev_at).as_secs_f64() <= 0.005)
         {
-            return MacosPowerRaw {
-                cpu_alive: self.cpu_energy_state.is_alive(),
-                priming: true,
-                ..MacosPowerRaw::default()
-            };
+            return (
+                MacosPowerRaw {
+                    cpu_alive: self.cpu_energy_state.is_alive(),
+                    priming: true,
+                    ..MacosPowerRaw::default()
+                },
+                false,
+            );
         }
+
+        let elapsed_ms = self
+            .prev_sample
+            .as_ref()
+            .map_or(IOREPORT_POLL_INTERVAL.as_millis() as u64, |(_, prev_at)| {
+                now.duration_since(*prev_at).as_millis() as u64
+            });
 
         // SAFETY: `self.sub` and `self.subbed` remain valid owned CF objects for `self`'s lifetime.
         let cur_raw = unsafe {
             (self.create_samples)(self.sub.as_ptr(), self.subbed.as_mut_ptr(), ptr::null())
         };
         let Some(cur) = CfRef::from_owned(cur_raw) else {
-            self.cpu_energy_state.record_sample(None);
-            return MacosPowerRaw {
+            self.cpu_energy_state
+                .record_sample_with_dt_ms(None, elapsed_ms);
+            let raw = MacosPowerRaw {
                 cpu_alive: self.cpu_energy_state.is_alive(),
                 priming: false,
                 ..MacosPowerRaw::default()
             };
+            self.cached_power = Some((raw, now));
+            return (raw, true);
         };
 
         let Some((prev, prev_at)) = self.prev_sample.take() else {
             self.prev_sample = Some((cur, now));
-            return MacosPowerRaw {
-                cpu_alive: self.cpu_energy_state.is_alive(),
-                priming: true,
-                ..MacosPowerRaw::default()
-            };
+            return (
+                MacosPowerRaw {
+                    cpu_alive: self.cpu_energy_state.is_alive(),
+                    priming: true,
+                    ..MacosPowerRaw::default()
+                },
+                false,
+            );
         };
 
         let dt = now.duration_since(prev_at).as_secs_f64();
+        let dt_ms = (dt * 1_000.0).round() as u64;
         // SAFETY: Both `prev` and `cur` are valid `IOReport` sample dictionaries.
         let delta_raw = unsafe { (self.create_delta)(prev.as_ptr(), cur.as_ptr(), ptr::null()) };
         self.prev_sample = Some((cur, now));
 
         let Some(delta_dict) = CfRef::from_owned(delta_raw) else {
-            self.cpu_energy_state.record_sample(None);
-            return MacosPowerRaw {
+            self.cpu_energy_state.record_sample_with_dt_ms(None, dt_ms);
+            let raw = MacosPowerRaw {
                 cpu_alive: self.cpu_energy_state.is_alive(),
                 priming: false,
                 ..MacosPowerRaw::default()
             };
+            self.cached_power = Some((raw, now));
+            return (raw, true);
         };
         let (pkg_cpu_w, gfx_w) = self.extract_watts_from_delta(delta_dict.as_ptr(), dt);
-        self.cpu_energy_state.record_sample(pkg_cpu_w);
-        MacosPowerRaw {
+        self.cpu_energy_state
+            .record_sample_with_dt_ms(pkg_cpu_w, dt_ms);
+        let raw = MacosPowerRaw {
             cpu_w: pkg_cpu_w,
             cpu_alive: self.cpu_energy_state.is_alive(),
             gpu_w: gfx_w,
             priming: false,
-        }
+        };
+        self.cached_power = Some((raw, now));
+        (raw, true)
     }
 
     fn extract_watts_from_delta(
@@ -1602,7 +2066,7 @@ impl IoReportSampler {
     ) -> (Option<f32>, Option<f32>) {
         const K_IOREPORT_FORMAT_SIMPLE: u8 = 1;
 
-        let Some(arr_ptr) = cf_dict_get(delta_dict, "IOReportChannels") else {
+        let Some(arr_ptr) = cf_dict_get_key(delta_dict, &self.channels_key) else {
             return (None, None);
         };
         // SAFETY: Validates `arr_ptr` is a `CFArrayRef` before indexing.

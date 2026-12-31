@@ -909,6 +909,14 @@ fn macos_cpu_energy_state_recovers_after_three_consecutive_zeros() {
     state.record_sample(Some(3.4));
     assert!(state.is_alive());
 
+    // At a ~3s IOReport cadence, one ~2.85s zero window immediately triggers SMC fallback.
+    state.record_sample_with_dt_ms(Some(4.0), 2_850);
+    assert!(state.is_alive());
+    state.record_sample_with_dt_ms(Some(0.0), 2_850);
+    assert!(!state.is_alive());
+    state.record_sample_with_dt_ms(Some(1.8), 2_850);
+    assert!(state.is_alive());
+
     assert!(is_supported_smc_data_type(*b"flt "));
     assert!(is_supported_smc_data_type(*b"sp78"));
     assert!(!is_supported_smc_data_type(*b"hex_"));
