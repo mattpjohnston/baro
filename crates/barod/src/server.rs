@@ -796,20 +796,11 @@ fn decode_hex_32(raw: &str) -> Option<[u8; 32]> {
     }
     let mut out = [0_u8; 32];
     for (dst, &[hi_b, lo_b]) in out.iter_mut().zip(pairs) {
-        let hi = hex_nibble(hi_b)?;
-        let lo = hex_nibble(lo_b)?;
+        let hi = baro_core::mcp::hex_nibble(hi_b)?;
+        let lo = baro_core::mcp::hex_nibble(lo_b)?;
         *dst = (hi << 4) | lo;
     }
     Some(out)
-}
-
-const fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }
 
 pub(crate) fn is_tcp_listener_closed_within(addr: SocketAddr, timeout: Duration) -> bool {

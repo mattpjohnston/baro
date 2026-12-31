@@ -13,6 +13,8 @@ pub mod fleet_ui;
 pub mod handoff_cli;
 pub mod host_manager;
 pub mod lens_manager;
+pub mod mcp_cli;
+pub mod mcp_ui;
 pub mod pair_cli;
 pub mod prefs_cli;
 pub mod report_cli;

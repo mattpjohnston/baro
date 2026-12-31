@@ -1002,13 +1002,20 @@ fn aggregate_cgroups(
     out
 }
 
-/// Builds a deterministic synthetic [`SizingReport`] for `--demo` CLI, TUI, and GUI flows.
+/// Returns the deterministic synthetic raw dataset used by [`demo_sizing_report`].
 #[must_use]
-pub fn demo_sizing_report(
+pub(crate) fn demo_sizing_dataset(
     scenario: SimScenario,
     window: SizingWindow,
-    cgroup_filter: Option<&str>,
-) -> SizingReport {
+) -> (
+    SizingHostMeta,
+    Vec<RollupBucket>,
+    Vec<CgroupRollupSample>,
+    Vec<RollupEvent>,
+    u64,
+    u64,
+    RollupTier,
+) {
     let now_ms = 1_765_320_119_000_u64;
     let (from_ms, to_ms) = window.resolve_bounds(now_ms);
     let tier = window.preferred_tier(now_ms);
@@ -1023,6 +1030,18 @@ pub fn demo_sizing_report(
         SimScenario::AgentsMemory => demo_macos_series(from_ms, step_ms, count),
         SimScenario::GamingStutter => demo_windows_series(from_ms, step_ms, count),
     };
+    (host, buckets, cgroups, events, from_ms, to_ms, tier)
+}
+
+/// Builds a deterministic synthetic [`SizingReport`] for `--demo` CLI, TUI, and GUI flows.
+#[must_use]
+pub fn demo_sizing_report(
+    scenario: SimScenario,
+    window: SizingWindow,
+    cgroup_filter: Option<&str>,
+) -> SizingReport {
+    let (host, buckets, cgroups, events, from_ms, to_ms, tier) =
+        demo_sizing_dataset(scenario, window);
     evaluate_sizing_report(SizingQueryInput {
         host: Some(&host),
         window,

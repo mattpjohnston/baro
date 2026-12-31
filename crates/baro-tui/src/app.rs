@@ -46,6 +46,7 @@ use crate::host_manager::{HostCommand, HostEvent, HostKeyOutcome, HostManagerSta
 use crate::lens_manager::{
     LensCommand, LensEvent, LensKeyOutcome, LensManagerState, LensSaveIntent,
 };
+use crate::mcp_ui::{McpKeyOutcome, McpUiState, handle_mcp_key};
 use crate::settings::{
     DaemonSettingsEditor, SettingsCommand, SettingsEvent, SettingsKeyOutcome, SettingsRequest,
     SettingsResponse, SettingsTarget,
@@ -86,6 +87,7 @@ pub enum InputMode {
     Backup,
     Diagnostics,
     Sizing,
+    Mcp,
 }
 
 /// Playback cursor state eliminating invalid `paused` + `scrub_timestamp_ms` combinations.
@@ -274,6 +276,7 @@ pub struct AppState {
     pub backup_ui: BackupUiState,
     pub diagnostics: DiagnosticsUiState,
     pub sizing: SizingUiState,
+    pub mcp: McpUiState,
     pub fleet: FleetViewState,
     fleet_viewport_rows: Cell<usize>,
     pub lens_notice: Option<String>,
@@ -347,6 +350,7 @@ impl AppState {
             backup_ui: BackupUiState::default(),
             diagnostics: DiagnosticsUiState::default(),
             sizing: SizingUiState::default(),
+            mcp: McpUiState::default(),
             fleet: FleetViewState::default(),
             fleet_viewport_rows: Cell::new(12),
             lens_notice: None,
@@ -442,6 +446,7 @@ impl AppState {
             backup_ui: BackupUiState::default(),
             diagnostics: DiagnosticsUiState::default(),
             sizing: SizingUiState::default(),
+            mcp: McpUiState::default(),
             fleet: FleetViewState::default(),
             fleet_viewport_rows: Cell::new(12),
             lens_notice: None,
@@ -706,6 +711,7 @@ impl AppState {
             InputMode::Backup => Some("backup"),
             InputMode::Diagnostics => Some("diagnostics"),
             InputMode::Sizing => Some("sizing"),
+            InputMode::Mcp => Some("mcp"),
             InputMode::ReportPreview => {
                 if self.offline_only {
                     Some("report_offline")
@@ -2463,6 +2469,7 @@ impl AppState {
             InputMode::Backup => return self.handle_backup_key(key),
             InputMode::Diagnostics => return self.handle_diagnostics_key(key),
             InputMode::Sizing => return self.handle_sizing_mode_key(key),
+            InputMode::Mcp => return self.handle_mcp_mode_key(key),
             InputMode::Normal => {}
         }
 
@@ -2505,6 +2512,7 @@ impl AppState {
             }
             KeyCode::Char('F') if self.open_fleet_overview() => return LoopAction::Redraw,
             KeyCode::Char('S') if self.open_sizing() => return LoopAction::Redraw,
+            KeyCode::Char('M') if self.open_mcp_access() => return LoopAction::Redraw,
             KeyCode::Char('a') => {
                 self.open_client_preferences();
                 return LoopAction::Redraw;
@@ -3080,6 +3088,30 @@ impl AppState {
                 self.request_sizing_window(self.sizing.load.window);
                 LoopAction::Redraw
             }
+        }
+    }
+
+    /// Opens the MCP read-only access grant panel (`M`); unavailable while viewing an offline report.
+    pub fn open_mcp_access(&mut self) -> bool {
+        if self.offline_only {
+            return false;
+        }
+        let path = barod::mcp::default_grants_path();
+        self.mcp.open(&path, self.settings.demo_mode);
+        self.input_mode = InputMode::Mcp;
+        true
+    }
+
+    fn handle_mcp_mode_key(&mut self, key: KeyEvent) -> LoopAction {
+        let path = barod::mcp::default_grants_path();
+        match handle_mcp_key(&mut self.mcp, key, &path) {
+            McpKeyOutcome::Ignore => LoopAction::Ignore,
+            McpKeyOutcome::Redraw => LoopAction::Redraw,
+            McpKeyOutcome::Close => {
+                self.input_mode = InputMode::Normal;
+                LoopAction::Redraw
+            }
+            McpKeyOutcome::Quit => LoopAction::Quit,
         }
     }
 

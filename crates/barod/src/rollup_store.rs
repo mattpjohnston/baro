@@ -1437,12 +1437,21 @@ fn read_buckets_for_tier(
     Ok(out)
 }
 
+fn matches_cgroup(path: &str, pat: &str, redacted: bool) -> bool {
+    if redacted {
+        baro_core::mcp::mcp_cgroup_matches_filter(path, pat)
+    } else {
+        cgroup_matches_filter(path, pat)
+    }
+}
+
 fn read_cgroup_summaries(
     conn: &Connection,
     tier: RollupTier,
     from_ms: u64,
     to_ms: u64,
     filter: Option<&str>,
+    redacted_filter: bool,
 ) -> Result<Vec<CgroupSizingSummary>, RollupStoreError> {
     let Some(table) = cgroup_table_name(tier) else {
         return Ok(Vec::new());
@@ -1451,7 +1460,7 @@ fn read_cgroup_summaries(
     let matching: Vec<(i64, String)> = dict_stmt
         .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
         .filter_map(Result::ok)
-        .filter(|(_, path)| filter.is_none_or(|pat| cgroup_matches_filter(path, pat)))
+        .filter(|(_, path)| filter.is_none_or(|pat| matches_cgroup(path, pat, redacted_filter)))
         .collect();
     if matching.is_empty() {
         return Ok(Vec::new());
@@ -1490,6 +1499,7 @@ fn read_events(
     from_ms: u64,
     to_ms: u64,
     cgroup_filter: Option<&str>,
+    redacted_filter: bool,
 ) -> Result<(Vec<RollupEvent>, usize), RollupStoreError> {
     let filter = cgroup_filter.map(str::trim).filter(|s| !s.is_empty());
     if let Some(pat) = filter {
@@ -1507,7 +1517,7 @@ fn read_events(
             let cgroup_path: Option<String> = r.get(3)?;
             if !cgroup_path
                 .as_deref()
-                .is_some_and(|p| cgroup_matches_filter(p, pat))
+                .is_some_and(|p| matches_cgroup(p, pat, redacted_filter))
             {
                 continue;
             }
@@ -1575,6 +1585,112 @@ pub fn query_sizing_report(
     cgroup_filter: Option<&str>,
     now_ms: u64,
 ) -> Result<SizingReport, RollupStoreError> {
+    query_sizing_report_inner(db_path, window, cgroup_filter, now_ms, false)
+}
+
+/// Queries the local SQLite rollup database read-only, matching `cgroup_filter` strictly
+/// against redacted cgroup paths so callers cannot probe redacted path segments.
+///
+/// # Errors
+/// Rejects symlinks, newer schema versions, and unreadable/corrupt SQLite files.
+pub fn query_sizing_report_redacted_filter(
+    db_path: &Path,
+    window: SizingWindow,
+    cgroup_filter: Option<&str>,
+    now_ms: u64,
+) -> Result<SizingReport, RollupStoreError> {
+    query_sizing_report_inner(db_path, window, cgroup_filter, now_ms, true)
+}
+
+struct WindowRollupData {
+    tier: Option<RollupTier>,
+    buckets: Vec<RollupBucket>,
+    cgroups: Vec<CgroupSizingSummary>,
+}
+
+fn read_buckets_and_cgroups_for_window(
+    conn: &Connection,
+    window: SizingWindow,
+    from_ms: u64,
+    to_ms: u64,
+    now_ms: u64,
+    cgroup_filter: Option<&str>,
+    redacted_filter: bool,
+) -> Result<WindowRollupData, RollupStoreError> {
+    let preferred = window.preferred_tier(now_ms);
+    let mut chosen_tier = None;
+    let mut buckets = Vec::new();
+    for tier in tier_fallback_order(preferred) {
+        let rows = read_buckets_for_tier(conn, tier, from_ms, to_ms)?;
+        if !rows.is_empty() {
+            chosen_tier = Some(tier);
+            buckets = rows;
+            break;
+        }
+    }
+    let cg_tier = match chosen_tier {
+        Some(RollupTier::FiveMin) => RollupTier::FiveMin,
+        _ => RollupTier::OneMin,
+    };
+    let mut cgroups = read_cgroup_summaries(
+        conn,
+        cg_tier,
+        from_ms,
+        to_ms,
+        cgroup_filter,
+        redacted_filter,
+    )?;
+    if cgroups.is_empty() && cg_tier == RollupTier::OneMin {
+        cgroups = read_cgroup_summaries(
+            conn,
+            RollupTier::FiveMin,
+            from_ms,
+            to_ms,
+            cgroup_filter,
+            redacted_filter,
+        )?;
+    }
+    Ok(WindowRollupData {
+        tier: chosen_tier,
+        buckets,
+        cgroups,
+    })
+}
+
+/// Queries all matching cgroup rollup summaries uncapped, matching `cgroup_filter` strictly
+/// against redacted cgroup paths. Returns an empty vector when the database file is absent.
+///
+/// # Errors
+/// Rejects symlinks, newer schema versions, and unreadable/corrupt SQLite files.
+pub fn query_rollup_cgroups_redacted(
+    db_path: &Path,
+    window: SizingWindow,
+    cgroup_filter: Option<&str>,
+    now_ms: u64,
+) -> Result<Vec<CgroupSizingSummary>, RollupStoreError> {
+    let (from_ms, to_ms) = window.resolve_bounds(now_ms);
+    let Some(conn) = open_ro(db_path)? else {
+        return Ok(Vec::new());
+    };
+    let data = read_buckets_and_cgroups_for_window(
+        &conn,
+        window,
+        from_ms,
+        to_ms,
+        now_ms,
+        cgroup_filter,
+        true,
+    )?;
+    Ok(data.cgroups)
+}
+
+fn query_sizing_report_inner(
+    db_path: &Path,
+    window: SizingWindow,
+    cgroup_filter: Option<&str>,
+    now_ms: u64,
+    redacted_filter: bool,
+) -> Result<SizingReport, RollupStoreError> {
     let (from_ms, to_ms) = window.resolve_bounds(now_ms);
     let Some(conn) = open_ro(db_path)? else {
         return Ok(evaluate_sizing_report(SizingQueryInput {
@@ -1592,26 +1708,34 @@ pub fn query_sizing_report(
         }));
     };
     let host = read_host_meta(&conn);
-    let preferred = window.preferred_tier(now_ms);
-    let mut chosen_tier = None;
-    let mut buckets = Vec::new();
-    for tier in tier_fallback_order(preferred) {
-        let rows = read_buckets_for_tier(&conn, tier, from_ms, to_ms)?;
-        if !rows.is_empty() {
-            chosen_tier = Some(tier);
-            buckets = rows;
-            break;
+    let WindowRollupData {
+        tier: chosen_tier,
+        buckets,
+        mut cgroups,
+    } = read_buckets_and_cgroups_for_window(
+        &conn,
+        window,
+        from_ms,
+        to_ms,
+        now_ms,
+        cgroup_filter,
+        redacted_filter,
+    )?;
+    let (mut events, total_events) =
+        read_events(&conn, from_ms, to_ms, cgroup_filter, redacted_filter)?;
+    if redacted_filter {
+        // Redact before evaluate_sizing_report re-applies cgroup_filter so raw segments
+        // can never act as a glob oracle and redacted filters (e.g. user-[uid].slice) match.
+        for cg in &mut cgroups {
+            cg.path = baro_core::mcp::redact_cgroup_path(&cg.path);
+        }
+        for ev in &mut events {
+            ev.cgroup_path = ev
+                .cgroup_path
+                .as_deref()
+                .map(baro_core::mcp::redact_cgroup_path);
         }
     }
-    let cg_tier = match chosen_tier {
-        Some(RollupTier::FiveMin) => RollupTier::FiveMin,
-        _ => RollupTier::OneMin,
-    };
-    let mut cgroups = read_cgroup_summaries(&conn, cg_tier, from_ms, to_ms, cgroup_filter)?;
-    if cgroups.is_empty() && cg_tier == RollupTier::OneMin {
-        cgroups = read_cgroup_summaries(&conn, RollupTier::FiveMin, from_ms, to_ms, cgroup_filter)?;
-    }
-    let (events, total_events) = read_events(&conn, from_ms, to_ms, cgroup_filter)?;
     Ok(evaluate_sizing_report(SizingQueryInput {
         host: host.as_ref(),
         window,

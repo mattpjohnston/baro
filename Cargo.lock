@@ -635,6 +635,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+ "subtle",
 ]
 
 [[package]]

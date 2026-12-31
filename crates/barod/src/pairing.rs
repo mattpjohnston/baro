@@ -510,7 +510,7 @@ fn read_verified_regular_file(
     Ok(buf)
 }
 
-fn open_nofollow_readonly(path: &Path) -> Result<File, String> {
+pub(crate) fn open_nofollow_readonly(path: &Path) -> Result<File, String> {
     let mut opts = OpenOptions::new();
     let _ = opts.read(true);
     #[cfg(unix)]
@@ -528,7 +528,7 @@ fn open_nofollow_readonly(path: &Path) -> Result<File, String> {
 }
 
 #[cfg(unix)]
-const fn unix_open_nofollow_flags() -> i32 {
+pub(crate) const fn unix_open_nofollow_flags() -> i32 {
     #[cfg(all(
         target_os = "linux",
         any(
