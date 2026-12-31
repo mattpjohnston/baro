@@ -519,7 +519,7 @@ mod tests {
             std::os::unix::fs::symlink(&tray_bin, &tray_link).expect("tray symlink");
             assert_eq!(
                 resolve_gui_binary_from(&tray_link, None).expect("canonical sibling"),
-                gui_bin
+                fs::canonicalize(&gui_bin).expect("canonical gui")
             );
         }
 
