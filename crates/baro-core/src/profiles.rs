@@ -431,7 +431,7 @@ impl LensBook {
         let mut consecutive = 0;
         for i in (0..history.len()).rev() {
             let Some(sample) = history.get(i) else { break };
-            let choice = self.resolved(index, sample);
+            let choice = self.resolved(index, &sample);
             consecutive = if previous == Some(choice) {
                 consecutive + 1
             } else {

@@ -2196,3 +2196,171 @@ fn failed_retry_dial_after_pre_hello_eof_does_not_leak_legacy_subscribe() {
     let _ = unix_h.join();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn read_backfill_exchange(
+    addr: SocketAddr,
+    req: &ClientRequest,
+    expect_session_meta: bool,
+    expect_compressed: bool,
+) -> Result<(usize, Vec<SystemSnapshot>), Box<dyn std::error::Error>> {
+    use baro_core::protocol::decode_backfill_frames;
+    use std::io::Read;
+
+    let read_raw_msg =
+        |stream: &mut TcpStream| -> Result<(usize, ServerMessage), Box<dyn std::error::Error>> {
+            let mut hdr = [0_u8; 4];
+            stream.read_exact(&mut hdr)?;
+            let len = usize::try_from(u32::from_be_bytes(hdr))?;
+            let mut body = vec![0_u8; len];
+            stream.read_exact(&mut body)?;
+            let msg: ServerMessage = baro_core::protocol::decode_message(&body)?;
+            Ok((4 + len, msg))
+        };
+
+    let mut sock = TcpStream::connect(addr)?;
+    sock.set_read_timeout(Some(Duration::from_secs(5)))?;
+    write_frame(&mut sock, req)?;
+    assert!(matches!(
+        read_raw_msg(&mut sock)?.1,
+        ServerMessage::Hello { .. }
+    ));
+    if expect_session_meta {
+        assert!(matches!(
+            read_raw_msg(&mut sock)?.1,
+            ServerMessage::SessionMeta(_)
+        ));
+    }
+    let mut wire_bytes = 0_usize;
+    let mut dec = DeltaDecoder::new();
+    let mut snaps = Vec::new();
+    loop {
+        let (n, msg) = read_raw_msg(&mut sock)?;
+        wire_bytes += n;
+        let (frames, done) = match (expect_compressed, msg) {
+            (true, ServerMessage::CompressedBackfill { payload, done }) => {
+                (decode_backfill_frames(&payload)?, done)
+            }
+            (false, ServerMessage::Backfill { frames, done }) => {
+                for frame in &frames {
+                    assert!(
+                        !matches!(frame, StreamFrame::CompressedFull(_)),
+                        "uncompressed request must never emit CompressedFull"
+                    );
+                }
+                (frames, done)
+            }
+            (_, other) => {
+                assert!(
+                    !expect_compressed && matches!(other, ServerMessage::Backfill { .. }),
+                    "unexpected backfill variant (expect_compressed={expect_compressed}): {other:?}"
+                );
+                break;
+            }
+        };
+        for frame in frames {
+            snaps.push(dec.decode(frame)?);
+        }
+        if done {
+            break;
+        }
+    }
+    Ok((wire_bytes, snaps))
+}
+
+#[test]
+fn compressed_subscribe_and_window_shrink_wire_bytes_while_legacy_stays_uncompressed() {
+    let mut collector = DenseHostCollector::new(71, SimScenario::MlDataloader, "wire-comp", 240);
+    let mut preseed = Vec::with_capacity(6);
+    for _ in 0..6 {
+        preseed.push(collector.collect().expect("dense snap"));
+    }
+    let server = DaemonServer::spawn(
+        collector,
+        DaemonConfig {
+            history_capacity: NonZeroUsize::new(32).expect("cap"),
+            tick_ms: 60_000,
+            preseed,
+            max_backfill_batch_bytes: 512 * 1024,
+            max_tcp_clients: NonZeroUsize::new(8).expect("clients"),
+            ..DaemonConfig::default()
+        },
+    )
+    .expect("spawn server");
+    let (addr, accept_h) = server.serve_tcp("127.0.0.1:0").expect("serve tcp");
+
+    let (_, legacy_snaps) = read_backfill_exchange(
+        addr,
+        &ClientRequest::Subscribe {
+            protocol_version: PROTOCOL_VERSION,
+            since_ts_ms: None,
+        },
+        false,
+        false,
+    )
+    .expect("legacy");
+    let (sess_bytes, sess_snaps) = read_backfill_exchange(
+        addr,
+        &ClientRequest::SubscribeSession {
+            protocol_version: PROTOCOL_VERSION,
+            since_ts_ms: None,
+            expected_instance_id: None,
+        },
+        true,
+        false,
+    )
+    .expect("session");
+    let (comp_bytes, comp_snaps) = read_backfill_exchange(
+        addr,
+        &ClientRequest::SubscribeSessionCompressed {
+            protocol_version: PROTOCOL_VERSION,
+            since_ts_ms: None,
+            expected_instance_id: None,
+        },
+        true,
+        true,
+    )
+    .expect("compressed");
+    assert_eq!(comp_snaps, sess_snaps);
+    assert_eq!(legacy_snaps.len(), comp_snaps.len());
+    assert!(
+        comp_bytes * 100 < sess_bytes * 35,
+        "expected CompressedBackfill < 35% of uncompressed ({comp_bytes} vs {sess_bytes} B)"
+    );
+
+    let (_, win_plain_snaps) = read_backfill_exchange(
+        addr,
+        &ClientRequest::RequestHistory {
+            protocol_version: PROTOCOL_VERSION,
+            query: HistoryQuery::Window {
+                from_ms: None,
+                to_ms: None,
+                max_frames: None,
+            },
+        },
+        true,
+        false,
+    )
+    .expect("win plain");
+    let (win_comp_bytes, win_comp_snaps) = read_backfill_exchange(
+        addr,
+        &ClientRequest::RequestHistory {
+            protocol_version: PROTOCOL_VERSION,
+            query: HistoryQuery::WindowCompressed {
+                from_ms: None,
+                to_ms: None,
+                max_frames: None,
+            },
+        },
+        true,
+        true,
+    )
+    .expect("win compressed");
+    assert_eq!(win_comp_snaps, win_plain_snaps);
+    assert!(
+        win_comp_bytes * 100 < sess_bytes * 35,
+        "expected WindowCompressed < 35% of uncompressed ({win_comp_bytes} vs {sess_bytes} B)"
+    );
+
+    server.shutdown();
+    let _ = accept_h.join();
+}

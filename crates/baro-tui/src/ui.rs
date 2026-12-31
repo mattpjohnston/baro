@@ -105,7 +105,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState) {
             frame,
             area,
             state,
-            snap,
+            &snap,
             &eval,
             palette,
             is_narrow_layout(area),
@@ -114,11 +114,11 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState) {
     }
 
     if is_full {
-        render_full(frame, area, state, snap, &eval, palette);
+        render_full(frame, area, state, &snap, &eval, palette);
     } else if is_compact {
-        render_compact(frame, area, state, snap, &eval, palette);
+        render_compact(frame, area, state, &snap, &eval, palette);
     } else {
-        render_narrow(frame, area, state, snap, &eval, palette);
+        render_narrow(frame, area, state, &snap, &eval, palette);
     }
 }
 
@@ -1188,27 +1188,27 @@ fn bucket_history_tracks(
         let mut net_max = HealthState::Healthy;
 
         for idx in start..end {
-            let Some(frame) = history.get(idx) else {
+            let Some(frame) = history.frame(idx) else {
                 continue;
             };
-            let st = eval.ribbon_subsystems(frame);
-            let cv = frame.cpu.total_pct.value();
+            let st = eval.ribbon_subsystems_for_frame(frame);
+            let cv = frame.cpu().total_pct.value();
             if st.cpu > cpu_max.1 || (st.cpu == cpu_max.1 && cv >= cpu_max.0) {
                 cpu_max = (cv, st.cpu);
             }
-            let mv = frame.memory.used_pct.value();
+            let mv = frame.memory().used_pct.value();
             if st.memory > mem_max.1 || (st.memory == mem_max.1 && mv >= mem_max.0) {
                 mem_max = (mv, st.memory);
             }
             let gpu_sample = if show_frametime {
-                frame.frame.as_ref().map(|f| {
+                frame.frame().map(|f| {
                     (
                         ((f.frametime_ms.value() / 24.0) * 100.0).min(100.0),
-                        evaluate_frame_health(frame),
+                        baro_core::lens::evaluate_frame_metrics_health(frame.frame()),
                     )
                 })
             } else {
-                busiest_gpu(&frame.gpus).map(|gpu| (gpu.busy_pct.value(), st.gpu))
+                busiest_gpu(frame.gpus()).map(|gpu| (gpu.busy_pct.value(), st.gpu))
             };
             if let Some((value, health)) = gpu_sample
                 && gpu_max.is_none_or(|(peak, peak_health)| {
@@ -1217,7 +1217,7 @@ fn bucket_history_tracks(
             {
                 gpu_max = gpu_sample;
             }
-            let iv = frame.storage.busy_pct.value();
+            let iv = frame.storage().busy_pct.value();
             net_max = net_max.max(st.network);
             if st.storage > io_max.1 || (st.storage == io_max.1 && iv >= io_max.0) {
                 io_max = (iv, st.storage);
@@ -1547,10 +1547,10 @@ fn render_subsystems(
     let mem_fields = format_memory_context_fields(&snap.memory, eval.effective_lens);
 
     let cpu_spark = recent_spark(&state.history, active_idx, spark_len, |s| {
-        s.cpu.total_pct.value()
+        s.cpu().total_pct.value()
     });
     let mem_spark = recent_spark(&state.history, active_idx, spark_len, |s| {
-        s.memory.used_pct.value()
+        s.memory().used_pct.value()
     });
 
     if eval.shows(Metric::Cpu) {
@@ -1724,8 +1724,7 @@ fn append_frametime_row(
     }
     let spark_len = layout.spark_len();
     let ft_spark = recent_spark(&state.history, active_idx, spark_len, |s| {
-        s.frame
-            .as_ref()
+        s.frame()
             .map(|fr| ((fr.frametime_ms.value() / 24.0) * 100.0).min(100.0))
     });
     if let Some(f) = &snap.frame {
@@ -1779,7 +1778,7 @@ fn append_io_net_rows(
     let sub = eval.subsystems;
     let spark_len = layout.spark_len();
     let io_spark = recent_spark(&state.history, active_idx, spark_len, |s| {
-        s.storage.busy_pct.value()
+        s.storage().busy_pct.value()
     });
     let show_storage = eval.shows(Metric::Storage);
     let show_network = eval.shows(Metric::Network);
@@ -1852,7 +1851,7 @@ fn append_gpu_rows(
 ) {
     let spark_len = layout.spark_len();
     let gpu_spark = recent_spark(&state.history, active_idx, spark_len, |s| {
-        s.gpus.iter().map(|g| g.busy_pct.value()).reduce(f32::max)
+        s.gpus().iter().map(|g| g.busy_pct.value()).reduce(f32::max)
     });
 
     if snap.gpus.is_empty() {
@@ -1880,7 +1879,7 @@ fn append_gpu_rows(
             let gpu_index = g.index;
             let label = format!("GPU {gpu_index}");
             let single_spark = recent_spark(&state.history, active_idx, spark_len, |s| {
-                s.gpus
+                s.gpus()
                     .iter()
                     .find(|gpu| gpu.index == gpu_index)
                     .map(|gpu| gpu.busy_pct.value())
@@ -2322,7 +2321,7 @@ fn classify_selection_absence(state: &AppState, rows: &[&StabilizedWorkload]) ->
         if baro_core::workloads::contains_workload_id(&snap.processes, sel_id) {
             return SelectionAbsence::HiddenByLens;
         }
-        if baro_core::comparison::partial_processes(snap) {
+        if baro_core::comparison::partial_processes(&snap) {
             return SelectionAbsence::CompactedHistory;
         }
     }
@@ -3062,8 +3061,9 @@ fn render_inspector(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette
             .fg(palette.text_primary)
             .add_modifier(Modifier::BOLD),
     ))];
-    let processes = state
-        .active_snapshot()
+    let active_snap = state.active_snapshot();
+    let processes = active_snap
+        .as_deref()
         .map_or(&[][..], |snap| snap.processes.as_slice());
     let session = attribute_workload(&wl.group, processes).summary();
     push_inspector_metadata(&mut lines, wl, &session, meta_budget, max_cols, palette);
@@ -3446,7 +3446,7 @@ fn render_lens_switcher(
         chunks.get(7).copied().unwrap_or(area),
     ];
 
-    render_header(frame, hdr, state, snap, &eval, palette, narrow);
+    render_header(frame, hdr, state, &snap, &eval, palette, narrow);
     if let Some(msg) = notice {
         render_lens_notice(frame, auto_area, msg, palette);
     } else if let Some(reason) = &auto_reason {
@@ -3455,7 +3455,7 @@ fn render_lens_switcher(
     render_hairline(frame, r1, palette);
     render_lens_picker_panel(frame, picker_area, state, palette);
     render_hairline(frame, r2, palette);
-    render_lens_preview_workspace(frame, preview_area, state, snap, &eval, palette);
+    render_lens_preview_workspace(frame, preview_area, state, &snap, &eval, palette);
     if bot_rule_h > 0 {
         render_hairline(frame, r3, palette);
     }
@@ -5701,13 +5701,13 @@ fn recent_spark<V: Into<Option<f32>>>(
     history: &HistoryStore,
     end_idx: usize,
     len: usize,
-    extract: impl Fn(&SystemSnapshot) -> V,
+    extract: impl Fn(baro_core::history::HistoryFrameRef<'_>) -> V,
 ) -> String {
     let end = (end_idx + 1).min(history.len());
     let start = end.saturating_sub(len);
     let mut out = String::with_capacity(len);
     for idx in start..end {
-        if let Some(frame) = history.get(idx) {
+        if let Some(frame) = history.frame(idx) {
             out.push(extract(frame).into().map_or(' ', spark_char));
         }
     }

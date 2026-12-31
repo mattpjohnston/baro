@@ -13,7 +13,7 @@ use baro_core::fleet::{
 use baro_core::handoff::{DebugHandoffState, ShutdownReport};
 use baro_core::history::{AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES, HistoryStore};
 use baro_core::hosts::{Endpoint, HostRegistry, PeerOrigin, PeerStatus, PeerSummary};
-use baro_core::lens::{EvaluatedView, evaluate_subsystems};
+use baro_core::lens::EvaluatedView;
 use baro_core::markers::TaskMarkerStore;
 use baro_core::pairing::StaleGapMarker;
 use baro_core::preferences::ClientPreferences;
@@ -176,7 +176,7 @@ impl PeerSlot {
             reported_capacity: None,
             reported_tick_ms: None,
             clock_skew: ClockSkewTracker::default(),
-            history: HistoryStore::new(cap),
+            history: HistoryStore::new_empty_lazy(cap),
             markers: TaskMarkerStore::new(),
             stabilizer: WorkloadStabilizer::new(),
             playback: PlaybackMode::Live,
@@ -1253,8 +1253,8 @@ impl AppState {
         }
         let (preview_book, vis_idx) = self.lens_manager.live_preview(&self.lenses)?;
         let snap = self.active_snapshot()?;
-        let eval = preview_book.evaluate(vis_idx, snap);
-        let groups = eval.groups(snap);
+        let eval = preview_book.evaluate(vis_idx, &snap);
+        let groups = eval.groups(&snap);
         let workloads = classify_historical_sorted(groups, eval.pressure_context, eval.sort);
         Some((eval, workloads))
     }
@@ -1769,6 +1769,13 @@ impl AppState {
             let pinned_ts = self.scrub_timestamp_ms();
             for snap in frames {
                 self.history.push(snap);
+                if self.history.len() > AGED_FULL_RECENT_FRAMES + 1 {
+                    self.history.compact_aged_processes(
+                        AGED_FULL_RECENT_FRAMES,
+                        AGED_COMPACT_MAX_PROCESSES,
+                        pinned_ts,
+                    );
+                }
             }
             self.history.compact_aged_processes(
                 AGED_FULL_RECENT_FRAMES,
@@ -1797,6 +1804,13 @@ impl AppState {
         };
         for snap in frames {
             slot.history.push(snap);
+            if slot.history.len() > AGED_FULL_RECENT_FRAMES + 1 {
+                slot.history.compact_aged_processes(
+                    AGED_FULL_RECENT_FRAMES,
+                    AGED_COMPACT_MAX_PROCESSES,
+                    pinned_ts,
+                );
+            }
         }
         slot.history.compact_aged_processes(
             AGED_FULL_RECENT_FRAMES,
@@ -2086,7 +2100,7 @@ impl AppState {
 
     /// Active snapshot (live latest or scrubbed historical frame).
     #[must_use]
-    pub fn active_snapshot(&self) -> Option<&SystemSnapshot> {
+    pub fn active_snapshot(&self) -> Option<std::borrow::Cow<'_, SystemSnapshot>> {
         self.active_index().and_then(|idx| self.history.get(idx))
     }
 
@@ -2151,7 +2165,7 @@ impl AppState {
         }
         let snap = self.active_snapshot()?;
         Some(if self.is_scrubbed() {
-            self.lenses.auto_reason(snap)
+            self.lenses.auto_reason(&snap)
         } else {
             self.lenses
                 .auto_reason_live_with_hold(&self.history, self.active_auto_hold())
@@ -2163,6 +2177,7 @@ impl AppState {
     pub fn evaluated(&self) -> Option<EvaluatedView> {
         if self.is_scrubbed() {
             self.active_snapshot()
+                .as_ref()
                 .map(|s| self.lenses.evaluate(self.active_lens_index(), s))
         } else {
             self.lenses.evaluate_live_with_hold(
@@ -2226,7 +2241,7 @@ impl AppState {
                 selected_ms: after.timestamp_ms,
             });
         }
-        comparison::compare(before, after).map_or(
+        comparison::compare(&before, &after).map_or(
             ComparisonState::Notice(ComparisonNotice::HostMismatch),
             |comparison| ComparisonState::Ready {
                 baseline_index,
@@ -2282,17 +2297,17 @@ impl AppState {
         if let (true, Some(at)) = (self.is_scrubbed(), self.active_index())
             && self
                 .history
-                .get(at)
-                .is_some_and(|snap| evaluate_subsystems(snap).has_non_healthy())
+                .frame(at)
+                .is_some_and(|frame| frame.default_subsystems().has_non_healthy())
         {
             return self.pin_preceding_healthy_for(at);
         }
         if let Some((healthy_idx, peak_idx)) = comparison::peak_pair(&self.history)
-            && let Some(baseline) = self.history.get(healthy_idx.index)
+            && let Some(baseline) = self.history.frame(healthy_idx.index)
         {
             self.pinned_baseline = Some(PinnedBaseline {
-                host_id: baseline.host.id.clone(),
-                timestamp_ms: baseline.timestamp_ms,
+                host_id: baseline.host_id().clone(),
+                timestamp_ms: baseline.timestamp_ms(),
                 period: Some(healthy_idx.period),
             });
             self.comparison_notice = None;
@@ -2312,11 +2327,11 @@ impl AppState {
 
     fn pin_preceding_healthy_for(&mut self, spike_idx: usize) -> bool {
         if let Some(healthy_idx) = comparison::preceding_healthy(&self.history, spike_idx)
-            && let Some(baseline) = self.history.get(healthy_idx.index)
+            && let Some(baseline) = self.history.frame(healthy_idx.index)
         {
             self.pinned_baseline = Some(PinnedBaseline {
-                host_id: baseline.host.id.clone(),
-                timestamp_ms: baseline.timestamp_ms,
+                host_id: baseline.host_id().clone(),
+                timestamp_ms: baseline.timestamp_ms(),
                 period: Some(healthy_idx.period),
             });
             self.comparison_notice = None;
@@ -2332,9 +2347,9 @@ impl AppState {
     pub fn set_scrub_index(&mut self, index: Option<usize>) {
         if let Some(idx) = index {
             let clamped = idx.min(self.history.len().saturating_sub(1));
-            if let Some(snap) = self.history.get(clamped) {
+            if let Some(frame) = self.history.frame(clamped) {
                 self.playback = PlaybackMode::Scrubbed {
-                    timestamp_ms: snap.timestamp_ms,
+                    timestamp_ms: frame.timestamp_ms(),
                 };
                 self.history.compact_aged_processes(
                     AGED_FULL_RECENT_FRAMES,
@@ -2354,7 +2369,7 @@ impl AppState {
         if let Some(view) = self.evaluated()
             && let Some(peak_idx) = self
                 .history
-                .find_peak_spike_index_by(|snap| view.subsystems_for(snap).worst())
+                .find_peak_spike_index_by_frame(|frame| view.subsystems_for_frame(frame).worst())
         {
             self.set_scrub_index(Some(peak_idx));
         }
@@ -3419,8 +3434,8 @@ impl AppState {
                 let live_eval = self
                     .lenses
                     .evaluate_live_with_hold(self.lens, &self.history, self.committed_auto_hold())
-                    .unwrap_or_else(|| self.lenses.evaluate(self.lens, snap));
-                let live_groups = live_eval.groups(snap);
+                    .unwrap_or_else(|| self.lenses.evaluate(self.lens, &snap));
+                let live_groups = live_eval.groups(&snap);
                 self.live_workloads = if self.last_stabilized_ts == Some(snap_ts) {
                     self.stabilizer.reproject(
                         live_groups,
@@ -3443,17 +3458,20 @@ impl AppState {
         {
             let active_lens = self.active_lens_index();
             if historical {
-                let eval = self.lenses.evaluate(active_lens, snap);
-                self.cached_workloads =
-                    classify_historical_sorted(eval.groups(snap), eval.pressure_context, eval.sort);
+                let eval = self.lenses.evaluate(active_lens, &snap);
+                self.cached_workloads = classify_historical_sorted(
+                    eval.groups(&snap),
+                    eval.pressure_context,
+                    eval.sort,
+                );
             } else {
                 let eval = self
                     .lenses
                     .evaluate_live_with_hold(active_lens, &self.history, self.active_auto_hold())
-                    .unwrap_or_else(|| self.lenses.evaluate(active_lens, snap));
+                    .unwrap_or_else(|| self.lenses.evaluate(active_lens, &snap));
                 let mut preview_stab = self.stabilizer.clone();
                 self.cached_workloads =
-                    preview_stab.reproject(eval.groups(snap), eval.pressure_context, eval.sort);
+                    preview_stab.reproject(eval.groups(&snap), eval.pressure_context, eval.sort);
             }
         } else {
             self.cached_workloads.clone_from(&self.live_workloads);

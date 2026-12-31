@@ -4033,7 +4033,7 @@ impl BaroGuiView {
     ) -> Div {
         let active_lens = self.state.lens;
         let resolved_lens = if self.state.is_scrubbed() {
-            view.snapshot.map_or(active_lens, |snap| {
+            view.snapshot.as_deref().map_or(active_lens, |snap| {
                 self.state.lenses.resolved(active_lens, snap)
             })
         } else {
@@ -4590,9 +4590,14 @@ impl BaroGuiView {
         } else {
             self.ribbon_bounds.set(None);
         }
-        col = col.child(self.investigation_controls(view.snapshot, short_viewport, pal, cx));
+        col = col.child(self.investigation_controls(
+            view.snapshot.as_deref(),
+            short_viewport,
+            pal,
+            cx,
+        ));
 
-        if let (Some(snap), Some(ev)) = (view.snapshot, view.evaluated.as_ref()) {
+        if let (Some(snap), Some(ev)) = (view.snapshot.as_deref(), view.evaluated.as_ref()) {
             col = col
                 .child(render_subsystems_section(
                     snap,
@@ -4739,7 +4744,7 @@ impl BaroGuiView {
         short_viewport: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        let (hw, uptime) = view.snapshot.map_or_else(
+        let (hw, uptime) = view.snapshot.as_ref().map_or_else(
             || (String::from("Collecting metadata"), String::from("--")),
             |s| {
                 let mut details = format!("{}  {}", s.host.os_name, s.host.hardware_summary);
@@ -4749,7 +4754,10 @@ impl BaroGuiView {
                 (details, format_uptime(s.host.uptime_secs))
             },
         );
-        let watts = view.snapshot.map_or_else(String::new, power_label);
+        let watts = view
+            .snapshot
+            .as_deref()
+            .map_or_else(String::new, power_label);
         let watts = if watts.is_empty() { "--".into() } else { watts };
         let lens_desc = view.evaluated.as_ref().map_or_else(
             || self.state.lenses.label(self.state.lens).to_string(),
@@ -5302,6 +5310,7 @@ impl BaroGuiView {
 
         let aged_partial = view
             .snapshot
+            .as_ref()
             .filter(|s| s.compacted_omitted_procs > 0)
             .map(|s| (s.processes.len(), s.compacted_omitted_procs));
 
@@ -5651,7 +5660,7 @@ impl BaroGuiView {
         let Some(id) = self.state.selected_workload_id.as_deref() else {
             return "Selected workload unavailable at this sample.";
         };
-        if let Some(snap) = view.snapshot {
+        if let Some(ref snap) = view.snapshot {
             if baro_core::workloads::contains_workload_id(&snap.processes, id) {
                 return "Selected workload is hidden or regrouped by the current lens.";
             }
@@ -5757,7 +5766,7 @@ impl BaroGuiView {
                 .opacity(style.opacity)
                 .child(self.render_inspector_header(
                     selected,
-                    view.snapshot,
+                    view.snapshot.as_deref(),
                     pal,
                     style.chrome.control_radius_px,
                     &close_focus,

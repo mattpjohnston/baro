@@ -281,7 +281,7 @@ fn healthy_baseline_ticks_evaluate_healthy_and_spikes_detect_correctly() {
     assert!((76..=84).contains(&peak_idx));
 
     let peak = store.get(peak_idx).expect("peak exists");
-    let eval = evaluate(peak, Lens::Auto);
+    let eval = evaluate(&peak, Lens::Auto);
     assert_eq!(eval.effective_lens, Lens::MlCompute);
     assert_eq!(eval.health, HealthState::Stalled);
     let anomaly = eval.anomaly.expect("stall anomaly expected");
@@ -1293,7 +1293,7 @@ fn backfill_preserves_the_requested_samples_during_compaction_and_rollover() {
     store.push(replacement.clone());
 
     assert_eq!(store.latest(), Some(&replacement));
-    assert_eq!(store.get(0), Some(&second));
+    assert_eq!(store.get(0).as_deref(), Some(&second));
     assert_eq!(pending.len(), 2);
     assert_eq!(**pending.first().expect("first sample"), first);
     assert_eq!(**pending.last().expect("second sample"), second);
@@ -1720,5 +1720,343 @@ fn steady_capped_gameplay_stays_healthy_while_tail_drop_stalls() {
     assert_eq!(
         evaluate(&gaming, Lens::Gaming).subsystems.gpu,
         HealthState::Stalled
+    );
+}
+
+fn dense_synthetic_snapshot(
+    base: &baro_core::types::SystemSnapshot,
+    timestamp_ms: u64,
+    proc_count: u32,
+    pid_offset: u32,
+) -> baro_core::types::SystemSnapshot {
+    let mut snap = base.clone();
+    snap.timestamp_ms = timestamp_ms;
+    snap.processes = (0..proc_count)
+        .map(|i| {
+            let pid_raw = pid_offset + i + 1;
+            ProcessSample {
+                pid: Pid::new(pid_raw).unwrap_or(Pid::ONE),
+                ppid: 1,
+                name: Arc::from(format!("worker-service-{}", i % 16)),
+                cmdline: Arc::from(format!(
+                    "/usr/lib/baro-test/worker-service-{} --config /etc/baro-test/service-{}.toml --role compute --threads 8 --region us-west-2 --slot {}",
+                    i % 16,
+                    i % 32,
+                    i % 8
+                )),
+                cwd: Some(Arc::from(format!("/srv/baro/workspaces/project-{}", i % 12))),
+                session_tag: (i % 5 == 0).then(|| Arc::from("session-alpha")),
+                cpu_pct: NonNegF32::new(f32::from(u16::try_from(i % 40).unwrap_or(0)) * 0.5),
+                rss: Bytes(u64::from(i + 1) * 4 * 1_048_576),
+                vram: Bytes(if i % 10 == 0 { 512 * 1_048_576 } else { 0 }),
+                io_bytes_per_sec: u64::from(i % 7) * 65_536,
+            }
+        })
+        .collect();
+    snap
+}
+
+#[test]
+fn compact_process_row_is_32_bytes_and_interns_with_zero_leaks() {
+    use baro_core::history::CompactProcessRow;
+
+    assert_eq!(std::mem::size_of::<CompactProcessRow>(), 32);
+
+    let mut sim = SimCollector::new(11);
+    let base = sim.collect().expect("base snap");
+    let cap = NonZeroUsize::new(300).expect("cap");
+    let mut store = HistoryStore::new(cap);
+
+    // 300 frames of 50 identical persistent processes deduplicate to 50 process metas and 1 host meta.
+    for tick in 0_u64..300 {
+        let snap = dense_synthetic_snapshot(&base, 1_000_000 + tick * 1_000, 50, 100);
+        store.push(snap);
+    }
+    assert_eq!(store.len(), 300);
+    assert_eq!(store.interned_process_meta_count(), 50);
+    assert_eq!(store.interned_host_meta_count(), 1);
+
+    // Roundtrip check on materialized snapshot metadata, metrics, and cached diagnostics.
+    let expected_subsystems = baro_core::lens::evaluate_subsystems(store.latest().expect("latest"));
+    let frame0 = store.frame(0).expect("frame0");
+    assert_eq!(frame0.default_subsystems(), expected_subsystems);
+    let mat0 = store.get(0).expect("get 0");
+    assert_eq!(mat0.processes.len(), 50);
+    assert_eq!(mat0.processes.first().expect("p0").pid.get(), 101);
+    assert_eq!(
+        mat0.processes.first().expect("p0").cmdline.as_ref(),
+        "/usr/lib/baro-test/worker-service-0 --config /etc/baro-test/service-0.toml --role compute --threads 8 --region us-west-2 --slot 0"
+    );
+    let backfilled = store.backfill_since(Some(1_000_000 + 298 * 1_000));
+    assert_eq!(backfilled.len(), 1);
+    assert_eq!(
+        backfilled.first().expect("bf").timestamp_ms,
+        1_000_000 + 299 * 1_000
+    );
+
+    // Compacting down with keep_full_recent == 0 refreshes latest() and drops unused metas.
+    let mut short_lived_store = HistoryStore::new(NonZeroUsize::new(4).expect("cap"));
+    let mut s_unique = dense_synthetic_snapshot(&base, 2_000, 60, 500);
+    s_unique.processes.push(ProcessSample {
+        pid: Pid::new(9_999).expect("pid"),
+        ppid: 1,
+        name: Arc::from("ephemeral-job"),
+        cmdline: Arc::from("ephemeral-job --once"),
+        cwd: Some(Arc::from("/tmp/job")),
+        session_tag: None,
+        cpu_pct: NonNegF32::ZERO,
+        rss: Bytes(1024),
+        vram: Bytes(0),
+        io_bytes_per_sec: 0,
+    });
+    short_lived_store.push(s_unique);
+    assert_eq!(short_lived_store.interned_process_meta_count(), 61);
+    short_lived_store.compact_aged_processes(0, 16, None);
+    let latest_after = short_lived_store.latest().expect("latest after compact");
+    assert!(latest_after.compacted_omitted_procs > 0);
+    assert!(latest_after.processes.len() < 61);
+    assert_eq!(
+        short_lived_store.interned_process_meta_count(),
+        latest_after.processes.len()
+    );
+
+    // Ring eviction releases short-lived PIDs completely.
+    let mut evict_store = HistoryStore::new(NonZeroUsize::new(2).expect("cap"));
+    evict_store.push(dense_synthetic_snapshot(&base, 1_000, 5, 1000));
+    evict_store.push(dense_synthetic_snapshot(&base, 2_000, 5, 2000));
+    assert_eq!(evict_store.interned_process_meta_count(), 10);
+    evict_store.push(dense_synthetic_snapshot(&base, 3_000, 5, 3000));
+    assert_eq!(evict_store.interned_process_meta_count(), 10);
+    evict_store.push(dense_synthetic_snapshot(&base, 4_000, 5, 3000));
+    assert_eq!(evict_store.interned_process_meta_count(), 5);
+
+    // u64::MAX back-overwrite releases replaced metadata cleanly.
+    let mut max_ts_store = HistoryStore::new(NonZeroUsize::new(2).expect("cap"));
+    max_ts_store.push(dense_synthetic_snapshot(&base, u64::MAX, 5, 4000));
+    assert_eq!(max_ts_store.interned_process_meta_count(), 5);
+    max_ts_store.push(dense_synthetic_snapshot(&base, u64::MAX, 3, 5000));
+    assert_eq!(max_ts_store.interned_process_meta_count(), 3);
+    assert_eq!(max_ts_store.latest().expect("latest").processes.len(), 3);
+    assert_eq!(max_ts_store.interned_host_meta_count(), 1);
+
+    // 500 distinct short-lived PIDs sharing identical name/cmdline/cwd deduplicate to 3 strings
+    // and release cleanly when evicted by a replacement frame.
+    let mut churn_store = HistoryStore::new(NonZeroUsize::new(1).expect("cap"));
+    let mut shared_snap = base;
+    shared_snap.timestamp_ms = 10_000;
+    let shared_name: Arc<str> = Arc::from("bash");
+    let shared_cmd: Arc<str> = Arc::from("bash part.sh sweep");
+    let shared_dir: Arc<str> = Arc::from("/srv/work");
+    shared_snap.processes = (0_u32..500)
+        .map(|i| ProcessSample {
+            pid: Pid::new(10_000 + i).unwrap_or(Pid::ONE),
+            ppid: 1,
+            name: Arc::from(shared_name.as_ref()),
+            cmdline: Arc::from(shared_cmd.as_ref()),
+            cwd: Some(Arc::from(shared_dir.as_ref())),
+            session_tag: None,
+            cpu_pct: NonNegF32::ZERO,
+            rss: Bytes(4096),
+            vram: Bytes(0),
+            io_bytes_per_sec: 0,
+        })
+        .collect();
+    churn_store.push(shared_snap.clone());
+    assert_eq!(churn_store.interned_process_meta_count(), 500);
+    assert_eq!(churn_store.interned_string_count(), 3);
+    shared_snap.timestamp_ms = 11_000;
+    shared_snap.processes.clear();
+    churn_store.push(shared_snap);
+    assert_eq!(churn_store.interned_process_meta_count(), 0);
+    assert_eq!(churn_store.interned_string_count(), 0);
+}
+
+#[test]
+fn wire_compression_roundtrips_guards_zip_bombs_and_preserves_v3_discriminants() {
+    use baro_core::protocol::{
+        COMPRESS_MIN_BYTES, compress_wire_bytes, decode_backfill_frames, decompress_wire_bytes,
+        encode_backfill_message,
+    };
+
+    // Below threshold returns None.
+    assert!(compress_wire_bytes(&vec![b'a'; COMPRESS_MIN_BYTES - 1]).is_none());
+
+    // Roundtrip above threshold shrinks strictly.
+    let sample = vec![b'A'; COMPRESS_MIN_BYTES * 4];
+    let compressed = compress_wire_bytes(&sample).expect("compressible payload");
+    assert!(compressed.len() < sample.len());
+    assert_eq!(decompress_wire_bytes(&compressed).expect("inflate"), sample);
+
+    // Zip-bomb expanding strictly beyond MAX_FRAME_BYTES fails with FrameTooLarge.
+    let bomb_raw = vec![0_u8; MAX_FRAME_BYTES + 1024];
+    let bomb = compress_wire_bytes(&bomb_raw).expect("compress bomb");
+    assert!(matches!(
+        decompress_wire_bytes(&bomb),
+        Err(ProtocolError::FrameTooLarge(_))
+    ));
+
+    // Dense 300-process snapshot compresses >= 3.5x via both DeltaEncoder and encode_backfill_message.
+    let mut sim = SimCollector::new(23);
+    let base = sim.collect().expect("base");
+    let dense = dense_synthetic_snapshot(&base, 1_765_500_000_000, 300, 100);
+    let mut plain_enc = DeltaEncoder::with_compacted_metadata();
+    let plain_frame = plain_enc.encode(&dense);
+    let plain_bytes = encode_message(&plain_frame).expect("encode plain");
+
+    let mut comp_enc = DeltaEncoder::with_compacted_metadata();
+    comp_enc.set_compress_full(true);
+    let comp_frame = comp_enc.encode(&dense);
+    assert!(matches!(comp_frame, StreamFrame::CompressedFull(_)));
+    let comp_bytes = encode_message(&comp_frame).expect("encode compressed");
+    let ratio = (plain_bytes.len() as f64) / (comp_bytes.len() as f64);
+    assert!(
+        ratio >= 3.5,
+        "expected >= 3.5x full-frame compression, got {ratio:.2}x ({} -> {} B)",
+        plain_bytes.len(),
+        comp_bytes.len()
+    );
+    let mut dec = DeltaDecoder::new();
+    let decoded = dec.decode(comp_frame).expect("decode compressed full");
+    assert_eq!(decoded, dense);
+
+    // CompactedFull inside CompressedFull preserves compacted_omitted_procs.
+    let mut compacted = dense.clone();
+    compacted.compacted_omitted_procs = 42;
+    comp_enc = DeltaEncoder::with_compacted_metadata();
+    comp_enc.set_compress_full(true);
+    let comp_compact_frame = comp_enc.encode(&compacted);
+    assert_eq!(
+        DeltaDecoder::new()
+            .decode(comp_compact_frame)
+            .expect("decode compacted full")
+            .compacted_omitted_procs,
+        42
+    );
+
+    // encode_backfill_message shrinks dense backfill >= 3.5x.
+    let bf_plain = encode_message(&ServerMessage::Backfill {
+        frames: vec![plain_frame.clone()],
+        done: true,
+    })
+    .expect("plain backfill");
+    let bf_comp_msg =
+        encode_backfill_message(vec![plain_frame.clone()], true, true).expect("comp backfill");
+    let (payload, done) = match &bf_comp_msg {
+        ServerMessage::CompressedBackfill { payload, done } => (payload.as_slice(), *done),
+        other => {
+            assert!(
+                matches!(other, ServerMessage::CompressedBackfill { .. }),
+                "expected CompressedBackfill, got {other:?}"
+            );
+            return;
+        }
+    };
+    assert!(done);
+    let bf_comp = encode_message(&bf_comp_msg).expect("encode comp backfill");
+    let bf_ratio = (bf_plain.len() as f64) / (bf_comp.len() as f64);
+    assert!(
+        bf_ratio >= 3.5,
+        "expected >= 3.5x backfill compression, got {bf_ratio:.2}x ({} -> {} B)",
+        bf_plain.len(),
+        bf_comp.len()
+    );
+    assert_eq!(
+        decode_backfill_frames(payload).expect("decode backfill"),
+        vec![plain_frame]
+    );
+}
+
+#[test]
+fn wire_compression_rejects_non_full_inner_and_preserves_v3_discriminants() {
+    use baro_core::protocol::{ClientRequest, HistoryQuery, decode_message};
+
+    let mut sim = SimCollector::new(23);
+    let base = sim.collect().expect("base");
+    let dense = dense_synthetic_snapshot(&base, 1_765_500_000_000, 300, 100);
+    let mut plain_enc = DeltaEncoder::with_compacted_metadata();
+    let plain_frame = plain_enc.encode(&dense);
+    let mut compacted = dense.clone();
+    compacted.compacted_omitted_procs = 42;
+
+    // DeltaDecoder (even when primed with a baseline) rejects CompressedFull wrapping
+    // nested CompressedFull, Delta, or CompactedDelta strictly via its inner-variant guard.
+    let assert_rejects_inner = |raw: &[u8], label: &str| {
+        let mut primed = DeltaDecoder::new();
+        let _ = primed.decode(plain_frame.clone()).expect("prime baseline");
+        let payload = miniz_oxide::deflate::compress_to_vec(raw, 1);
+        let err = primed
+            .decode(StreamFrame::CompressedFull(payload))
+            .expect_err(label);
+        assert!(
+            matches!(
+                err,
+                ProtocolError::Codec(ref msg)
+                    if msg.contains("CompressedFull must wrap Full or CompactedFull")
+            ),
+            "{label}: expected inner-variant Codec error, got {err:?}"
+        );
+    };
+
+    let nested = encode_message(&StreamFrame::CompressedFull(vec![1, 2, 3])).expect("nested");
+    assert_rejects_inner(&nested, "nested CompressedFull");
+
+    let mut delta_enc = DeltaEncoder::new();
+    let _ = delta_enc.encode(&dense);
+    let mut next_dense = dense.clone();
+    next_dense.timestamp_ms += 1_000;
+    let delta_frame = delta_enc.encode(&next_dense);
+    assert!(matches!(delta_frame, StreamFrame::Delta(_)));
+    let delta_bytes = encode_message(&delta_frame).expect("delta bytes");
+    assert_rejects_inner(&delta_bytes, "compressed Delta");
+
+    let mut cdelta_enc = DeltaEncoder::with_compacted_metadata();
+    let _ = cdelta_enc.encode(&compacted);
+    let mut next_compacted = compacted;
+    next_compacted.timestamp_ms += 1_000;
+    let cdelta_frame = cdelta_enc.encode(&next_compacted);
+    assert!(matches!(cdelta_frame, StreamFrame::CompactedDelta { .. }));
+    let cdelta_bytes = encode_message(&cdelta_frame).expect("cdelta bytes");
+    assert_rejects_inner(&cdelta_bytes, "compressed CompactedDelta");
+
+    // Appended v3 wire discriminants must never shift existing variant tags.
+    assert_eq!(
+        encode_message(&StreamFrame::CompressedFull(Vec::new()))
+            .expect("sf")
+            .first(),
+        Some(&4)
+    );
+    assert_eq!(
+        encode_message(&HistoryQuery::WindowCompressed {
+            from_ms: None,
+            to_ms: None,
+            max_frames: None,
+        })
+        .expect("hq")
+        .first(),
+        Some(&5)
+    );
+    assert_eq!(
+        encode_message(&ServerMessage::CompressedBackfill {
+            payload: Vec::new(),
+            done: true,
+        })
+        .expect("cb")
+        .first(),
+        Some(&10)
+    );
+    let sub_comp = encode_message(&ClientRequest::SubscribeSessionCompressed {
+        protocol_version: PROTOCOL_VERSION,
+        since_ts_ms: None,
+        expected_instance_id: None,
+    })
+    .expect("sub comp");
+    assert_eq!(sub_comp.first(), Some(&12));
+    assert_eq!(
+        decode_message::<ClientRequest>(&sub_comp).expect("roundtrip"),
+        ClientRequest::SubscribeSessionCompressed {
+            protocol_version: PROTOCOL_VERSION,
+            since_ts_ms: None,
+            expected_instance_id: None,
+        }
     );
 }

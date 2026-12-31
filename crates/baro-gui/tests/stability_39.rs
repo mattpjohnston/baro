@@ -863,7 +863,7 @@ fn gui_live_auto_preview_matches_sidebar_explanation_and_accepted_view() -> Test
     let preview_label = vcx.read_entity(&view, |v, _| -> TestResult<String> {
         let active = v.state.active_view();
         let label = active.evaluated.as_ref().ok_or("eval")?.label.clone();
-        let reason = v.rendered_auto_reason(active.snapshot);
+        let reason = v.rendered_auto_reason(active.snapshot.as_deref());
         let picker_sub = v
             .rendered_lens_choice_preview(auto_idx)
             .ok_or("picker preview")?;
@@ -939,7 +939,7 @@ fn unavailable_gpu_preserves_gaps_and_fixed_bounds_at_short_and_ordinary_sizes()
             assert_eq!(gpu_track.peak, "--");
             assert!(gpu_track.samples.iter().all(|s| s.norm.is_none()));
             let rows = build_subsystem_rows(
-                active.snapshot.ok_or("snap")?,
+                active.snapshot.as_deref().ok_or("snap")?,
                 active.evaluated.as_ref().ok_or("eval")?,
             );
             let gpu_row = rows
@@ -1023,7 +1023,7 @@ fn multi_gpu_preserves_single_measurement_and_non_color_throttling_at_short_and_
                 .filter(|t| t.metric == Metric::Gpu)
                 .count();
             assert_eq!(gpu_tracks, 1, "multi-GPU must not duplicate ribbon tracks");
-            let rows = build_subsystem_rows(active.snapshot.ok_or("snap")?, ev);
+            let rows = build_subsystem_rows(active.snapshot.as_deref().ok_or("snap")?, ev);
             let r3 = rows.iter().find(|r| r.label == "GPU 3").ok_or("GPU 3")?;
             let r1 = rows.iter().find(|r| r.label == "GPU 1").ok_or("GPU 1")?;
             assert_eq!(r3.state, HealthState::Stalled);
@@ -1103,11 +1103,9 @@ fn verify_gui_network_comparison_parity(
         let gui_cmp = v.state.changes().ok_or("gui network peak comparison")?;
         let (base_sel, peak_idx) =
             comparison::peak_pair(v.state.history()).ok_or("core peak pair")?;
-        let expected = comparison::compare(
-            v.state.history().get(base_sel.index).ok_or("baseline")?,
-            v.state.history().get(peak_idx).ok_or("peak")?,
-        )
-        .ok_or("core compare")?;
+        let base_snap = v.state.history().get(base_sel.index).ok_or("baseline")?;
+        let peak_snap = v.state.history().get(peak_idx).ok_or("peak")?;
+        let expected = comparison::compare(&base_snap, &peak_snap).ok_or("core compare")?;
         assert_eq!(gui_cmp.before_ms, expected.before_ms);
         assert_eq!(gui_cmp.after_ms, expected.after_ms);
         assert_eq!(gui_cmp.before_health, expected.before_health);
@@ -1210,7 +1208,7 @@ fn network_event_notices_sustained_pressure_and_recovery_hold_gui_geometry_and_m
                     let active = v.state.active_view();
                     let ev = active.evaluated.as_ref().ok_or("eval")?;
                     assert_eq!(ev.health, HealthState::Pressured);
-                    let rows = build_subsystem_rows(active.snapshot.ok_or("snap")?, ev);
+                    let rows = build_subsystem_rows(active.snapshot.as_deref().ok_or("snap")?, ev);
                     let net_row = rows
                         .iter()
                         .find(|r| r.metric == Metric::Network)
@@ -1462,7 +1460,7 @@ fn verify_compact_network_slots_mounted(
         vcx.read_entity(&view, |v, _| -> TestResult {
             let active = v.state.active_view();
             let rows = build_subsystem_rows(
-                active.snapshot.ok_or("snap")?,
+                active.snapshot.as_deref().ok_or("snap")?,
                 active.evaluated.as_ref().ok_or("eval")?,
             );
             let net_row = rows
@@ -1669,7 +1667,7 @@ fn gui_auto_picker_subtitle_preserves_inspection_hold_while_previewing_other_len
     vcx.read_entity(&view, |v, _| -> TestResult {
         assert_eq!(v.state.lens_label(), "Auto (Default)");
         assert_eq!(
-            v.rendered_auto_reason(v.state.active_view().snapshot),
+            v.rendered_auto_reason(v.state.active_view().snapshot.as_deref()),
             expected_held
         );
         Ok(())
@@ -1695,7 +1693,7 @@ fn gui_auto_picker_subtitle_preserves_inspection_hold_while_previewing_other_len
     vcx.read_entity(&view, |v, _| -> TestResult {
         assert_eq!(v.state.lens_label(), "Auto (Default)");
         assert_eq!(
-            v.rendered_auto_reason(v.state.active_view().snapshot),
+            v.rendered_auto_reason(v.state.active_view().snapshot.as_deref()),
             expected_held
         );
         Ok(())

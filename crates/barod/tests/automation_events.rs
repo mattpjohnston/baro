@@ -548,6 +548,11 @@ fn respond_recorded_history(
             from_ms,
             to_ms,
             max_frames,
+        }
+        | HistoryQuery::WindowCompressed {
+            from_ms,
+            to_ms,
+            max_frames,
         } => {
             let _ = write_frame(
                 stream,
@@ -646,14 +651,26 @@ fn bounded_query_sends_session_info_and_bounded_window_rpc() {
     );
     let windows: Vec<&HistoryQuery> = queries
         .iter()
-        .filter(|q| matches!(q, HistoryQuery::Window { .. }))
+        .filter(|q| {
+            matches!(
+                q,
+                HistoryQuery::Window { .. } | HistoryQuery::WindowCompressed { .. }
+            )
+        })
         .collect();
     assert_eq!(windows.len(), 1, "only in-range query should issue Window");
-    let Some(HistoryQuery::Window {
-        from_ms,
-        to_ms,
-        max_frames,
-    }) = windows.first().copied()
+    let Some(
+        HistoryQuery::Window {
+            from_ms,
+            to_ms,
+            max_frames,
+        }
+        | HistoryQuery::WindowCompressed {
+            from_ms,
+            to_ms,
+            max_frames,
+        },
+    ) = windows.first().copied()
     else {
         return;
     };
@@ -988,7 +1005,9 @@ fn serve_revoking_primary(
                             },
                         );
                     }
-                    ClientRequest::SubscribeSession { .. } | ClientRequest::Subscribe { .. } => {
+                    ClientRequest::SubscribeSession { .. }
+                    | ClientRequest::SubscribeSessionCompressed { .. }
+                    | ClientRequest::Subscribe { .. } => {
                         let _ = subscribe_attempts.fetch_add(1, Ordering::AcqRel);
                         let _ = write_frame(
                             &mut stream,
@@ -1430,7 +1449,7 @@ fn interrupted_backfill_eof_before_done_fails_query_and_events() {
             true
         }
         ClientRequest::RequestHistory {
-            query: HistoryQuery::Window { .. },
+            query: HistoryQuery::Window { .. } | HistoryQuery::WindowCompressed { .. },
             ..
         }
         | ClientRequest::RequestLatest { .. } => {
@@ -1514,7 +1533,7 @@ fn backfill_exceeding_requested_frame_limit_is_rejected() {
             true
         }
         ClientRequest::RequestHistory {
-            query: HistoryQuery::Window { .. },
+            query: HistoryQuery::Window { .. } | HistoryQuery::WindowCompressed { .. },
             ..
         }
         | ClientRequest::RequestLatest { .. } => {
@@ -1606,7 +1625,7 @@ fn cursor_replay_detects_evicted_samples_when_ring_advances() {
             true
         }
         ClientRequest::RequestHistory {
-            query: HistoryQuery::Window { .. },
+            query: HistoryQuery::Window { .. } | HistoryQuery::WindowCompressed { .. },
             ..
         } => {
             let _ = write_frame(

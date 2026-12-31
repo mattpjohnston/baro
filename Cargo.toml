@@ -28,6 +28,7 @@ gpui = { version = "0.3.0", default-features = false, features = ["font-kit", "w
 gpui_platform = { version = "0.3.0", features = ["wayland", "x11", "font-kit"] }
 getrandom = "0.4"
 libc = "0.2"
+miniz_oxide = "0.9"
 nvml-wrapper = "0.13"
 postcard = { version = "1", features = ["use-std"] }
 proptest = "1"

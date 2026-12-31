@@ -21,13 +21,12 @@ use windows_sys::Win32::System::Threading::{
 
 use baro_collectors::NativeCollector;
 use baro_core::collector::{CollectError, Collector};
-use baro_core::comparison::{BaselinePeriod, partial_processes, peak_pair};
+use baro_core::comparison::{BaselinePeriod, peak_pair};
 use baro_core::diagnostics::DaemonDiagnosticsPayload;
 use baro_core::history::{
     AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES, HistoryStore, compact_snapshot_processes,
 };
 use baro_core::hosts::{Endpoint, HostRegistry, PeerOrigin, PeerStatus, validate_ssh_components};
-use baro_core::lens::evaluate;
 use baro_core::pairing::{
     ConnectionSupervisorState, GapReason, RouteKind, StaleGapMarker, SupervisorAction,
     SupervisorConfig, SupervisorEvent,
@@ -36,12 +35,12 @@ use baro_core::profiles::{LensBook, LensConfig};
 use baro_core::protocol::{
     BackfillContinuity, ClientRequest, DaemonSessionMeta, DeltaDecoder, HistoryQuery,
     HistoryQueryRejection, HistoryReply, HistorySampleSummary, MAX_HISTORY_SUMMARY_CHUNK_SAMPLES,
-    PROTOCOL_VERSION, ProtocolError, ServerMessage, read_frame_bounded, read_frame_until,
-    write_frame,
+    PROTOCOL_VERSION, ProtocolError, ServerMessage, decode_backfill_frames, read_frame_bounded,
+    read_frame_until, write_frame,
 };
 use baro_core::report::ReplaySourceKind;
 use baro_core::sim::{SimCollector, SimScenario};
-use baro_core::types::{HostId, Lens, SystemSnapshot};
+use baro_core::types::{HostId, SystemSnapshot};
 
 use crate::server::{default_socket_path, default_tcp_addr};
 
@@ -2196,9 +2195,12 @@ fn read_streaming_latest_backfill_with_limits(
     let mut latest: Option<SystemSnapshot> = None;
     let mut decoded_total = 0_usize;
     loop {
-        match read_backfill_msg_with_deadline_cancel(stream, deadline, cancel)? {
-            ServerMessage::SessionMeta(_) => {}
-            ServerMessage::Backfill { frames, done } => {
+        let msg = read_backfill_msg_with_deadline_cancel(stream, deadline, cancel)?;
+        match decode_backfill_msg(msg)
+            .map_err(|e| RpcStreamError::Retryable(CollectError::Parse(e.to_string())))?
+        {
+            BackfillMsg::Other(ServerMessage::SessionMeta(_)) => {}
+            BackfillMsg::Batch { frames, done } => {
                 for frame in frames {
                     if decoded_total >= max_frames {
                         return Err(RpcStreamError::Retryable(CollectError::Parse(format!(
@@ -2224,10 +2226,10 @@ fn read_streaming_latest_backfill_with_limits(
                     break;
                 }
             }
-            ServerMessage::Error { message } => {
+            BackfillMsg::Other(ServerMessage::Error { message }) => {
                 return Err(RpcStreamError::from_server_error(message));
             }
-            _ => {
+            BackfillMsg::Other(_) => {
                 return Err(RpcStreamError::Retryable(CollectError::Parse(
                     String::from("expected backfill batch"),
                 )));
@@ -2564,26 +2566,26 @@ fn summarize_legacy_frames(
         ));
     }
     let history = build_validated_history(frames)?;
-    let Some(first) = history.oldest() else {
+    let Some(first) = history.frame(0) else {
         return Err(HistoryFetchError::Rejected(HistoryQueryRejection::Empty));
     };
-    let Some(last) = history.latest() else {
+    let Some(last_ms) = history.latest_timestamp_ms() else {
         return Err(HistoryFetchError::Rejected(HistoryQueryRejection::Empty));
     };
     let samples: Vec<HistorySampleSummary> = history
-        .iter_window(from_ms, to_ms)
+        .iter_window_frames(from_ms, to_ms)
         .map(|s| HistorySampleSummary {
-            timestamp_ms: s.timestamp_ms,
-            health: evaluate(s, Lens::General).health,
-            partial: partial_processes(s),
+            timestamp_ms: s.timestamp_ms(),
+            health: s.default_health(),
+            partial: s.is_partial_processes(),
         })
         .collect();
     let first_ms = samples
         .first()
-        .map_or(first.timestamp_ms, |s| s.timestamp_ms);
-    let last_ms = samples.last().map_or(last.timestamp_ms, |s| s.timestamp_ms);
+        .map_or(first.timestamp_ms(), |s| s.timestamp_ms);
+    let last_ms = samples.last().map_or(last_ms, |s| s.timestamp_ms);
     Ok(HistorySummaryResult {
-        host_id: first.host.id.clone(),
+        host_id: first.host_id().clone(),
         first_ms,
         last_ms,
         sample_count: samples.len(),
@@ -2608,8 +2610,8 @@ fn peak_pair_from_legacy_frames(
         return Err(HistoryFetchError::Rejected(HistoryQueryRejection::Empty));
     };
     Ok(HistoryPairResult {
-        before: before.clone(),
-        after: after.clone(),
+        before: before.into_owned(),
+        after: after.into_owned(),
         baseline_period: Some(before_sel.period),
     })
 }
@@ -2649,8 +2651,8 @@ fn exact_pair_from_legacy_frames(
         ));
     };
     Ok(HistoryPairResult {
-        before: before.clone(),
-        after: after.clone(),
+        before: before.into_owned(),
+        after: after.into_owned(),
         baseline_period: None,
     })
 }
@@ -3140,7 +3142,7 @@ fn fetch_backfill_window_with_connector(
     }
     let req = ClientRequest::RequestHistory {
         protocol_version: PROTOCOL_VERSION,
-        query: HistoryQuery::Window {
+        query: HistoryQuery::WindowCompressed {
             from_ms,
             to_ms,
             max_frames,
@@ -3311,9 +3313,11 @@ fn fetch_legacy_window_on_stream_with_deadline(
     let mut decoded_total = 0_usize;
     loop {
         let msg = read_backfill_msg_with_deadline(stream, deadline)?;
-        match msg {
-            ServerMessage::SessionMeta(_) => {}
-            ServerMessage::Backfill { frames, done } => {
+        match decode_backfill_msg(msg)
+            .map_err(|e| RpcStreamError::Retryable(CollectError::Parse(e.to_string())))?
+        {
+            BackfillMsg::Other(ServerMessage::SessionMeta(_)) => {}
+            BackfillMsg::Batch { frames, done } => {
                 for frame in frames {
                     if decoded_total >= MAX_CLIENT_BACKFILL_FRAMES {
                         return Err(RpcStreamError::Retryable(CollectError::Parse(format!(
@@ -3353,10 +3357,10 @@ fn fetch_legacy_window_on_stream_with_deadline(
                     break;
                 }
             }
-            ServerMessage::Error { message } => {
+            BackfillMsg::Other(ServerMessage::Error { message }) => {
                 return Err(RpcStreamError::from_server_error(message));
             }
-            _ => {
+            BackfillMsg::Other(_) => {
                 return Err(RpcStreamError::Retryable(CollectError::Parse(
                     String::from("expected backfill batch"),
                 )));
@@ -3417,6 +3421,25 @@ fn read_backfill_frames_with_deadline(
     read_backfill_frames_with_deadline_cancel(stream, deadline, max_frames_cap, None)
 }
 
+enum BackfillMsg {
+    Batch {
+        frames: Vec<baro_core::protocol::StreamFrame>,
+        done: bool,
+    },
+    Other(ServerMessage),
+}
+
+fn decode_backfill_msg(msg: ServerMessage) -> Result<BackfillMsg, ProtocolError> {
+    match msg {
+        ServerMessage::Backfill { frames, done } => Ok(BackfillMsg::Batch { frames, done }),
+        ServerMessage::CompressedBackfill { payload, done } => Ok(BackfillMsg::Batch {
+            frames: decode_backfill_frames(&payload)?,
+            done,
+        }),
+        other => Ok(BackfillMsg::Other(other)),
+    }
+}
+
 fn read_backfill_frames_with_deadline_cancel(
     stream: &mut BarodStream,
     deadline: Option<Instant>,
@@ -3431,11 +3454,14 @@ fn read_backfill_frames_with_deadline_cancel(
     let mut estimated_bytes = 0_usize;
     let mut session_meta = None;
     loop {
-        match read_backfill_msg_with_deadline_cancel(stream, deadline, cancel)? {
-            ServerMessage::SessionMeta(meta) => {
+        let msg = read_backfill_msg_with_deadline_cancel(stream, deadline, cancel)?;
+        match decode_backfill_msg(msg)
+            .map_err(|e| RpcStreamError::Retryable(CollectError::Parse(e.to_string())))?
+        {
+            BackfillMsg::Other(ServerMessage::SessionMeta(meta)) => {
                 session_meta = Some(meta);
             }
-            ServerMessage::Backfill { frames, done } => {
+            BackfillMsg::Batch { frames, done } => {
                 for frame in frames {
                     if out.len() >= frame_cap {
                         return Err(RpcStreamError::Retryable(CollectError::Parse(format!(
@@ -3458,10 +3484,10 @@ fn read_backfill_frames_with_deadline_cancel(
                     break;
                 }
             }
-            ServerMessage::Error { message } => {
+            BackfillMsg::Other(ServerMessage::Error { message }) => {
                 return Err(RpcStreamError::from_server_error(message));
             }
-            _ => {
+            BackfillMsg::Other(_) => {
                 return Err(RpcStreamError::Retryable(CollectError::Parse(
                     String::from("expected backfill batch"),
                 )));
@@ -3553,7 +3579,11 @@ fn drain_backfill_chunks_with_deadline(
                 .map_err(|e| RpcStreamError::Retryable(CollectError::Parse(e.to_string())))?,
         };
         match msg {
-            Some(ServerMessage::Backfill { done: false, .. } | ServerMessage::SessionMeta(_)) => {}
+            Some(
+                ServerMessage::Backfill { done: false, .. }
+                | ServerMessage::CompressedBackfill { done: false, .. }
+                | ServerMessage::SessionMeta(_),
+            ) => {}
             Some(ServerMessage::Error { message }) => {
                 return Err(RpcStreamError::from_server_error(message));
             }
@@ -6122,7 +6152,7 @@ fn stream_endpoint(
             since_ts_ms: continuity.last_seen_ts,
         }
     } else {
-        ClientRequest::SubscribeSession {
+        ClientRequest::SubscribeSessionCompressed {
             protocol_version: PROTOCOL_VERSION,
             since_ts_ms: continuity.last_seen_ts,
             expected_instance_id: continuity.last_instance_id,
@@ -6451,16 +6481,16 @@ fn read_backfill_batch(
     let mut retained_bytes = 0_usize;
     loop {
         let bf_deadline = retry_deadline.or_else(|| Instant::now().checked_add(MID_FRAME_TIMEOUT));
-        match read_msg_with_deadline(stream, shutdown, bf_deadline)? {
-            None => {
-                return Err(CollectError::Io(String::from(
-                    "peer disconnected during backfill",
-                )));
-            }
-            Some(ServerMessage::SessionMeta(meta)) => {
+        let Some(raw_msg) = read_msg_with_deadline(stream, shutdown, bf_deadline)? else {
+            return Err(CollectError::Io(String::from(
+                "peer disconnected during backfill",
+            )));
+        };
+        match decode_backfill_msg(raw_msg).map_err(|err| CollectError::Parse(err.to_string()))? {
+            BackfillMsg::Other(ServerMessage::SessionMeta(meta)) => {
                 session_meta = Some(meta);
             }
-            Some(ServerMessage::Backfill { frames, done }) => {
+            BackfillMsg::Batch { frames, done } => {
                 for frame in frames {
                     if batch.len() >= MAX_CLIENT_BACKFILL_FRAMES {
                         return Err(CollectError::Parse(format!(
@@ -6498,8 +6528,10 @@ fn read_backfill_batch(
                     });
                 }
             }
-            Some(ServerMessage::Error { message }) => return Err(CollectError::Io(message)),
-            Some(_) => {
+            BackfillMsg::Other(ServerMessage::Error { message }) => {
+                return Err(CollectError::Io(message));
+            }
+            BackfillMsg::Other(_) => {
                 return Err(CollectError::Parse(String::from("expected backfill batch")));
             }
         }
@@ -6622,20 +6654,32 @@ fn stream_live_ticks(
                     return StreamOutcome::ChannelClosed;
                 }
             }
-            ServerMessage::Error { message } => {
-                return StreamOutcome::Disconnected(CollectError::Io(message));
+            other => {
+                if let Some(outcome) = handle_non_tick_live_msg(other) {
+                    return outcome;
+                }
             }
-            ServerMessage::Pong { .. }
-            | ServerMessage::Hello { .. }
-            | ServerMessage::Backfill { .. }
-            | ServerMessage::ShutdownAck { .. }
-            | ServerMessage::RemoteConfig(_)
-            | ServerMessage::History(_)
-            | ServerMessage::SessionMeta(_)
-            | ServerMessage::Diagnostics(_) => {}
         }
     }
     StreamOutcome::ChannelClosed
+}
+
+fn handle_non_tick_live_msg(msg: ServerMessage) -> Option<StreamOutcome> {
+    match msg {
+        ServerMessage::Error { message } => {
+            Some(StreamOutcome::Disconnected(CollectError::Io(message)))
+        }
+        ServerMessage::Tick(_)
+        | ServerMessage::Pong { .. }
+        | ServerMessage::Hello { .. }
+        | ServerMessage::Backfill { .. }
+        | ServerMessage::CompressedBackfill { .. }
+        | ServerMessage::ShutdownAck { .. }
+        | ServerMessage::RemoteConfig(_)
+        | ServerMessage::History(_)
+        | ServerMessage::SessionMeta(_)
+        | ServerMessage::Diagnostics(_) => None,
+    }
 }
 
 // REASON(2026-12-28): Live tick emission threads explicit discontinuity gap tracking alongside provenance handover.

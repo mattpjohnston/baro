@@ -2121,7 +2121,7 @@ fn lens_configuration_projects_workloads_and_preserves_per_host_selection() {
     assert_ne!(view.workloads, []);
     assert!(view.workloads.iter().all(|row| row.group.proc_count == 1));
     let ev = view.evaluated.expect("live evaluation");
-    let rows = build_subsystem_rows(view.snapshot.expect("live snapshot"), &ev);
+    let rows = build_subsystem_rows(&view.snapshot.expect("live snapshot"), &ev);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows.first().expect("visible metric").label, "Memory");
 
@@ -2241,7 +2241,7 @@ fn local_gaming_lens_keeps_stable_frames_healthy_during_gpu_throttling() {
         frame.samples.first().expect("point").state,
         HealthState::Healthy
     );
-    let rows = baro_gui::view::build_subsystem_rows(view.snapshot.expect("snapshot"), ev);
+    let rows = baro_gui::view::build_subsystem_rows(&view.snapshot.expect("snapshot"), ev);
     assert_eq!(
         rows.iter()
             .find(|r| r.metric == Metric::Frame)
@@ -2325,7 +2325,7 @@ fn dashboard_readouts_distinguish_usage_from_pressure_and_unavailable_gpu() {
     state.push_local_snapshot(snap);
     let view = state.active_view();
     let rows = build_subsystem_rows(
-        view.snapshot.expect("snapshot"),
+        &view.snapshot.expect("snapshot"),
         view.evaluated.as_ref().expect("evaluation"),
     );
     let mem = rows

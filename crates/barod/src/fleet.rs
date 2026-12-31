@@ -30,7 +30,7 @@ use baro_core::fleet::{
 use baro_core::hosts::{Endpoint, HostRegistry, PeerOrigin};
 use baro_core::protocol::{
     ClientRequest, DeltaDecoder, PROTOCOL_VERSION, ProtocolError, ServerMessage,
-    check_protocol_version, read_frame_until, write_frame,
+    check_protocol_version, decode_backfill_frames, read_frame_until, write_frame,
 };
 use baro_core::types::{HostId, SystemSnapshot};
 
@@ -1690,6 +1690,20 @@ fn read_last_backfill_snapshot(
             .map_err(|err| ProbeFailure::from_protocol(transport, &err))?
         {
             Some(ServerMessage::Backfill { frames, done }) => {
+                for frame in frames {
+                    let snap = decoder
+                        .decode(frame)
+                        .map_err(|err| ProbeFailure::from_protocol(transport, &err))?;
+                    latest = Some(snap);
+                }
+                if done {
+                    saw_done = true;
+                    break;
+                }
+            }
+            Some(ServerMessage::CompressedBackfill { payload, done }) => {
+                let frames = decode_backfill_frames(&payload)
+                    .map_err(|err| ProbeFailure::from_protocol(transport, &err))?;
                 for frame in frames {
                     let snap = decoder
                         .decode(frame)

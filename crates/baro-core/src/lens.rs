@@ -93,6 +93,51 @@ impl EvaluatedView {
         }
     }
 
+    /// Zero-allocation subsystem lookup for ribbon/sparkline scans over [`crate::history::HistoryFrameRef`].
+    #[must_use]
+    pub fn ribbon_subsystems_for_frame(
+        &self,
+        frame: crate::history::HistoryFrameRef<'_>,
+    ) -> SubsystemStates {
+        if self.live_auto_ms == Some(frame.timestamp_ms()) {
+            self.subsystems
+        } else {
+            self.subsystems_for_frame(frame)
+        }
+    }
+
+    /// Zero-allocation equivalent of [`Self::subsystems_for`] without the `live_auto_ms` shortcut.
+    #[must_use]
+    pub fn subsystems_for_frame(
+        &self,
+        frame: crate::history::HistoryFrameRef<'_>,
+    ) -> SubsystemStates {
+        if self.auto_warnings.is_empty() {
+            if !self.has_custom_thresholds() {
+                return frame.default_subsystems();
+            }
+            let mut states = frame.default_subsystems();
+            let logical_cores = if frame.host_logical_cores() > 0 {
+                frame.host_logical_cores()
+            } else {
+                u32::try_from(frame.cpu().per_core_pct.len()).unwrap_or(0)
+            };
+            let (cpu, memory) = evaluate_cpu_memory_states(
+                frame.cpu(),
+                frame.memory(),
+                frame.host_os_name(),
+                logical_cores,
+                self.memory_warning,
+                self.cpu_psi_warning,
+            );
+            states.cpu = cpu;
+            states.memory = memory;
+            return states;
+        }
+        let snap = frame.to_snapshot();
+        self.subsystems_for(&snap)
+    }
+
     /// Peak searches must use the lens shown when the user scrubs to the sample.
     #[must_use]
     pub fn subsystems_for(&self, snapshot: &SystemSnapshot) -> SubsystemStates {
@@ -225,10 +270,10 @@ fn detect_possible_io_limited_gpu(
     })
 }
 
-/// Evaluates frame-pacing health independently of GPU thermal throttling.
+/// Evaluates frame-pacing health from optional [`crate::types::FrameMetrics`] without materializing a full snapshot.
 #[must_use]
-pub fn evaluate_frame_health(snapshot: &SystemSnapshot) -> HealthState {
-    let frame_stutter = snapshot.frame.as_ref().is_some_and(|f| {
+pub fn evaluate_frame_metrics_health(frame: Option<&crate::types::FrameMetrics>) -> HealthState {
+    let frame_stutter = frame.is_some_and(|f| {
         let ft = f.frametime_ms.value();
         let low_fps = f.one_pct_low_fps.value();
         let avg_fps = if ft > 0.0 { 1_000.0 / ft } else { 0.0 };
@@ -244,34 +289,42 @@ pub fn evaluate_frame_health(snapshot: &SystemSnapshot) -> HealthState {
     }
 }
 
+/// Evaluates frame-pacing health independently of GPU thermal throttling.
+#[must_use]
+pub fn evaluate_frame_health(snapshot: &SystemSnapshot) -> HealthState {
+    evaluate_frame_metrics_health(snapshot.frame.as_ref())
+}
+
 /// Evaluates per-subsystem health strictly from saturation/pressure/errors rather than raw occupancy.
 #[must_use]
 pub fn evaluate_subsystems(snapshot: &SystemSnapshot) -> SubsystemStates {
     evaluate_with_thresholds(snapshot, MEMORY_WARNING, CPU_PSI_WARNING)
 }
 
-fn evaluate_with_thresholds(
-    snapshot: &SystemSnapshot,
+fn evaluate_cpu_memory_states(
+    cpu_metrics: &crate::types::CpuMetrics,
+    mem_metrics: &crate::types::MemoryMetrics,
+    os_name: &str,
+    logical_cores: u32,
     memory_warning: u8,
     cpu_psi_warning: u8,
-) -> SubsystemStates {
-    let cpu_psi_some = snapshot.cpu.psi.map_or(0.0, |p| p.primary_some().value());
-    let cpu_psi_full = snapshot.cpu.psi.map_or(0.0, |p| p.full_avg10.value());
-    let irq_full = snapshot.cpu.irq_psi.map_or(0.0, |p| p.full_avg10.value());
-    let logical_cores = snapshot.logical_core_count();
+) -> (HealthState, HealthState) {
+    let cpu_psi_some = cpu_metrics.psi.map_or(0.0, |p| p.primary_some().value());
+    let cpu_psi_full = cpu_metrics.psi.map_or(0.0, |p| p.full_avg10.value());
+    let irq_full = cpu_metrics.irq_psi.map_or(0.0, |p| p.full_avg10.value());
     let cpu = if cpu_psi_full >= 5.0 || irq_full >= 10.0 {
         HealthState::Stalled
     } else if cpu_psi_some >= f32::from(cpu_psi_warning) || irq_full >= 3.0 {
         HealthState::Pressured
-    } else if snapshot.cpu.psi.is_none() && logical_cores > 0 {
+    } else if cpu_metrics.psi.is_none() && logical_cores > 0 {
         // Non-PSI platforms: normalize to waiting threads (Windows PDH reports waiting-only;
         // Linux `procs_running` and macOS runnable threads include currently executing tasks).
-        let waiting = if snapshot.host.os_name.starts_with("Windows") {
-            snapshot.cpu.run_queue_len
+        let waiting = if os_name.starts_with("Windows") {
+            cpu_metrics.run_queue_len
         } else {
-            snapshot.cpu.run_queue_len.saturating_sub(logical_cores)
+            cpu_metrics.run_queue_len.saturating_sub(logical_cores)
         };
-        let total = snapshot.cpu.total_pct.value();
+        let total = cpu_metrics.total_pct.value();
         if total >= 90.0 && waiting >= logical_cores.saturating_mul(2).max(4) {
             HealthState::Stalled
         } else if total >= 80.0 && waiting >= logical_cores.max(2) {
@@ -283,15 +336,12 @@ fn evaluate_with_thresholds(
         HealthState::Healthy
     };
 
-    let mem_some = snapshot
-        .memory
-        .psi
-        .map_or(0.0, |p| p.primary_some().value());
-    let mem_full = snapshot.memory.psi.map_or(0.0, |p| p.full_avg10.value());
-    let mem_press = snapshot.memory.pressure_pct.value();
-    let total_ram = snapshot.memory.total.as_u64();
+    let mem_some = mem_metrics.psi.map_or(0.0, |p| p.primary_some().value());
+    let mem_full = mem_metrics.psi.map_or(0.0, |p| p.full_avg10.value());
+    let mem_press = mem_metrics.pressure_pct.value();
+    let total_ram = mem_metrics.total.as_u64();
     let crit_low_headroom = total_ram > 0
-        && u128::from(snapshot.memory.available.as_u64()) * 100 < u128::from(total_ram) * 8;
+        && u128::from(mem_metrics.available.as_u64()) * 100 < u128::from(total_ram) * 8;
 
     let memory = if mem_full >= 5.0 || mem_press >= 82.0 || (crit_low_headroom && mem_some >= 5.0) {
         HealthState::Stalled
@@ -300,6 +350,22 @@ fn evaluate_with_thresholds(
     } else {
         HealthState::Healthy
     };
+    (cpu, memory)
+}
+
+fn evaluate_with_thresholds(
+    snapshot: &SystemSnapshot,
+    memory_warning: u8,
+    cpu_psi_warning: u8,
+) -> SubsystemStates {
+    let (cpu, memory) = evaluate_cpu_memory_states(
+        &snapshot.cpu,
+        &snapshot.memory,
+        &snapshot.host.os_name,
+        snapshot.logical_core_count(),
+        memory_warning,
+        cpu_psi_warning,
+    );
 
     let io_some = snapshot
         .storage

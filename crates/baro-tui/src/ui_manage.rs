@@ -773,7 +773,7 @@ fn render_lens_inline_preview(
         let body = chunks.get(1).copied().unwrap_or(area);
         frame.render_widget(Paragraph::new(hdr_line), top);
         let refs: Vec<&_> = workloads.iter().collect();
-        render_lens_preview_with_rows(frame, body, state, snap, &eval, &refs, palette);
+        render_lens_preview_with_rows(frame, body, state, &snap, &eval, &refs, palette);
         return;
     }
 
@@ -838,7 +838,7 @@ fn render_lens_full_preview(
         (state.active_snapshot(), state.lens_edit_preview())
     {
         let refs: Vec<&_> = workloads.iter().collect();
-        render_lens_preview_with_rows(frame, chrome.body, state, snap, &eval, &refs, palette);
+        render_lens_preview_with_rows(frame, chrome.body, state, &snap, &eval, &refs, palette);
     } else {
         let msg = draft
             .preview_for_display(&state.lenses)

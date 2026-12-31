@@ -803,12 +803,11 @@ fn multi_host_manager_fails_over_past_mid_frame_stalled_handshake() {
     let stall_thread = std::thread::spawn(move || {
         if let Ok((mut sock, _)) = listener.accept() {
             let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
-            if matches!(
-                read_frame_bounded::<_, ClientRequest>(&mut sock, Duration::from_secs(2), None),
-                Ok(Some(
-                    ClientRequest::Subscribe { .. } | ClientRequest::SubscribeSession { .. }
-                ))
-            ) {
+            if read_frame_bounded::<_, ClientRequest>(&mut sock, Duration::from_secs(2), None)
+                .ok()
+                .flatten()
+                .is_some_and(|req| is_subscribe_req(&req))
+            {
                 let delay_start = Instant::now();
                 while !stop_thread.load(AtomicOrdering::Acquire)
                     && delay_start.elapsed() < Duration::from_millis(50)
@@ -885,6 +884,15 @@ fn multi_host_manager_fails_over_past_mid_frame_stalled_handshake() {
     let _ = stall_thread.join();
 }
 
+fn is_subscribe_req(req: &ClientRequest) -> bool {
+    matches!(
+        req,
+        ClientRequest::Subscribe { .. }
+            | ClientRequest::SubscribeSession { .. }
+            | ClientRequest::SubscribeSessionCompressed { .. }
+    )
+}
+
 #[test]
 fn multi_host_manager_rejects_slow_trickle_hello_past_handshake_deadline() {
     use std::io::Write;
@@ -900,12 +908,11 @@ fn multi_host_manager_rejects_slow_trickle_hello_past_handshake_deadline() {
     let slow_thread = std::thread::spawn(move || {
         if let Ok((mut sock, _)) = listener.accept() {
             let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
-            if matches!(
-                read_frame_bounded::<_, ClientRequest>(&mut sock, Duration::from_secs(2), None),
-                Ok(Some(
-                    ClientRequest::Subscribe { .. } | ClientRequest::SubscribeSession { .. }
-                ))
-            ) {
+            if read_frame_bounded::<_, ClientRequest>(&mut sock, Duration::from_secs(2), None)
+                .ok()
+                .flatten()
+                .is_some_and(|req| is_subscribe_req(&req))
+            {
                 let mut wire = Vec::new();
                 let _ = write_frame(
                     &mut wire,

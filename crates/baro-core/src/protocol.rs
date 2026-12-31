@@ -26,6 +26,11 @@ pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Target serialized size ceiling per chunked `Backfill` batch (512 KiB, well under `MAX_FRAME_BYTES`).
 pub const MAX_BACKFILL_BATCH_BYTES: usize = 512 * 1024;
 
+/// Minimum serialized byte length before wire deflate compression is attempted.
+pub const COMPRESS_MIN_BYTES: usize = 1_024;
+
+const DEFLATE_LEVEL: u8 = 1;
+
 /// Maximum sample rows emitted per [`HistoryReply::SummaryChunk`] frame (~32 KiB wire payload).
 pub const MAX_HISTORY_SUMMARY_CHUNK_SAMPLES: usize = 4_096;
 
@@ -126,6 +131,8 @@ pub enum StreamFrame {
         delta: Box<SnapshotDelta>,
         compacted_omitted_procs: u32,
     },
+    /// Raw-deflate-compressed `Full` or `CompactedFull` payload (appended for v3 compatibility).
+    CompressedFull(Vec<u8>),
 }
 
 /// Bounded/streaming history query issued via [`ClientRequest::RequestHistory`].
@@ -145,6 +152,12 @@ pub enum HistoryQuery {
     /// Time-windowed, optionally capped snapshot backfill (`[from_ms, to_ms]` inclusive),
     /// streamed via `Hello` + `SessionMeta` + chunked `Backfill` batches.
     Window {
+        from_ms: Option<u64>,
+        to_ms: Option<u64>,
+        max_frames: Option<usize>,
+    },
+    /// Same time-windowed backfill, negotiating deflate-compressed batches (appended for v3 compatibility).
+    WindowCompressed {
         from_ms: Option<u64>,
         to_ms: Option<u64>,
         max_frames: Option<usize>,
@@ -364,6 +377,13 @@ pub enum ClientRequest {
         protocol_version: u32,
         max_log_entries: u16,
     },
+    /// Subscribes to live ticks with session metadata and deflate-compressed full/backfill payloads
+    /// (appended to preserve v3 discriminants).
+    SubscribeSessionCompressed {
+        protocol_version: u32,
+        since_ts_ms: Option<u64>,
+        expected_instance_id: Option<u64>,
+    },
 }
 
 /// Command sent over the capability-gated `baro-admin` remote configuration channel.
@@ -453,6 +473,11 @@ pub enum ServerMessage {
     SessionMeta(DaemonSessionMeta),
     /// Reply to [`ClientRequest::RequestDiagnostics`] (appended to preserve v3 discriminants).
     Diagnostics(Box<DaemonDiagnosticsPayload>),
+    /// Deflate-compressed `Vec<StreamFrame>` backfill batch (appended to preserve v3 discriminants).
+    CompressedBackfill {
+        payload: Vec<u8>,
+        done: bool,
+    },
 }
 
 /// Stateful per-connection encoder emitting compact deltas after the initial baseline frame.
@@ -461,6 +486,7 @@ pub struct DeltaEncoder {
     last_host_identity: Option<(HostId, String, String, u32)>,
     procs: HashMap<u32, ProcessSample>,
     emit_compacted_metadata: bool,
+    compress_full: bool,
 }
 
 impl DeltaEncoder {
@@ -482,6 +508,11 @@ impl DeltaEncoder {
         }
     }
 
+    /// Enables or disables deflate compression on emitted `Full` / `CompactedFull` frames.
+    pub const fn set_compress_full(&mut self, enabled: bool) {
+        self.compress_full = enabled;
+    }
+
     /// Encodes a snapshot as a [`StreamFrame`], emitting compacted metadata variants only when
     /// negotiated via [`Self::with_compacted_metadata`].
     pub fn encode(&mut self, snap: &SystemSnapshot) -> StreamFrame {
@@ -497,7 +528,7 @@ impl DeltaEncoder {
 
         if !same_host {
             self.reset_from_snapshot(snap);
-            return if self.emit_compacted_metadata && snap.compacted_omitted_procs > 0 {
+            let inner = if self.emit_compacted_metadata && snap.compacted_omitted_procs > 0 {
                 StreamFrame::CompactedFull {
                     snapshot: Box::new(snap.clone()),
                     compacted_omitted_procs: snap.compacted_omitted_procs,
@@ -505,6 +536,14 @@ impl DeltaEncoder {
             } else {
                 StreamFrame::Full(Box::new(snap.clone()))
             };
+            if self.compress_full
+                && let Ok(raw) = postcard::to_stdvec(&inner)
+                && raw.len() <= MAX_FRAME_BYTES
+                && let Some(payload) = compress_wire_bytes(&raw)
+            {
+                return StreamFrame::CompressedFull(payload);
+            }
+            return inner;
         }
 
         let mut seen = HashSet::with_capacity(snap.processes.len());
@@ -607,6 +646,19 @@ impl DeltaDecoder {
                 snapshot,
                 compacted_omitted_procs,
             } => Ok(self.apply_full(*snapshot, compacted_omitted_procs)),
+            StreamFrame::CompressedFull(payload) => {
+                let raw = decompress_wire_bytes(&payload)?;
+                match decode_message::<StreamFrame>(&raw)? {
+                    StreamFrame::Full(snap) => Ok(self.apply_full(*snap, 0)),
+                    StreamFrame::CompactedFull {
+                        snapshot,
+                        compacted_omitted_procs,
+                    } => Ok(self.apply_full(*snapshot, compacted_omitted_procs)),
+                    _ => Err(ProtocolError::Codec(String::from(
+                        "CompressedFull must wrap Full or CompactedFull",
+                    ))),
+                }
+            }
             StreamFrame::Delta(delta) => self.apply_delta(*delta, 0),
             StreamFrame::CompactedDelta {
                 delta,
@@ -733,6 +785,60 @@ pub fn chunk_backfill_frames(
         batches.push(current);
     }
     Ok(batches)
+}
+
+/// Compresses a serialized wire payload with raw deflate when it meets [`COMPRESS_MIN_BYTES`]
+/// and shrinks strictly below the raw byte length.
+#[must_use]
+pub fn compress_wire_bytes(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() < COMPRESS_MIN_BYTES {
+        return None;
+    }
+    let compressed = miniz_oxide::deflate::compress_to_vec(raw, DEFLATE_LEVEL);
+    (compressed.len() < raw.len()).then_some(compressed)
+}
+
+/// Decompresses a raw-deflate wire payload bounded strictly by [`MAX_FRAME_BYTES`].
+///
+/// # Errors
+/// Returns [`ProtocolError::FrameTooLarge`] if decompressed output exceeds [`MAX_FRAME_BYTES`],
+/// or [`ProtocolError::Codec`] if the compressed bytes are malformed.
+pub fn decompress_wire_bytes(compressed: &[u8]) -> Result<Vec<u8>, ProtocolError> {
+    miniz_oxide::inflate::decompress_to_vec_with_limit(compressed, MAX_FRAME_BYTES).map_err(|err| {
+        if err.status == miniz_oxide::inflate::TINFLStatus::HasMoreOutput {
+            ProtocolError::FrameTooLarge(MAX_FRAME_BYTES.saturating_add(1))
+        } else {
+            ProtocolError::Codec(format!("deflate decode failed: {err:?}"))
+        }
+    })
+}
+
+/// Wraps a backfill batch as [`ServerMessage::CompressedBackfill`] when `compress` is enabled
+/// and deflate strictly shrinks the encoded bytes, otherwise as [`ServerMessage::Backfill`].
+///
+/// # Errors
+/// Returns [`ProtocolError::Codec`] or [`ProtocolError::FrameTooLarge`] if encoding exceeds wire bounds.
+pub fn encode_backfill_message(
+    frames: Vec<StreamFrame>,
+    done: bool,
+    compress: bool,
+) -> Result<ServerMessage, ProtocolError> {
+    if compress {
+        let raw = encode_message(&frames)?;
+        if let Some(payload) = compress_wire_bytes(&raw) {
+            return Ok(ServerMessage::CompressedBackfill { payload, done });
+        }
+    }
+    Ok(ServerMessage::Backfill { frames, done })
+}
+
+/// Decompresses and decodes a [`ServerMessage::CompressedBackfill`] payload into frames.
+///
+/// # Errors
+/// Returns [`ProtocolError::FrameTooLarge`] or [`ProtocolError::Codec`] on oversized or invalid payloads.
+pub fn decode_backfill_frames(payload: &[u8]) -> Result<Vec<StreamFrame>, ProtocolError> {
+    let raw = decompress_wire_bytes(payload)?;
+    decode_message::<Vec<StreamFrame>>(&raw)
 }
 
 /// Serializes any serde message to compact binary bytes via `postcard`.
@@ -985,12 +1091,20 @@ fn write_all_retry<W: Write>(writer: &mut W, mut buf: &[u8]) -> Result<(), Proto
     Ok(())
 }
 
+fn same_arc_opt(a: Option<&Arc<str>>, b: Option<&Arc<str>>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => Arc::ptr_eq(x, y) || x == y,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 fn same_meta(a: &ProcessSample, b: &ProcessSample) -> bool {
     a.ppid == b.ppid
-        && a.name == b.name
-        && a.cmdline == b.cmdline
-        && a.cwd == b.cwd
-        && a.session_tag == b.session_tag
+        && (Arc::ptr_eq(&a.name, &b.name) || a.name == b.name)
+        && (Arc::ptr_eq(&a.cmdline, &b.cmdline) || a.cmdline == b.cmdline)
+        && same_arc_opt(a.cwd.as_ref(), b.cwd.as_ref())
+        && same_arc_opt(a.session_tag.as_ref(), b.session_tag.as_ref())
 }
 
 fn same_metrics(a: &ProcessSample, b: &ProcessSample) -> bool {

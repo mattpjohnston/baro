@@ -628,7 +628,8 @@ impl IncidentReport {
         markers: Option<&TaskMarkerStore>,
         mut options: ReportBuildOptions,
     ) -> Result<Self, ReportError> {
-        let frames: Vec<SystemSnapshot> = history.iter().cloned().collect();
+        let frames: Vec<SystemSnapshot> =
+            history.iter().map(std::borrow::Cow::into_owned).collect();
         if options.history_capacity_frames == 0 {
             options.history_capacity_frames = history.capacity();
         }

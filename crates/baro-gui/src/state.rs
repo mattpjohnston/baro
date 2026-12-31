@@ -360,7 +360,7 @@ impl PeerSlot {
 pub struct ActiveGuiView<'a> {
     pub host_label: &'a str,
     pub peer_status: &'a PeerStatus,
-    pub snapshot: Option<&'a SystemSnapshot>,
+    pub snapshot: Option<std::borrow::Cow<'a, SystemSnapshot>>,
     pub evaluated: Option<EvaluatedView>,
     pub ribbon: RibbonSnapshot,
     pub workloads: &'a [StabilizedWorkload],
@@ -1509,8 +1509,8 @@ impl GuiState {
             || self.spike_count > 0,
             |ev| {
                 self.history
-                    .iter()
-                    .any(|snap| ev.subsystems_for(snap).has_non_healthy())
+                    .frames()
+                    .any(|frame| ev.subsystems_for_frame(frame).has_non_healthy())
             },
         )
     }
@@ -1592,7 +1592,7 @@ impl GuiState {
     fn active_evaluation(&self) -> Option<EvaluatedView> {
         if self.is_scrubbed() {
             self.active_snapshot()
-                .map(|snap| self.lenses.evaluate(self.lens, snap))
+                .map(|snap| self.lenses.evaluate(self.lens, &snap))
         } else {
             self.lenses
                 .evaluate_live_with_hold(self.lens, &self.history, self.active_auto_hold())
@@ -2032,7 +2032,11 @@ impl GuiState {
             self.recompute_workloads(false);
             return true;
         }
-        let Some(target_ts) = self.history.get(target_idx).map(|snap| snap.timestamp_ms) else {
+        let Some(target_ts) = self
+            .history
+            .frame(target_idx)
+            .map(baro_core::history::HistoryFrameRef::timestamp_ms)
+        else {
             return false;
         };
         if self.playback
@@ -2064,10 +2068,10 @@ impl GuiState {
             self.return_to_live();
             return;
         }
-        let Some(snap) = self.history.get(next) else {
+        let Some(frame) = self.history.frame(next) else {
             return;
         };
-        let target_ts = snap.timestamp_ms;
+        let target_ts = frame.timestamp_ms();
         if self.playback
             == (PlaybackMode::Scrubbed {
                 timestamp_ms: target_ts,
@@ -2088,15 +2092,15 @@ impl GuiState {
             || self.history.find_peak_spike_index(),
             |ev| {
                 self.history
-                    .find_peak_spike_index_by(|snap| ev.subsystems_for(snap).worst())
+                    .find_peak_spike_index_by_frame(|frame| ev.subsystems_for_frame(frame).worst())
             },
         );
         let Some(peak_idx) = peak_idx else {
             return;
         };
-        if let Some(snap) = self.history.get(peak_idx) {
+        if let Some(frame) = self.history.frame(peak_idx) {
             self.playback = PlaybackMode::Scrubbed {
-                timestamp_ms: snap.timestamp_ms,
+                timestamp_ms: frame.timestamp_ms(),
             };
             self.compact_released_history();
             self.recompute_workloads(true);
@@ -2635,7 +2639,7 @@ impl GuiState {
             .active_index_for(self.playback.pinned_timestamp_ms())
     }
 
-    fn active_snapshot(&self) -> Option<&SystemSnapshot> {
+    fn active_snapshot(&self) -> Option<std::borrow::Cow<'_, SystemSnapshot>> {
         self.active_index().and_then(|idx| self.history.get(idx))
     }
 
@@ -2670,9 +2674,9 @@ impl GuiState {
             if let Some(snap) = self.active_snapshot() {
                 let ev = self
                     .active_evaluation()
-                    .unwrap_or_else(|| self.lenses.evaluate(self.lens, snap));
+                    .unwrap_or_else(|| self.lenses.evaluate(self.lens, &snap));
                 self.cached_workloads =
-                    classify_historical_sorted(ev.groups(snap), ev.pressure_context, ev.sort);
+                    classify_historical_sorted(ev.groups(&snap), ev.pressure_context, ev.sort);
             }
         } else {
             if self.last_stabilized_ts != Some(snap_ts)
@@ -2685,8 +2689,8 @@ impl GuiState {
                         &self.history,
                         self.committed_auto_hold(),
                     )
-                    .unwrap_or_else(|| self.lenses.evaluate(committed_lens, snap));
-                let live_groups = live_ev.groups(snap);
+                    .unwrap_or_else(|| self.lenses.evaluate(committed_lens, &snap));
+                let live_groups = live_ev.groups(&snap);
                 self.live_workloads = self.stabilizer.update_sorted(
                     live_groups,
                     live_ev.pressure_context,
@@ -2698,10 +2702,10 @@ impl GuiState {
                 let preview_ev = self
                     .lenses
                     .evaluate_live_with_hold(self.lens, &self.history, self.active_auto_hold())
-                    .unwrap_or_else(|| self.lenses.evaluate(self.lens, snap));
+                    .unwrap_or_else(|| self.lenses.evaluate(self.lens, &snap));
                 let mut preview_stab = self.stabilizer.clone();
                 self.cached_workloads = preview_stab.reproject(
-                    preview_ev.groups(snap),
+                    preview_ev.groups(&snap),
                     preview_ev.pressure_context,
                     preview_ev.sort,
                 );

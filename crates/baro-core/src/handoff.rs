@@ -521,10 +521,10 @@ fn resolve_exact_to_window(
 }
 
 fn resolve_relative_window_cursor(history: &HistoryStore, window_secs: u64) -> HistoryCursorTarget {
-    let Some(earliest_ts) = history.get(0).map(|s| s.timestamp_ms) else {
+    let Some(earliest_ts) = history.oldest_timestamp_ms() else {
         return HistoryCursorTarget::EmptyHistory;
     };
-    let Some(latest_ts) = history.latest().map(|s| s.timestamp_ms) else {
+    let Some(latest_ts) = history.latest_timestamp_ms() else {
         return HistoryCursorTarget::EmptyHistory;
     };
     let target_index = history.len().saturating_sub(1);
@@ -538,8 +538,8 @@ fn resolve_relative_window_cursor(history: &HistoryStore, window_secs: u64) -> H
     if baseline_index >= target_index {
         if target_index > 0 {
             baseline_index = target_index.saturating_sub(1);
-            if let Some(snap) = history.get(baseline_index) {
-                baseline_ms = snap.timestamp_ms;
+            if let Some(frame) = history.frame(baseline_index) {
+                baseline_ms = frame.timestamp_ms();
             }
         } else {
             return HistoryCursorTarget::Single {
@@ -565,19 +565,17 @@ fn resolve_relative_window_cursor(history: &HistoryStore, window_secs: u64) -> H
 
 fn nearest_history_frame(history: &HistoryStore, target_ms: u64) -> Option<(usize, u64)> {
     if let Some(exact) = history.exact_index(target_ms)
-        && let Some(snap) = history.get(exact)
+        && let Some(frame) = history.frame(exact)
     {
-        return Some((exact, snap.timestamp_ms));
+        return Some((exact, frame.timestamp_ms()));
     }
     let mut best: Option<(usize, u64, u64)> = None;
-    for idx in 0..history.len() {
-        let Some(snap) = history.get(idx) else {
-            continue;
-        };
-        let dist = snap.timestamp_ms.abs_diff(target_ms);
+    for (idx, frame) in history.frames().enumerate() {
+        let ts = frame.timestamp_ms();
+        let dist = ts.abs_diff(target_ms);
         let better = best.is_none_or(|(_, _, best_dist)| dist < best_dist);
         if better {
-            best = Some((idx, snap.timestamp_ms, dist));
+            best = Some((idx, ts, dist));
         }
     }
     best.map(|(idx, ts, _)| (idx, ts))

@@ -59,8 +59,8 @@ fn shared_demo_peak_reports_grouped_changes_and_health() {
     assert!(a.period.sample_count >= 3);
     assert!(!a.period.short_history);
     let result = compare(
-        history.get(a.index).expect("baseline"),
-        history.get(b).expect("peak"),
+        &history.get(a.index).expect("baseline"),
+        &history.get(b).expect("peak"),
     )
     .expect("same host");
     assert!(!result.partial);

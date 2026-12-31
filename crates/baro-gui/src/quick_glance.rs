@@ -163,7 +163,7 @@ pub fn build_quick_glance_model(state: &GuiState, hud_active: bool) -> QuickGlan
         }
     };
 
-    let vitals = match (active.snapshot, active.evaluated.as_ref()) {
+    let vitals = match (active.snapshot.as_deref(), active.evaluated.as_ref()) {
         (Some(snap), Some(ev)) => {
             collect_quick_glance_vitals(snap, ev, state, state.active_index().map_or(0, |i| i + 1))
         }

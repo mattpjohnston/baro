@@ -230,7 +230,7 @@ pub fn build_hud_readout(view: &ActiveGuiView<'_>) -> HudReadout {
         anomaly,
     };
 
-    let Some(snap) = view.snapshot else {
+    let Some(ref snap) = view.snapshot else {
         return readout;
     };
 

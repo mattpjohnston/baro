@@ -11,7 +11,7 @@ use baro_core::hosts::{Endpoint, HostRegistry};
 use baro_core::pairing::{AccessScope, EndpointIdHex};
 use baro_core::protocol::{
     ClientRequest, PROTOCOL_VERSION, ProtocolError, RemoteConfigCommand, RemoteConfigReply,
-    RemoteConfigState, ServerMessage, read_frame_bounded, write_frame,
+    RemoteConfigState, ServerMessage, decode_backfill_frames, read_frame_bounded, write_frame,
 };
 use baro_core::settings::DaemonSettings;
 use baro_core::types::HostId;
@@ -633,6 +633,11 @@ fn wait_for_resumed_samples(
                     }
                 }
                 Ok(Some(ServerMessage::Backfill { frames, .. })) if !frames.is_empty() => {
+                    return Ok(true);
+                }
+                Ok(Some(ServerMessage::CompressedBackfill { payload, .. }))
+                    if decode_backfill_frames(&payload).is_ok_and(|frames| !frames.is_empty()) =>
+                {
                     return Ok(true);
                 }
                 _ => {}
