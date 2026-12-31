@@ -9,5 +9,6 @@ pub mod fleet;
 pub mod pairing;
 pub mod preferences;
 pub mod remote_config;
+pub mod rollup_store;
 pub mod server;
 pub mod settings;

@@ -32,6 +32,8 @@ impl From<CliScenario> for SimScenario {
     }
 }
 
+// REASON(2026-12-31): clap CLI flags map directly to independent boolean switches.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Parser)]
 #[command(version, name = "barod", about = "Always-on baro telemetry daemon")]
 struct Cli {
@@ -62,6 +64,14 @@ struct Cli {
     /// Simulation scenario when `--demo` is enabled.
     #[arg(long, value_enum, default_value_t = CliScenario::Ml)]
     demo_scenario: CliScenario,
+
+    /// Path to the persistent 30-day SQLite WAL rollup database.
+    #[arg(long, conflicts_with = "no_rollup_db")]
+    rollup_db: Option<PathBuf>,
+
+    /// Disable persistent SQLite rollup storage for this daemon instance.
+    #[arg(long, conflicts_with = "rollup_db")]
+    no_rollup_db: bool,
 
     /// Internal handoff marker used solely by Windows self-restart.
     #[arg(long, hide = true)]
@@ -197,15 +207,8 @@ fn build_daemon_server(cli: &Cli) -> Result<DaemonServer, Box<dyn std::error::Er
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
-    #[cfg(unix)]
-    if cli.stdio && !cli.demo {
-        let sock = cli
-            .socket
-            .clone()
-            .unwrap_or_else(barod::server::default_socket_path);
-        if let Ok(stream) = std::os::unix::net::UnixStream::connect(&sock) {
-            return Ok(barod::server::proxy_stdio_to_unix_stream(stream)?);
-        }
+    if let Some(res) = maybe_proxy_stdio_unix(&cli) {
+        return res;
     }
 
     let server = build_daemon_server(&cli)?;
@@ -285,6 +288,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ));
     }
 
+    attach_rollup_store_if_enabled(&cli, &server, owns_default_daemon, &mut accept_handles)?;
+
     let mut pair_target_guard = if !cli.demo && owns_default_daemon {
         init_pair_loopback_bridge(
             &server,
@@ -296,16 +301,76 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
+    #[cfg(not(unix))]
+    let pid_opt = pid_guard;
+    #[cfg(unix)]
+    let pid_opt = ();
+    join_and_maybe_restart(
+        &cli,
+        server,
+        accept_handles,
+        pair_target_guard.as_mut(),
+        pid_opt,
+    )
+}
+
+fn join_and_maybe_restart(
+    cli: &Cli,
+    server: DaemonServer,
+    accept_handles: Vec<std::thread::JoinHandle<()>>,
+    pair_target_guard: Option<&mut PairTcpTargetGuard>,
+    #[cfg(not(unix))] pid_guard: Option<PidFileGuard>,
+    #[cfg(unix)] pid_guard: (),
+) -> Result<(), Box<dyn std::error::Error>> {
     for h in accept_handles {
         let _ = h.join();
     }
-
     if server.take_restart_requested() {
-        #[cfg(not(unix))]
-        let pid_opt = pid_guard;
-        #[cfg(unix)]
-        let pid_opt = ();
-        handle_restart_after_join(&cli, server, pair_target_guard.as_mut(), pid_opt)?;
+        return handle_restart_after_join(cli, server, pair_target_guard, pid_guard);
+    }
+    Ok(())
+}
+
+fn maybe_proxy_stdio_unix(cli: &Cli) -> Option<Result<(), Box<dyn std::error::Error>>> {
+    #[cfg(unix)]
+    if cli.stdio && !cli.demo {
+        let sock = cli
+            .socket
+            .clone()
+            .unwrap_or_else(barod::server::default_socket_path);
+        if let Ok(stream) = std::os::unix::net::UnixStream::connect(&sock) {
+            return Some(barod::server::proxy_stdio_to_unix_stream(stream).map_err(Into::into));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = cli;
+    None
+}
+
+fn attach_rollup_store_if_enabled(
+    cli: &Cli,
+    server: &DaemonServer,
+    owns_default_daemon: bool,
+    accept_handles: &mut Vec<std::thread::JoinHandle<()>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if cli.demo
+        || cli.stdio
+        || cli.no_rollup_db
+        || (!owns_default_daemon && cli.rollup_db.is_none())
+    {
+        return Ok(());
+    }
+    let db_path = cli
+        .rollup_db
+        .clone()
+        .unwrap_or_else(barod::rollup_store::default_rollup_db_path);
+    if let Err(err) = server.enable_rollup_store(db_path, barod::rollup_store::MAX_ROLLUP_DB_BYTES)
+    {
+        server.shutdown();
+        for h in accept_handles.drain(..) {
+            let _ = h.join();
+        }
+        return Err(err.into());
     }
     Ok(())
 }
@@ -370,6 +435,12 @@ fn spawn_windows_self_restart(cli: &Cli) -> Result<(), Box<dyn std::error::Error
     if let Some(ref tcp) = cli.tcp {
         cmd.arg("--tcp").arg(tcp);
     }
+    if let Some(ref db) = cli.rollup_db {
+        cmd.arg("--rollup-db").arg(db);
+    }
+    if cli.no_rollup_db {
+        cmd.arg("--no-rollup-db");
+    }
     if cli.demo {
         cmd.arg("--demo")
             .arg("--demo-scenario")
@@ -401,6 +472,12 @@ fn exec_self_restart(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(ref tcp) = cli.tcp {
         cmd.arg("--tcp").arg(tcp);
+    }
+    if let Some(ref db) = cli.rollup_db {
+        cmd.arg("--rollup-db").arg(db);
+    }
+    if cli.no_rollup_db {
+        cmd.arg("--no-rollup-db");
     }
     if cli.demo {
         cmd.arg("--demo")

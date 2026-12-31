@@ -42,6 +42,7 @@ use baro_core::settings::DaemonSettings;
 use baro_core::types::{HostId, SystemSnapshot};
 
 use crate::diagnostics::{DaemonDiagnosticsLog, DaemonFacts, build_daemon_payload};
+use crate::rollup_store::{RollupAggregator, RollupStoreError, RollupWriterHandle};
 
 /// Default loopback TCP port used when explicit TCP serving is requested.
 pub const DEFAULT_TCP_PORT: u16 = 47_621;
@@ -99,8 +100,16 @@ struct DaemonState {
 }
 
 #[derive(Debug)]
+struct RollupRuntime {
+    aggregator: RollupAggregator,
+    writer: RollupWriterHandle,
+    last_ts_ms: Option<u64>,
+}
+
+#[derive(Debug)]
 struct DaemonShared {
     state: Mutex<DaemonState>,
+    rollup: Mutex<Option<RollupRuntime>>,
     changed: Condvar,
     shutdown: AtomicBool,
     restart_requested: AtomicBool,
@@ -292,6 +301,7 @@ impl DaemonServer {
                 host_id,
                 collector_hints: collector.diagnostic_hints(),
             }),
+            rollup: Mutex::new(None),
             changed: Condvar::new(),
             shutdown: AtomicBool::new(false),
             restart_requested: AtomicBool::new(false),
@@ -357,6 +367,42 @@ impl DaemonServer {
     /// Requests graceful shutdown and notifies blocked subscribers.
     pub fn shutdown(&self) {
         request_shutdown(&self.shared);
+    }
+
+    /// Enables persistent SQLite WAL rollups for subsequent collected snapshots (and the latest
+    /// buffered snapshot if not yet recorded). Call after binding the primary listener so losing
+    /// duplicate daemon processes never open or lock the shared database.
+    ///
+    /// # Errors
+    /// Returns [`RollupStoreError`] if opening or validating `path` fails.
+    pub fn enable_rollup_store(
+        &self,
+        path: PathBuf,
+        max_bytes: u64,
+    ) -> Result<(), RollupStoreError> {
+        let writer = RollupWriterHandle::spawn(path, max_bytes)?;
+        let latest = match self.shared.state.lock() {
+            Ok(guard) => guard.history.latest().cloned(),
+            Err(poisoned) => poisoned.into_inner().history.latest().cloned(),
+        };
+        let mut aggregator = RollupAggregator::new();
+        let mut last_ts_ms = None;
+        if let Some(ref snap) = latest {
+            last_ts_ms = Some(snap.timestamp_ms);
+            if let Some(batch) = aggregator.observe(snap) {
+                writer.enqueue(batch);
+            }
+        }
+        let mut guard = match self.shared.rollup.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        *guard = Some(RollupRuntime {
+            aggregator,
+            writer,
+            last_ts_ms,
+        });
+        Ok(())
     }
 
     /// Binds a local TCP listener (returning its actual port for `127.0.0.1:0` test servers).
@@ -872,6 +918,21 @@ fn collector_loop<C: Collector>(collector: &mut C, shared: &Arc<DaemonShared>) {
         }
         match collector.collect() {
             Ok(snap) => {
+                // Observe into rollup store before taking `state` lock so lock scopes never nest.
+                {
+                    let mut rollup = match shared.rollup.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    if let Some(rt) = rollup.as_mut()
+                        && rt.last_ts_ms != Some(snap.timestamp_ms)
+                    {
+                        rt.last_ts_ms = Some(snap.timestamp_ms);
+                        if let Some(batch) = rt.aggregator.observe(&snap) {
+                            rt.writer.enqueue(batch);
+                        }
+                    }
+                }
                 let mut guard = match shared.state.lock() {
                     Ok(g) => g,
                     Err(p) => p.into_inner(),
@@ -891,6 +952,16 @@ fn collector_loop<C: Collector>(collector: &mut C, shared: &Arc<DaemonShared>) {
             }
             Err(err) => shared.diag_log().note_collector_error(&err),
         }
+    }
+    let runtime = match shared.rollup.lock() {
+        Ok(mut g) => g.take(),
+        Err(p) => p.into_inner().take(),
+    };
+    if let Some(mut rt) = runtime {
+        if let Some(batch) = rt.aggregator.flush_all() {
+            rt.writer.enqueue(batch);
+        }
+        rt.writer.shutdown();
     }
 }
 

@@ -76,6 +76,7 @@ use crate::settings::{
     SettingsBackend, SettingsBusy, SettingsConfirm, SettingsEditor, SettingsField, SettingsNotice,
     SimulatedBackend,
 };
+use crate::sizing_modal::{SizingModalState, render_sizing_modal};
 use crate::state::{
     ActiveGuiView, COLLAPSED_IDLE_WORKLOAD_LIMIT, GuiPeerSummary, GuiState,
     INSPECTOR_PROCESS_TREE_LIMIT, VisibleWorkloads, select_visible_workloads,
@@ -861,6 +862,8 @@ pub struct BaroGuiView {
     pub(crate) diagnostics: DiagnosticsModal,
     /// Multi-host fleet overview overlay.
     pub fleet: FleetOverviewModal,
+    /// 48h/7d/30d hardware sizing report overlay.
+    pub sizing: SizingModalState,
     settings_backend: SettingsBackend,
     active_settings_backend: SettingsBackend,
     source: TelemetrySource,
@@ -982,6 +985,7 @@ impl BaroGuiView {
             backup: BackupModal::new(barod::backup::SettingsPaths::from_env()),
             diagnostics: DiagnosticsModal::new(),
             fleet: FleetOverviewModal::default(),
+            sizing: SizingModalState::default(),
             active_settings_backend: init_backend.clone(),
             settings_backend: init_backend,
             source,
@@ -2177,20 +2181,24 @@ impl BaroGuiView {
             }
             GuiAction::OpenManageLenses => {
                 self.fleet.close();
+                self.sizing.close();
                 self.open_manager_tab(crate::manage::ManageTab::Lenses, cx);
                 cx.notify();
             }
             GuiAction::OpenManageHosts => {
                 self.fleet.close();
+                self.sizing.close();
                 self.open_manager_tab(crate::manage::ManageTab::Hosts, cx);
                 cx.notify();
             }
             GuiAction::OpenSettingsBackup => {
                 self.fleet.close();
+                self.sizing.close();
                 self.open_settings_backup(cx);
             }
             GuiAction::DiagnoseHost => self.open_active_diagnostics(None, cx),
             GuiAction::ToggleFleetOverview => self.toggle_fleet_overview(cx),
+            GuiAction::ToggleSizing => self.toggle_sizing_modal(cx),
             GuiAction::OpenReportPreview => {
                 self.open_report_modal();
                 cx.notify();
@@ -2229,6 +2237,7 @@ impl BaroGuiView {
         self.backup.close();
         self.diagnostics.close();
         self.fleet.close();
+        self.sizing.close();
         self.prefs_ui.open = false;
         self.state.dismiss_panel();
         let _ = self.apply_pending_lenses_if_ready();
@@ -2671,6 +2680,7 @@ impl BaroGuiView {
         self.backup.close();
         self.diagnostics.close();
         self.fleet.close();
+        self.sizing.close();
         self.prefs_ui.open = false;
         self.state.dismiss_panel();
         let active_key = self
@@ -2691,6 +2701,100 @@ impl BaroGuiView {
     pub fn close_fleet_overview(&mut self, cx: &mut Context<Self>) {
         self.fleet.close();
         cx.notify();
+    }
+
+    /// Opens the Hardware Sizing dialog (`S`), loading demo data synchronously or live rollups off-thread.
+    pub fn open_sizing_modal(&mut self, cx: &mut Context<Self>) {
+        if self.is_offline_report_mode() || self.settings.open || self.manager.open {
+            return;
+        }
+        self.close_palette_view();
+        self.close_report_modal();
+        self.backup.close();
+        self.diagnostics.close();
+        self.fleet.close();
+        self.prefs_ui.open = false;
+        self.state.dismiss_panel();
+        self.load_sizing_window(self.sizing.load.window, cx);
+    }
+
+    /// Closes the Hardware Sizing dialog without discarding cached state.
+    pub fn close_sizing_modal(&mut self, cx: &mut Context<Self>) {
+        self.sizing.close();
+        cx.notify();
+    }
+
+    /// Toggles the Hardware Sizing dialog open or closed.
+    pub fn toggle_sizing_modal(&mut self, cx: &mut Context<Self>) {
+        if self.sizing.open {
+            self.close_sizing_modal(cx);
+        } else {
+            self.open_sizing_modal(cx);
+        }
+    }
+
+    pub(crate) fn select_sizing_window(
+        &mut self,
+        window: baro_core::sizing::SizingWindow,
+        cx: &mut Context<Self>,
+    ) {
+        self.load_sizing_window(window, cx);
+    }
+
+    pub(crate) fn refresh_sizing_modal(&mut self, cx: &mut Context<Self>) {
+        self.load_sizing_window(self.sizing.load.window, cx);
+    }
+
+    fn load_sizing_window(
+        &mut self,
+        window: baro_core::sizing::SizingWindow,
+        cx: &mut Context<Self>,
+    ) {
+        self.sizing.open = true;
+        if self.is_demo_source() {
+            let scenario = match self.state.active_view().host_label {
+                "mbp-m4" => baro_core::sim::SimScenario::AgentsMemory,
+                "win-gaming" => baro_core::sim::SimScenario::GamingStutter,
+                _ => baro_core::sim::SimScenario::MlDataloader,
+            };
+            self.sizing.load.show_demo(scenario, window);
+            cx.notify();
+            return;
+        }
+        let generation = self.sizing.load.begin_live_load(window);
+        cx.notify();
+        let task = cx.background_spawn(async move {
+            barod::rollup_store::query_default_sizing_report(window, None)
+                .map_err(|err| err.to_string())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.sizing.load.apply_result(generation, result) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn sizing_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
+            return;
+        }
+        let key = ks.key.as_str();
+        if ev.is_held && matches!(key, "escape" | "s" | "S" | "2" | "7" | "3" | "r") {
+            return;
+        }
+        match key {
+            "escape" | "s" | "S" => self.close_sizing_modal(cx),
+            "2" => self.select_sizing_window(baro_core::sizing::SizingWindow::Hours48, cx),
+            "7" => self.select_sizing_window(baro_core::sizing::SizingWindow::Days7, cx),
+            "3" => self.select_sizing_window(baro_core::sizing::SizingWindow::Days30, cx),
+            "r" => self.refresh_sizing_modal(cx),
+            _ => {}
+        }
     }
 
     /// Toggles Fleet Overview open or closed.
@@ -3385,6 +3489,9 @@ impl BaroGuiView {
             self.fleet.reconcile(&snapshot);
             content = content.child(render_fleet_modal(&self.fleet, &snapshot, pal, chrome, cx));
         }
+        if self.sizing.open && !self.state.palette_open {
+            content = content.child(render_sizing_modal(&self.sizing, pal, chrome, cx));
+        }
         if self.state.is_report_modal_open() && !self.state.palette_open {
             content = content.child(render_report_modal(
                 ReportModalInput {
@@ -3724,6 +3831,11 @@ impl BaroGuiView {
             cx.stop_propagation();
             return;
         }
+        if self.sizing.open {
+            self.sizing_key(ev, cx);
+            cx.stop_propagation();
+            return;
+        }
         if self.manager.open {
             self.manage_key(ev, cx);
             cx.stop_propagation();
@@ -3740,6 +3852,7 @@ impl BaroGuiView {
             || self.backup.open
             || self.diagnostics.open
             || self.fleet.open
+            || self.sizing.open
             || self.settings.open
             || self.prefs_ui.open
             || self.state.palette_open
@@ -3964,6 +4077,7 @@ impl BaroGuiView {
                 control_radius_px,
                 cx.listener(|this, _, _, cx| {
                     this.fleet.close();
+                    this.sizing.close();
                     this.open_manager(cx);
                 }),
             ))
@@ -4017,6 +4131,20 @@ impl BaroGuiView {
                     cx.listener(|this, _, _, cx| this.toggle_fleet_overview(cx)),
                 )
                 .aria_label("Fleet overview")
+                .tab_index(0)
+                .tab_stop(!self.modal_open())
+                .focus_visible(|s| s.bg(pal.accent).text_color(pal.bg_canvas)),
+            )
+            .child(
+                toolbar_btn(
+                    "open-sizing-btn",
+                    "Sizing",
+                    self.sizing.open,
+                    pal,
+                    control_radius_px,
+                    cx.listener(|this, _, _, cx| this.toggle_sizing_modal(cx)),
+                )
+                .aria_label("Hardware sizing")
                 .tab_index(0)
                 .tab_stop(!self.modal_open())
                 .focus_visible(|s| s.bg(pal.accent).text_color(pal.bg_canvas)),
@@ -4206,6 +4334,7 @@ impl BaroGuiView {
                 focus,
                 cx.listener(|this, _, _, cx| {
                     this.fleet.close();
+                    this.sizing.close();
                     this.open_manager_tab(crate::manage::ManageTab::Hosts, cx);
                 }),
                 cx,
@@ -7935,6 +8064,7 @@ impl BaroGuiView {
         self.backup.close();
         self.diagnostics.close();
         self.fleet.close();
+        self.sizing.close();
         self.prefs_ui.open = false;
         self.state.dismiss_panel();
         let _ = self.apply_pending_lenses_if_ready();
@@ -9022,6 +9152,7 @@ impl BaroGuiView {
         self.backup.close();
         self.diagnostics.close();
         self.fleet.close();
+        self.sizing.close();
         self.state.dismiss_panel();
         let _ = self.apply_pending_lenses_if_ready();
         self.close_palette_view();

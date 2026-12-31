@@ -312,6 +312,8 @@ enum Command {
     /// Compare health, pressure, and connection state across local and saved hosts.
     #[command(after_help = baro_tui::fleet_cli::FLEET_AFTER_HELP)]
     Fleet(FleetArgs),
+    /// Summarize 48h/7d/30d hardware headroom and correlate Cede runs or cgroups.
+    Sizing(baro_tui::sizing_cli::SizingArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -1011,6 +1013,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         reject_misplaced_top_level_flags(&cli)?;
         match cmd {
             Command::History(args) => return history::run(&args),
+            Command::Sizing(args) => return baro_tui::sizing_cli::run(&args),
             Command::Capabilities(args) => return automation_cli::run_capabilities(&args),
             Command::Query(args) => return automation_cli::run_query(&args),
             Command::Events(args) => return automation_cli::run_events_cmd(&args),
@@ -3763,9 +3766,21 @@ fn pump_diagnostics_worker(state: &mut AppState, worker: Option<&DiagnosticsWork
     worker.pump(state)
 }
 
+fn pump_sizing_worker(
+    state: &mut AppState,
+    worker: Option<&baro_tui::sizing_ui::SizingWorker>,
+) -> bool {
+    let Some(worker) = worker else {
+        let _ = state.sizing.take_job();
+        return false;
+    };
+    worker.pump(state)
+}
+
 struct TuiWorkers {
     settings: Option<SettingsWorker>,
     diagnostics: Option<DiagnosticsWorker>,
+    sizing: Option<baro_tui::sizing_ui::SizingWorker>,
     prefs: PrefsWorker,
     client_prefs: ClientPrefsWorker,
 }
@@ -3788,6 +3803,11 @@ impl TuiWorkers {
             } else {
                 Some(DiagnosticsWorker::spawn()?)
             },
+            sizing: if demo_mode {
+                None
+            } else {
+                Some(baro_tui::sizing_ui::SizingWorker::spawn()?)
+            },
             prefs: PrefsWorker::spawn(initial_lenses, initial_hosts)?,
             client_prefs: ClientPrefsWorker::spawn(initial_client_prefs)?,
         })
@@ -3800,6 +3820,7 @@ impl TuiWorkers {
     ) -> bool {
         let mut changed = pump_settings_worker(state, self.settings.as_ref());
         changed |= pump_diagnostics_worker(state, self.diagnostics.as_ref());
+        changed |= pump_sizing_worker(state, self.sizing.as_ref());
         changed |= pump_prefs_worker(state, &self.prefs, live);
         changed |= pump_client_prefs_worker(state, &self.client_prefs);
         changed

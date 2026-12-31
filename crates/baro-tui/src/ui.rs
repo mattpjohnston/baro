@@ -72,6 +72,10 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState) {
         crate::diagnostics_ui::render_diagnostics(frame, area, &state.diagnostics, palette);
         return;
     }
+    if state.input_mode == InputMode::Sizing {
+        crate::sizing_ui::render_sizing_modal(frame, area, &state.sizing, palette);
+        return;
+    }
 
     let Some(snap) = state.active_snapshot() else {
         if state.is_scrubbed()
@@ -5086,13 +5090,14 @@ fn render_help(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: &Th
 }
 
 fn help_body_lines(width: usize, palette: &ThemePalette) -> Vec<Line<'static>> {
-    let control_entries: [(&str, &str); 19] = [
+    let control_entries: [(&str, &str); 20] = [
         (", / a", "Local daemon settings; [a] client prefs"),
         ("b", "Back up or restore portable settings"),
         ("d / h -> d", "Diagnose this host or the highlighted host"),
         ("v / V / 1-9", "Preview lenses, cycle, jump ([u] undo)"),
         ("v -> m", "Create, edit, move, hide, restore lenses"),
         ("F", "Compare all hosts in fleet overview"),
+        ("S", "Hardware sizing report (48h / 7d / 30d)"),
         ("h / Tab", "Choose a host or cycle through hosts"),
         ("h -> m", "Add, edit, probe, remove saved hosts"),
         ("Space / [/]", "Pause or resume, step through history"),

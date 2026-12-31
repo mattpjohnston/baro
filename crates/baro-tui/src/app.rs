@@ -30,6 +30,8 @@ use barod::client::{LivePeerPlan, LiveSessionConfig, MultiHostManager, PeerSpec,
 use baro_core::diagnostics::{
     DEFAULT_DIAGNOSTIC_LOG_ENTRIES, DemoDiagnosticsScenario, TargetKind, demo_report,
 };
+use baro_core::sim::SimScenario;
+use baro_core::sizing::SizingWindow;
 use barod::diagnostics::{DiagnoseRequest, DiagnosticsTarget};
 
 use crate::backup_ui::{BackupKeyOutcome, BackupUiState};
@@ -48,6 +50,7 @@ use crate::settings::{
     DaemonSettingsEditor, SettingsCommand, SettingsEvent, SettingsKeyOutcome, SettingsRequest,
     SettingsResponse, SettingsTarget,
 };
+use crate::sizing_ui::{SizingKeyOutcome, SizingUiState, handle_sizing_key};
 use crate::theme::{ThemeKind, ThemePalette};
 
 /// Outcome of handling a keyboard event in the TUI loop.
@@ -82,6 +85,7 @@ pub enum InputMode {
     ReportPreview,
     Backup,
     Diagnostics,
+    Sizing,
 }
 
 /// Playback cursor state eliminating invalid `paused` + `scrub_timestamp_ms` combinations.
@@ -269,6 +273,7 @@ pub struct AppState {
     pub host_manager: HostManagerState,
     pub backup_ui: BackupUiState,
     pub diagnostics: DiagnosticsUiState,
+    pub sizing: SizingUiState,
     pub fleet: FleetViewState,
     fleet_viewport_rows: Cell<usize>,
     pub lens_notice: Option<String>,
@@ -341,6 +346,7 @@ impl AppState {
             host_manager: HostManagerState::default(),
             backup_ui: BackupUiState::default(),
             diagnostics: DiagnosticsUiState::default(),
+            sizing: SizingUiState::default(),
             fleet: FleetViewState::default(),
             fleet_viewport_rows: Cell::new(12),
             lens_notice: None,
@@ -435,6 +441,7 @@ impl AppState {
             host_manager: HostManagerState::default(),
             backup_ui: BackupUiState::default(),
             diagnostics: DiagnosticsUiState::default(),
+            sizing: SizingUiState::default(),
             fleet: FleetViewState::default(),
             fleet_viewport_rows: Cell::new(12),
             lens_notice: None,
@@ -698,6 +705,7 @@ impl AppState {
             InputMode::Help => Some("help"),
             InputMode::Backup => Some("backup"),
             InputMode::Diagnostics => Some("diagnostics"),
+            InputMode::Sizing => Some("sizing"),
             InputMode::ReportPreview => {
                 if self.offline_only {
                     Some("report_offline")
@@ -2454,6 +2462,7 @@ impl AppState {
             InputMode::ReportPreview => return self.handle_report_preview_key(key),
             InputMode::Backup => return self.handle_backup_key(key),
             InputMode::Diagnostics => return self.handle_diagnostics_key(key),
+            InputMode::Sizing => return self.handle_sizing_mode_key(key),
             InputMode::Normal => {}
         }
 
@@ -2495,6 +2504,7 @@ impl AppState {
                 return LoopAction::Redraw;
             }
             KeyCode::Char('F') if self.open_fleet_overview() => return LoopAction::Redraw,
+            KeyCode::Char('S') if self.open_sizing() => return LoopAction::Redraw,
             KeyCode::Char('a') => {
                 self.open_client_preferences();
                 return LoopAction::Redraw;
@@ -3021,6 +3031,53 @@ impl AppState {
                         "Selected host is no longer available; select another host",
                     ));
                 }
+                LoopAction::Redraw
+            }
+        }
+    }
+
+    /// Opens the Hardware Sizing view (`S`); unavailable while viewing an offline report.
+    pub fn open_sizing(&mut self) -> bool {
+        if self.offline_only {
+            return false;
+        }
+        self.input_mode = InputMode::Sizing;
+        self.request_sizing_window(self.sizing.load.window);
+        true
+    }
+
+    fn sizing_demo_scenario(&self) -> Option<SimScenario> {
+        if !self.settings.demo_mode {
+            return None;
+        }
+        let scenario = match self.active_host_label() {
+            Some("mbp-m4") => SimScenario::AgentsMemory,
+            Some("win-gaming") => SimScenario::GamingStutter,
+            _ => SimScenario::MlDataloader,
+        };
+        Some(scenario)
+    }
+
+    fn request_sizing_window(&mut self, window: SizingWindow) {
+        let demo_scenario = self.sizing_demo_scenario();
+        self.sizing.request_load(window, demo_scenario);
+    }
+
+    fn handle_sizing_mode_key(&mut self, key: KeyEvent) -> LoopAction {
+        match handle_sizing_key(&mut self.sizing, key) {
+            SizingKeyOutcome::Ignore => LoopAction::Ignore,
+            SizingKeyOutcome::Redraw => LoopAction::Redraw,
+            SizingKeyOutcome::Close => {
+                self.input_mode = InputMode::Normal;
+                LoopAction::Redraw
+            }
+            SizingKeyOutcome::Quit => LoopAction::Quit,
+            SizingKeyOutcome::SelectWindow(window) => {
+                self.request_sizing_window(window);
+                LoopAction::Redraw
+            }
+            SizingKeyOutcome::Refresh => {
+                self.request_sizing_window(self.sizing.load.window);
                 LoopAction::Redraw
             }
         }

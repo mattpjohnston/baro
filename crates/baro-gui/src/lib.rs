@@ -14,6 +14,7 @@ pub mod quick_glance;
 mod report_modal;
 pub mod ribbon;
 pub mod settings;
+pub mod sizing_modal;
 pub mod state;
 pub mod theme;
 pub mod tray;
