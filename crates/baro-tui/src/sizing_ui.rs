@@ -1,5 +1,6 @@
 //! Borderless, keyboard-driven TUI Hardware Sizing panel (`S`), crisp down to narrow panes.
 
+use std::cell::Cell;
 use std::io;
 use std::sync::mpsc;
 use std::thread;
@@ -11,6 +12,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
+use baro_core::diagnostics::format_utc_timestamp_ms;
 use baro_core::sim::SimScenario;
 use baro_core::sizing::{
     RollupTier, SizingLoadState, SizingReport, SizingVerdictLevel, SizingWindow,
@@ -34,12 +36,20 @@ pub struct SizingUiState {
     pub load: SizingLoadState,
     pub scroll: usize,
     pub pending: Option<SizingRequest>,
+    max_scroll: Cell<usize>,
 }
 
 impl SizingUiState {
+    /// Maximum vertical scroll offset computed by the most recent render pass.
+    #[must_use]
+    pub fn max_scroll(&self) -> usize {
+        self.max_scroll.get()
+    }
+
     /// Loads `window` either synchronously from demo data or via the background SQLite worker.
     pub fn request_load(&mut self, window: SizingWindow, demo_scenario: Option<SimScenario>) {
         self.scroll = 0;
+        self.max_scroll.set(0);
         if let Some(scenario) = demo_scenario {
             self.pending = None;
             self.load.show_demo(scenario, window);
@@ -54,13 +64,10 @@ impl SizingUiState {
         self.pending.take()
     }
 
-    /// Moves vertical scroll offset by `delta`, saturating at zero.
+    /// Moves vertical scroll offset by `delta`, clamped to `[0, max_scroll]`.
     pub fn scroll_by(&mut self, delta: isize) {
-        if delta >= 0 {
-            self.scroll = self.scroll.saturating_add(delta.cast_unsigned());
-        } else {
-            self.scroll = self.scroll.saturating_sub(delta.unsigned_abs());
-        }
+        let max = self.max_scroll.get();
+        self.scroll = self.scroll.min(max).saturating_add_signed(delta).min(max);
     }
 }
 
@@ -242,7 +249,12 @@ fn append_report_sections(
         lines.push(Line::raw(""));
         lines.push(Line::styled(" Recent events", section));
         for ev in report.events.iter().take(10) {
-            let row = format!("   {}  {}  {}", ev.ts_ms, ev.kind, ev.detail);
+            let row = format!(
+                "   {}  {}  {}",
+                format_utc_timestamp_ms(ev.ts_ms),
+                ev.kind,
+                ev.detail
+            );
             lines.push(Line::styled(truncate(&row, width), fg));
         }
     }
@@ -275,6 +287,7 @@ pub fn render_sizing_modal(
     let lines = build_sizing_lines(ui, width, palette);
     let vp_rows = usize::from(chrome.body.height).max(1);
     let max_scroll = lines.len().saturating_sub(vp_rows);
+    ui.max_scroll.set(max_scroll);
     let clamped_scroll = ui.scroll.min(max_scroll);
     let visible: Vec<Line<'static>> = lines
         .into_iter()

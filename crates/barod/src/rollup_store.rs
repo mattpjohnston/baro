@@ -406,6 +406,7 @@ impl CgroupAccum {
         CgroupRollupSample {
             ts_ms,
             path: Arc::from(path),
+            sample_count: self.sample_count.max(1),
             cpu_pct_avg: (self.cpu_pct_sum / nf) as f32,
             cpu_pct_max: self.cpu_pct_max,
             mem_current_bytes_max: self.mem_current_max,
@@ -780,6 +781,7 @@ fn init_schema(conn: &Connection) -> Result<(), RollupStoreError> {
             "CREATE TABLE IF NOT EXISTS {table} (
                 ts_ms INTEGER NOT NULL,
                 path_id INTEGER NOT NULL,
+                sample_count INTEGER NOT NULL DEFAULT 1,
                 cpu_pct_avg REAL NOT NULL,
                 cpu_pct_max REAL NOT NULL,
                 mem_current_bytes_max INTEGER NOT NULL,
@@ -1058,16 +1060,31 @@ fn trim_oldest_slice(tx: &rusqlite::Transaction<'_>, table: &str) -> Result<(), 
     Ok(())
 }
 
-fn insert_rollup_rows(
-    tx: &rusqlite::Transaction<'_>,
-    tier: RollupTier,
-    rows: &[RollupBucket],
-) -> Result<(), rusqlite::Error> {
-    if rows.is_empty() {
-        return Ok(());
-    }
-    let table = rollup_table_name(tier);
-    let sql = format!(
+fn weighted_real_sql(table: &str, col: &str) -> String {
+    format!(
+        "((1.0 * {table}.{col} * {table}.sample_count) + (1.0 * excluded.{col} * excluded.sample_count)) / MAX(1, {table}.sample_count + excluded.sample_count)"
+    )
+}
+
+fn weighted_int_sql(table: &str, col: &str) -> String {
+    format!("CAST(ROUND({}) AS INTEGER)", weighted_real_sql(table, col))
+}
+
+fn weighted_opt_real_sql(table: &str, col: &str) -> String {
+    format!(
+        "CASE WHEN {table}.{col} IS NULL THEN excluded.{col} WHEN excluded.{col} IS NULL THEN {table}.{col} ELSE {} END",
+        weighted_real_sql(table, col)
+    )
+}
+
+fn max_opt_sql(table: &str, col: &str) -> String {
+    format!(
+        "CASE WHEN {table}.{col} IS NULL THEN excluded.{col} WHEN excluded.{col} IS NULL THEN {table}.{col} ELSE MAX({table}.{col}, excluded.{col}) END"
+    )
+}
+
+fn rollup_upsert_sql(table: &str) -> String {
+    format!(
         "INSERT INTO {table} (
             ts_ms, sample_count, cpu_pct_avg, cpu_pct_max,
             cpu_psi_some_avg, cpu_psi_some_max, run_queue_avg, run_queue_max,
@@ -1081,36 +1098,67 @@ fn insert_rollup_rows(
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
             ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30
         ) ON CONFLICT(ts_ms) DO UPDATE SET
-            sample_count = excluded.sample_count,
-            cpu_pct_avg = excluded.cpu_pct_avg,
-            cpu_pct_max = excluded.cpu_pct_max,
-            cpu_psi_some_avg = excluded.cpu_psi_some_avg,
-            cpu_psi_some_max = excluded.cpu_psi_some_max,
-            run_queue_avg = excluded.run_queue_avg,
-            run_queue_max = excluded.run_queue_max,
-            mem_used_bytes_avg = excluded.mem_used_bytes_avg,
-            mem_used_bytes_max = excluded.mem_used_bytes_max,
-            mem_total_bytes = excluded.mem_total_bytes,
-            swap_used_bytes_avg = excluded.swap_used_bytes_avg,
-            swap_used_bytes_max = excluded.swap_used_bytes_max,
-            swap_total_bytes = excluded.swap_total_bytes,
-            mem_psi_some_avg = excluded.mem_psi_some_avg,
-            mem_psi_full_avg = excluded.mem_psi_full_avg,
-            swap_in_pg_s_avg = excluded.swap_in_pg_s_avg,
-            swap_out_pg_s_avg = excluded.swap_out_pg_s_avg,
-            majflt_s_avg = excluded.majflt_s_avg,
-            oom_kills_sum = excluded.oom_kills_sum,
-            disk_read_bps_avg = excluded.disk_read_bps_avg,
-            disk_write_bps_avg = excluded.disk_write_bps_avg,
-            disk_busy_pct_avg = excluded.disk_busy_pct_avg,
-            disk_await_ms_avg = excluded.disk_await_ms_avg,
-            disk_qdepth_avg = excluded.disk_qdepth_avg,
-            io_psi_full_avg = excluded.io_psi_full_avg,
-            gpu_util_pct_avg = excluded.gpu_util_pct_avg,
-            gpu_vram_used_bytes_max = excluded.gpu_vram_used_bytes_max,
-            gpu_vram_total_bytes = excluded.gpu_vram_total_bytes,
-            gpu_throttled_samples = excluded.gpu_throttled_samples;"
-    );
+            cpu_pct_avg = {cpu_avg},
+            cpu_pct_max = MAX({table}.cpu_pct_max, excluded.cpu_pct_max),
+            cpu_psi_some_avg = {cpu_psi_avg},
+            cpu_psi_some_max = {cpu_psi_max},
+            run_queue_avg = {rq_avg},
+            run_queue_max = MAX({table}.run_queue_max, excluded.run_queue_max),
+            mem_used_bytes_avg = {mem_avg},
+            mem_used_bytes_max = MAX({table}.mem_used_bytes_max, excluded.mem_used_bytes_max),
+            mem_total_bytes = MAX({table}.mem_total_bytes, excluded.mem_total_bytes),
+            swap_used_bytes_avg = {swap_avg},
+            swap_used_bytes_max = MAX({table}.swap_used_bytes_max, excluded.swap_used_bytes_max),
+            swap_total_bytes = MAX({table}.swap_total_bytes, excluded.swap_total_bytes),
+            mem_psi_some_avg = {mem_psi_some},
+            mem_psi_full_avg = {mem_psi_full},
+            swap_in_pg_s_avg = {swap_in},
+            swap_out_pg_s_avg = {swap_out},
+            majflt_s_avg = {majflt},
+            oom_kills_sum = {table}.oom_kills_sum + excluded.oom_kills_sum,
+            disk_read_bps_avg = {disk_read},
+            disk_write_bps_avg = {disk_write},
+            disk_busy_pct_avg = {disk_busy},
+            disk_await_ms_avg = {disk_await},
+            disk_qdepth_avg = {disk_qd},
+            io_psi_full_avg = {io_psi},
+            gpu_util_pct_avg = {gpu_util},
+            gpu_vram_used_bytes_max = {gpu_vram_used},
+            gpu_vram_total_bytes = {gpu_vram_total},
+            gpu_throttled_samples = {table}.gpu_throttled_samples + excluded.gpu_throttled_samples,
+            sample_count = {table}.sample_count + excluded.sample_count;",
+        cpu_avg = weighted_real_sql(table, "cpu_pct_avg"),
+        cpu_psi_avg = weighted_opt_real_sql(table, "cpu_psi_some_avg"),
+        cpu_psi_max = max_opt_sql(table, "cpu_psi_some_max"),
+        rq_avg = weighted_real_sql(table, "run_queue_avg"),
+        mem_avg = weighted_int_sql(table, "mem_used_bytes_avg"),
+        swap_avg = weighted_int_sql(table, "swap_used_bytes_avg"),
+        mem_psi_some = weighted_opt_real_sql(table, "mem_psi_some_avg"),
+        mem_psi_full = weighted_opt_real_sql(table, "mem_psi_full_avg"),
+        swap_in = weighted_opt_real_sql(table, "swap_in_pg_s_avg"),
+        swap_out = weighted_opt_real_sql(table, "swap_out_pg_s_avg"),
+        majflt = weighted_opt_real_sql(table, "majflt_s_avg"),
+        disk_read = weighted_int_sql(table, "disk_read_bps_avg"),
+        disk_write = weighted_int_sql(table, "disk_write_bps_avg"),
+        disk_busy = weighted_real_sql(table, "disk_busy_pct_avg"),
+        disk_await = weighted_real_sql(table, "disk_await_ms_avg"),
+        disk_qd = weighted_opt_real_sql(table, "disk_qdepth_avg"),
+        io_psi = weighted_opt_real_sql(table, "io_psi_full_avg"),
+        gpu_util = weighted_opt_real_sql(table, "gpu_util_pct_avg"),
+        gpu_vram_used = max_opt_sql(table, "gpu_vram_used_bytes_max"),
+        gpu_vram_total = max_opt_sql(table, "gpu_vram_total_bytes"),
+    )
+}
+
+fn insert_rollup_rows(
+    tx: &rusqlite::Transaction<'_>,
+    tier: RollupTier,
+    rows: &[RollupBucket],
+) -> Result<(), rusqlite::Error> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let sql = rollup_upsert_sql(rollup_table_name(tier));
     let mut stmt = tx.prepare(&sql)?;
     for b in rows {
         stmt.execute(params![
@@ -1162,18 +1210,24 @@ fn insert_cgroup_rows(
     let mut dict_get = tx.prepare("SELECT id FROM cgroup_dict WHERE path = ?1;")?;
     let sql = format!(
         "INSERT INTO {table} (
-            ts_ms, path_id, cpu_pct_avg, cpu_pct_max, mem_current_bytes_max,
+            ts_ms, path_id, sample_count, cpu_pct_avg, cpu_pct_max, mem_current_bytes_max,
             mem_peak_bytes_max, mem_psi_some_avg, io_read_bps_avg, io_write_bps_avg, oom_kills_sum
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
         ON CONFLICT(path_id, ts_ms) DO UPDATE SET
-            cpu_pct_avg = excluded.cpu_pct_avg,
-            cpu_pct_max = excluded.cpu_pct_max,
-            mem_current_bytes_max = excluded.mem_current_bytes_max,
-            mem_peak_bytes_max = excluded.mem_peak_bytes_max,
-            mem_psi_some_avg = excluded.mem_psi_some_avg,
-            io_read_bps_avg = excluded.io_read_bps_avg,
-            io_write_bps_avg = excluded.io_write_bps_avg,
-            oom_kills_sum = excluded.oom_kills_sum;"
+            cpu_pct_avg = {cpu_avg},
+            cpu_pct_max = MAX({table}.cpu_pct_max, excluded.cpu_pct_max),
+            mem_current_bytes_max = MAX({table}.mem_current_bytes_max, excluded.mem_current_bytes_max),
+            mem_peak_bytes_max = {mem_peak},
+            mem_psi_some_avg = {mem_psi},
+            io_read_bps_avg = {io_read},
+            io_write_bps_avg = {io_write},
+            oom_kills_sum = {table}.oom_kills_sum + excluded.oom_kills_sum,
+            sample_count = {table}.sample_count + excluded.sample_count;",
+        cpu_avg = weighted_real_sql(table, "cpu_pct_avg"),
+        mem_peak = max_opt_sql(table, "mem_peak_bytes_max"),
+        mem_psi = weighted_opt_real_sql(table, "mem_psi_some_avg"),
+        io_read = weighted_int_sql(table, "io_read_bps_avg"),
+        io_write = weighted_int_sql(table, "io_write_bps_avg"),
     );
     let mut insert = tx.prepare(&sql)?;
     for cg in rows {
@@ -1182,6 +1236,7 @@ fn insert_cgroup_rows(
         insert.execute(params![
             u64_to_i64(cg.ts_ms),
             path_id,
+            i64::from(cg.sample_count.max(1)),
             f64::from(cg.cpu_pct_avg),
             f64::from(cg.cpu_pct_max),
             u64_to_i64(cg.mem_current_bytes_max),
@@ -1411,7 +1466,47 @@ fn read_events(
     conn: &Connection,
     from_ms: u64,
     to_ms: u64,
-) -> Result<Vec<RollupEvent>, RollupStoreError> {
+    cgroup_filter: Option<&str>,
+) -> Result<(Vec<RollupEvent>, usize), RollupStoreError> {
+    let filter = cgroup_filter.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(pat) = filter {
+        let mut stmt = conn.prepare(
+            "SELECT ts_ms, kind, severity, cgroup_path, detail
+             FROM events
+             WHERE ts_ms >= ?1 AND ts_ms <= ?2
+             ORDER BY ts_ms DESC, id DESC;",
+        )?;
+        let mut rows = stmt.query(params![u64_to_i64(from_ms), u64_to_i64(to_ms)])?;
+        let mut out = Vec::new();
+        let mut total = 0_usize;
+        let limit = usize::try_from(MAX_QUERY_EVENTS).unwrap_or(200);
+        while let Some(r) = rows.next()? {
+            let cgroup_path: Option<String> = r.get(3)?;
+            if !cgroup_path
+                .as_deref()
+                .is_some_and(|p| cgroup_matches_filter(p, pat))
+            {
+                continue;
+            }
+            total = total.saturating_add(1);
+            if out.len() < limit {
+                out.push(RollupEvent {
+                    ts_ms: r.get::<_, i64>(0)?.max(0) as u64,
+                    kind: r.get(1)?,
+                    severity: r.get(2)?,
+                    cgroup_path,
+                    detail: r.get(4)?,
+                });
+            }
+        }
+        return Ok((out, total));
+    }
+    let total_i64: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM events WHERE ts_ms >= ?1 AND ts_ms <= ?2;",
+        params![u64_to_i64(from_ms), u64_to_i64(to_ms)],
+        |r| r.get(0),
+    )?;
+    let total = usize::try_from(total_i64.max(0)).unwrap_or(0);
     let mut stmt = conn.prepare(
         "SELECT ts_ms, kind, severity, cgroup_path, detail
          FROM events
@@ -1435,7 +1530,7 @@ fn read_events(
     for row in rows {
         out.push(row?);
     }
-    Ok(out)
+    Ok((out, total))
 }
 
 fn tier_fallback_order(preferred: RollupTier) -> [RollupTier; 3] {
@@ -1470,6 +1565,7 @@ pub fn query_sizing_report(
             cgroups: &[],
             precomputed_cgroups: None,
             events: &[],
+            total_event_count: Some(0),
         }));
     };
     let host = read_host_meta(&conn);
@@ -1492,7 +1588,7 @@ pub fn query_sizing_report(
     if cgroups.is_empty() && cg_tier == RollupTier::OneMin {
         cgroups = read_cgroup_summaries(&conn, RollupTier::FiveMin, from_ms, to_ms, cgroup_filter)?;
     }
-    let events = read_events(&conn, from_ms, to_ms)?;
+    let (events, total_events) = read_events(&conn, from_ms, to_ms, cgroup_filter)?;
     Ok(evaluate_sizing_report(SizingQueryInput {
         host: host.as_ref(),
         window,
@@ -1504,6 +1600,7 @@ pub fn query_sizing_report(
         cgroups: &[],
         precomputed_cgroups: Some(&cgroups),
         events: &events,
+        total_event_count: Some(total_events),
     }))
 }
 

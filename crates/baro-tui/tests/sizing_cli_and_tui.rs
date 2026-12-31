@@ -161,6 +161,7 @@ fn cli_sizing_demo_json_text_filter_and_validation() {
     let text = String::from_utf8_lossy(&text_out.stdout);
     assert!(text.contains("Hardware sizing"));
     assert!(text.contains("Memory"));
+    assert!(text.contains("UTC") || text.contains("Z ("));
 
     let bad = Command::new(baro_bin())
         .args(["sizing", "--from", "200", "--to", "100"])
@@ -195,6 +196,7 @@ fn cli_sizing_reads_live_sqlite_db_file() {
             cgroups_1m: vec![CgroupRollupSample {
                 ts_ms: base_ts,
                 path: Arc::from("/user.slice/build.scope"),
+                sample_count: 10,
                 cpu_pct_avg: 120.0,
                 cpu_pct_max: 240.0,
                 mem_current_bytes_max: 4 * gib,
@@ -285,22 +287,34 @@ fn tui_sizing_modal_switches_windows_scrolls_and_stays_borderless() {
         LoopAction::Redraw
     );
     assert_eq!(state.sizing.load.window, SizingWindow::Days7);
-    assert_eq!(
-        state.handle_key(press(KeyCode::Char('j'))),
-        LoopAction::Redraw
+    let short = render_to_string(&state, 68, 12);
+    let max_scroll = state.sizing.max_scroll();
+    assert!(
+        max_scroll > 0,
+        "expected short viewport to scroll:\n{short}"
     );
-    assert_eq!(state.sizing.scroll, 1);
+    for _ in 0..50 {
+        assert_eq!(
+            state.handle_key(press(KeyCode::Char('j'))),
+            LoopAction::Redraw
+        );
+    }
+    assert_eq!(state.sizing.scroll, max_scroll);
     assert_eq!(
         state.handle_key(press(KeyCode::Char('k'))),
         LoopAction::Redraw
     );
-    assert_eq!(state.sizing.scroll, 0);
+    assert_eq!(state.sizing.scroll, max_scroll.saturating_sub(1));
 
     for (w, h) in [(110, 32), (68, 24)] {
         let rendered = render_to_string(&state, w, h);
         assert!(
-            rendered.contains("Hardware sizing"),
-            "missing title at {w}x{h}:\n{rendered}"
+            rendered.contains("Hardware sizing  "),
+            "missing spaced header at {w}x{h}:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Z  oom_kill") || rendered.contains("UTC"),
+            "expected formatted UTC event timestamp at {w}x{h}:\n{rendered}"
         );
         for corner in ['┌', '┐', '└', '┘', '╭', '╮', '╰', '╯'] {
             assert!(

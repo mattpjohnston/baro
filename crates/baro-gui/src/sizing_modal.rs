@@ -1,5 +1,6 @@
 //! Native GPUI Hardware Sizing modal (`S`): 48h/7d/30d rollup summary and Cede correlation view.
 
+use baro_core::diagnostics::format_utc_timestamp_ms;
 use baro_core::sizing::{RollupTier, SizingLoadState, SizingVerdictLevel, SizingWindow};
 use gpui::{
     Context, Div, FontWeight, Hsla, MouseButton, Role, ScrollHandle, SharedString, Stateful, div,
@@ -382,7 +383,12 @@ fn append_cgroups_and_events(
                     .font_features(tabular_features())
                     .text_xs()
                     .text_color(pal.text_secondary)
-                    .child(format!("{} · {} · {}", ev.ts_ms, ev.kind, ev.detail)),
+                    .child(format!(
+                        "{} · {} · {}",
+                        format_utc_timestamp_ms(ev.ts_ms),
+                        ev.kind,
+                        ev.detail
+                    )),
             );
         }
     }

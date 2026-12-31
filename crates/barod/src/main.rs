@@ -366,11 +366,16 @@ fn attach_rollup_store_if_enabled(
         .unwrap_or_else(barod::rollup_store::default_rollup_db_path);
     if let Err(err) = server.enable_rollup_store(db_path, barod::rollup_store::MAX_ROLLUP_DB_BYTES)
     {
-        server.shutdown();
-        for h in accept_handles.drain(..) {
-            let _ = h.join();
+        if cli.rollup_db.is_some() {
+            server.shutdown();
+            for h in accept_handles.drain(..) {
+                let _ = h.join();
+            }
+            return Err(err.into());
         }
-        return Err(err.into());
+        // Implicit default DB failure must not stop live telemetry serving (especially under autostart).
+        let msg = format!("Persistent rollup history disabled: {err}");
+        server.record_rollup_warning(&msg);
     }
     Ok(())
 }

@@ -114,6 +114,7 @@ fn make_cgroup(ts_ms: u64, path: &str, seed: u64, oom: u64) -> CgroupRollupSampl
     CgroupRollupSample {
         ts_ms,
         path: Arc::from(path),
+        sample_count: 60,
         cpu_pct_avg: 50.0 + (seed % 150) as f32,
         cpu_pct_max: 120.0 + (seed % 200) as f32,
         mem_current_bytes_max: (2 + (seed % 16)) * gib,
@@ -587,7 +588,11 @@ fn full_30_day_volume_fits_under_16_mib_and_queries_under_50_ms() {
         );
     }
     assert_eq!(report.bucket_count, 8_640);
+    assert_eq!(report.event_count, 500);
+    assert_eq!(report.events.len(), 200);
     assert_eq!(cg_report.top_cgroups.len(), 1);
+    assert_eq!(cg_report.event_count, 500);
+    assert_eq!(cg_report.events.len(), 200);
     assert!(
         db_bytes <= 16 * 1024 * 1024,
         "30d DB exceeded 16 MiB target: {db_mib:.2} MiB"
@@ -659,4 +664,235 @@ fn daemon_server_enables_rollup_store_and_flushes_on_drop() {
         "expected daemon shutdown flush to persist >=1 bucket, got {}",
         report.bucket_count
     );
+}
+
+#[test]
+fn restart_within_same_bucket_merges_counters_and_weighted_averages() {
+    let dir = TempDirGuard::new("baro-rollup-merge");
+    let db_path = dir.path().join("merge.db");
+    let ts_ms = 1_765_000_200_000_u64;
+
+    let mut store = RollupStore::open_rw(db_path.clone(), MAX_ROLLUP_DB_BYTES).expect("open 1");
+    let mut b1 = make_bucket(ts_ms, 1);
+    b1.sample_count = 60;
+    b1.cpu_pct_avg = 80.0;
+    b1.cpu_pct_max = 96.0;
+    b1.oom_kills_sum = 1;
+    let mut c1 = make_cgroup(ts_ms, "/user.slice/ml-train.scope", 1, 1);
+    c1.sample_count = 60;
+    c1.cpu_pct_avg = 400.0;
+    c1.cpu_pct_max = 650.0;
+    store
+        .write_batch(&RollupFlushBatch {
+            host: Some(sample_host()),
+            buckets_5m: vec![b1],
+            cgroups_5m: vec![c1],
+            ..RollupFlushBatch::default()
+        })
+        .expect("write part 1");
+    store.checkpoint_truncate().expect("ckpt 1");
+    drop(store);
+
+    let mut store2 = RollupStore::open_rw(db_path.clone(), MAX_ROLLUP_DB_BYTES).expect("open 2");
+    let mut b2 = make_bucket(ts_ms, 2);
+    b2.sample_count = 180;
+    b2.cpu_pct_avg = 20.0;
+    b2.cpu_pct_max = 45.0;
+    b2.oom_kills_sum = 0;
+    let mut c2 = make_cgroup(ts_ms, "/user.slice/ml-train.scope", 2, 0);
+    c2.sample_count = 180;
+    c2.cpu_pct_avg = 100.0;
+    c2.cpu_pct_max = 200.0;
+    store2
+        .write_batch(&RollupFlushBatch {
+            host: Some(sample_host()),
+            buckets_5m: vec![b2],
+            cgroups_5m: vec![c2],
+            ..RollupFlushBatch::default()
+        })
+        .expect("write part 2");
+    store2.checkpoint_truncate().expect("ckpt 2");
+    drop(store2);
+
+    let conn =
+        rusqlite::Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("ro");
+    let (sc, cpu_avg, cpu_max, oom): (i64, f64, f64, i64) = conn
+        .query_row(
+            "SELECT sample_count, cpu_pct_avg, cpu_pct_max, oom_kills_sum FROM rollup_5m WHERE ts_ms = ?1;",
+            rusqlite::params![ts_ms.cast_signed()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .expect("merged bucket");
+    assert_eq!(sc, 240);
+    assert!(
+        (cpu_avg - 35.0).abs() < 0.01,
+        "expected 35.0, got {cpu_avg}"
+    );
+    assert!(
+        (cpu_max - 96.0).abs() < 0.01,
+        "expected 96.0, got {cpu_max}"
+    );
+    assert_eq!(oom, 1);
+
+    let (cg_sc, cg_cpu_avg, cg_cpu_max, cg_oom): (i64, f64, f64, i64) = conn
+        .query_row(
+            "SELECT sample_count, cpu_pct_avg, cpu_pct_max, oom_kills_sum FROM cgroup_rollup_5m WHERE ts_ms = ?1;",
+            rusqlite::params![ts_ms.cast_signed()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .expect("merged cgroup");
+    assert_eq!(cg_sc, 240);
+    assert!(
+        (cg_cpu_avg - 175.0).abs() < 0.01,
+        "expected 175.0, got {cg_cpu_avg}"
+    );
+    assert!((cg_cpu_max - 650.0).abs() < 0.01);
+    assert_eq!(cg_oom, 1);
+    drop(conn);
+
+    let report =
+        query_sizing_report(&db_path, SizingWindow::Days30, None, ts_ms + 300_000).expect("report");
+    assert_eq!(report.memory.oom_kills_total, 1);
+    assert_eq!(report.overall, SizingVerdictLevel::UpgradeRecommended);
+    assert_eq!(
+        report.top_cgroups.first().map(|c| c.oom_kills_total),
+        Some(1)
+    );
+}
+
+#[test]
+fn custom_window_straddling_retention_boundary_uses_full_coverage_tier() {
+    let dir = TempDirGuard::new("baro-rollup-straddle");
+    let db_path = dir.path().join("straddle.db");
+    let now_ms = 1_766_000_000_000_u64;
+    let hour = 3_600_000_u64;
+    let day = 24 * hour;
+
+    let mut store = RollupStore::open_rw(db_path.clone(), MAX_ROLLUP_DB_BYTES).expect("open rw");
+    let buckets_10s: Vec<RollupBucket> = (0..48_u64)
+        .map(|h| make_bucket(now_ms - (47 - h) * hour, h))
+        .collect();
+    let buckets_1m: Vec<RollupBucket> = (0..168_u64)
+        .map(|h| make_bucket(now_ms - (167 - h) * hour, h))
+        .collect();
+    let buckets_5m: Vec<RollupBucket> = (0..720_u64)
+        .map(|h| make_bucket(now_ms - (719 - h) * hour, h))
+        .collect();
+    store
+        .write_batch(&RollupFlushBatch {
+            host: Some(sample_host()),
+            buckets_10s,
+            buckets_1m,
+            buckets_5m,
+            ..RollupFlushBatch::default()
+        })
+        .expect("seed tiers");
+    drop(store);
+
+    let r_60_36 = query_sizing_report(
+        &db_path,
+        SizingWindow::Custom {
+            from_ms: now_ms - 60 * hour,
+            to_ms: now_ms - 36 * hour,
+        },
+        None,
+        now_ms,
+    )
+    .expect("60h..36h");
+    assert_eq!(r_60_36.tier, Some(RollupTier::OneMin));
+    assert_eq!(r_60_36.bucket_count, 25);
+
+    let r_10d_8d = query_sizing_report(
+        &db_path,
+        SizingWindow::Custom {
+            from_ms: now_ms - 10 * day,
+            to_ms: now_ms - 8 * day,
+        },
+        None,
+        now_ms,
+    )
+    .expect("10d..8d");
+    assert_eq!(r_10d_8d.tier, Some(RollupTier::FiveMin));
+    assert_eq!(r_10d_8d.bucket_count, 49);
+}
+
+#[test]
+fn events_filter_before_limit_finds_older_cgroup_oom_and_reports_exact_count() {
+    let dir = TempDirGuard::new("baro-rollup-events");
+    let db_path = dir.path().join("events.db");
+    let t0 = 1_765_000_000_000_u64;
+    let mut events = Vec::with_capacity(251);
+    events.push(RollupEvent {
+        ts_ms: t0,
+        kind: String::from("oom_kill"),
+        severity: String::from("stalled"),
+        cgroup_path: Some(String::from("/user.slice/ml-train.scope")),
+        detail: String::from("1 kill in ml-train.scope"),
+    });
+    for i in 1..=250_u64 {
+        events.push(RollupEvent {
+            ts_ms: t0 + i * 1_000,
+            kind: String::from("stalled"),
+            severity: String::from("stalled"),
+            cgroup_path: Some(String::from("/system.slice/other.service")),
+            detail: format!("unrelated spike #{i}"),
+        });
+    }
+
+    let mut store = RollupStore::open_rw(db_path.clone(), MAX_ROLLUP_DB_BYTES).expect("open rw");
+    store
+        .write_batch(&RollupFlushBatch {
+            host: Some(sample_host()),
+            buckets_1m: vec![make_bucket(t0, 1)],
+            events,
+            ..RollupFlushBatch::default()
+        })
+        .expect("write events");
+    drop(store);
+
+    let win = SizingWindow::Custom {
+        from_ms: t0,
+        to_ms: t0 + 300_000,
+    };
+    let unfiltered = query_sizing_report(&db_path, win, None, t0 + 300_000).expect("unfiltered");
+    assert_eq!(unfiltered.event_count, 251);
+    assert_eq!(unfiltered.events.len(), 200);
+
+    let filtered =
+        query_sizing_report(&db_path, win, Some("ml-train"), t0 + 300_000).expect("filtered");
+    assert_eq!(filtered.event_count, 1);
+    assert_eq!(filtered.events.len(), 1);
+    assert_eq!(
+        filtered.events.first().map(|e| e.kind.as_str()),
+        Some("oom_kill")
+    );
+}
+
+#[test]
+fn daemon_server_survives_rollup_store_open_error_and_records_warning() {
+    let dir = TempDirGuard::new("baro-rollup-fallback");
+    let bad_db = dir.path().join("future.db");
+    let conn = rusqlite::Connection::open(&bad_db).expect("open future");
+    conn.execute_batch("PRAGMA user_version = 99;")
+        .expect("set user_version");
+    drop(conn);
+
+    let sim = WallClockSimCollector(SimCollector::with_scenario(7, SimScenario::MlDataloader));
+    let server = DaemonServer::spawn(
+        sim,
+        DaemonConfig {
+            tick_ms: 100,
+            ..DaemonConfig::default()
+        },
+    )
+    .expect("spawn daemon");
+    let err = server.enable_rollup_store(bad_db, MAX_ROLLUP_DB_BYTES);
+    assert!(matches!(
+        err,
+        Err(RollupStoreError::UnsupportedSchemaVersion(99))
+    ));
+    server.record_rollup_warning("Persistent rollup history disabled: schema version 99");
+    thread::sleep(Duration::from_millis(220));
+    assert!(server.snapshot_count() >= 2);
 }

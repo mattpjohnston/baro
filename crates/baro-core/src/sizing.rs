@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::diagnostics::format_utc_timestamp_ms;
 use crate::sim::SimScenario;
 
 /// Versioned JSON schema identifier for [`SizingReport`].
@@ -111,14 +112,13 @@ impl SizingWindow {
         }
     }
 
-    /// Picks the highest-resolution tier that covers the window span.
+    /// Picks the highest-resolution tier whose retention covers `from_ms`.
     #[must_use]
     pub const fn preferred_tier(self, now_ms: u64) -> RollupTier {
-        let (from_ms, to_ms) = self.resolve_bounds(now_ms);
-        let span = to_ms.saturating_sub(from_ms);
-        if span <= TIER_10S_RETENTION_MS {
+        let (from_ms, _to_ms) = self.resolve_bounds(now_ms);
+        if from_ms >= now_ms.saturating_sub(TIER_10S_RETENTION_MS) {
             RollupTier::TenSec
-        } else if span <= TIER_1M_RETENTION_MS {
+        } else if from_ms >= now_ms.saturating_sub(TIER_1M_RETENTION_MS) {
             RollupTier::OneMin
         } else {
             RollupTier::FiveMin
@@ -238,6 +238,7 @@ pub struct RollupBucket {
 pub struct CgroupRollupSample {
     pub ts_ms: u64,
     pub path: Arc<str>,
+    pub sample_count: u32,
     pub cpu_pct_avg: f32,
     pub cpu_pct_max: f32,
     pub mem_current_bytes_max: u64,
@@ -284,6 +285,7 @@ pub struct SizingQueryInput<'a> {
     pub cgroups: &'a [CgroupRollupSample],
     pub precomputed_cgroups: Option<&'a [CgroupSizingSummary]>,
     pub events: &'a [RollupEvent],
+    pub total_event_count: Option<usize>,
 }
 
 /// Aggregated sizing metrics for CPU contention and utilization.
@@ -487,7 +489,7 @@ pub fn evaluate_sizing_report(input: SizingQueryInput<'_>) -> SizingReport {
         })
         .cloned()
         .collect();
-    let event_count = filtered_events.len();
+    let event_count = input.total_event_count.unwrap_or(filtered_events.len());
 
     let findings = vec![
         SubsystemSizingFinding {
@@ -1032,6 +1034,7 @@ pub fn demo_sizing_report(
         cgroups: &cgroups,
         precomputed_cgroups: None,
         events: &events,
+        total_event_count: None,
     })
 }
 
@@ -1100,6 +1103,7 @@ fn demo_ml_series(
         cgroups.push(CgroupRollupSample {
             ts_ms,
             path: Arc::clone(&ml_path),
+            sample_count: 60,
             cpu_pct_avg: if spike { 620.0 } else { 310.0 },
             cpu_pct_max: if spike { 740.0 } else { 420.0 },
             mem_current_bytes_max: if spike { 36 * gib } else { 24 * gib },
@@ -1112,6 +1116,7 @@ fn demo_ml_series(
         cgroups.push(CgroupRollupSample {
             ts_ms,
             path: Arc::clone(&build_path),
+            sample_count: 60,
             cpu_pct_avg: 120.0,
             cpu_pct_max: 240.0,
             mem_current_bytes_max: 6 * gib,
@@ -1365,7 +1370,14 @@ pub fn format_sizing_report_text(report: &SizingReport) -> String {
     if !report.events.is_empty() {
         out.push_str("\nRecent events\n");
         for ev in report.events.iter().take(10) {
-            let _ = writeln!(out, "  {}  {}  {}", ev.ts_ms, ev.kind, ev.detail);
+            let _ = writeln!(
+                out,
+                "  {} ({})  {}  {}",
+                format_utc_timestamp_ms(ev.ts_ms),
+                ev.ts_ms,
+                ev.kind,
+                ev.detail
+            );
         }
     }
     out
@@ -1400,6 +1412,7 @@ mod tests {
             cgroups: &[],
             precomputed_cgroups: None,
             events: &[],
+            total_event_count: None,
         });
         assert_eq!(report.overall, SizingVerdictLevel::InsufficientData);
         assert_eq!(report.bucket_count, 0);

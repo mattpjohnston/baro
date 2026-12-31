@@ -369,6 +369,13 @@ impl DaemonServer {
         request_shutdown(&self.shared);
     }
 
+    /// Records a redacted warning about persistent rollup storage in daemon diagnostics.
+    pub fn record_rollup_warning(&self, message: &str) {
+        self.shared
+            .diag_log()
+            .record(LogLevel::Warning, LogCategory::Daemon, message);
+    }
+
     /// Enables persistent SQLite WAL rollups for subsequent collected snapshots (and the latest
     /// buffered snapshot if not yet recorded). Call after binding the primary listener so losing
     /// duplicate daemon processes never open or lock the shared database.
