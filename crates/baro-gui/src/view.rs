@@ -853,7 +853,15 @@ struct HandoffDebugRuntime {
     shutdown_report: Option<ShutdownReport>,
 }
 
-fn effective_mcp_key(ks: &gpui::Keystroke) -> &str {
+fn effective_workspace_mcp_key(ks: &gpui::Keystroke) -> &str {
+    if ks.key == "m" && (ks.modifiers.shift || ks.key_char.as_deref() == Some("M")) {
+        "M"
+    } else {
+        ks.key.as_str()
+    }
+}
+
+fn effective_mcp_modal_key(ks: &gpui::Keystroke) -> &str {
     let shift_or = |lower, upper| {
         ks.key == lower && (ks.modifiers.shift || ks.key_char.as_deref() == Some(upper))
     };
@@ -2647,8 +2655,8 @@ impl BaroGuiView {
         let has_shortcut_modifier =
             ks.modifiers.control || ks.modifiers.platform || ks.modifiers.alt;
         // GPUI Linux lowercases keystrokes to "m" and carries uppercase "M" in key_char;
-        // real Shift+M sets modifiers.shift. Accept both without binding lowercase "m".
-        let effective_key = effective_mcp_key(ks);
+        // real Shift+M sets modifiers.shift. Accept both without altering lowercase "m" or C/X.
+        let effective_key = effective_workspace_mcp_key(ks);
         match map_workspace_key(effective_key, has_shortcut_modifier, event.is_held) {
             WorkspaceKeyOutcome::Ignore => return,
             WorkspaceKeyOutcome::Action(action) => self.dispatch_gui_action(action, window, cx),
@@ -2900,7 +2908,7 @@ impl BaroGuiView {
         if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
             return;
         }
-        let key = effective_mcp_key(ks);
+        let key = effective_mcp_modal_key(ks);
         if ev.is_held
             && matches!(
                 key,

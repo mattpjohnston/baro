@@ -40,6 +40,7 @@ pub struct McpModalState {
     pub demo_store: Option<McpGrantStore>,
     pub grants_path_override: Option<PathBuf>,
     pub scroll: ScrollHandle,
+    pub grants_scroll: ScrollHandle,
     demo_seq: u32,
 }
 
@@ -58,6 +59,7 @@ impl Default for McpModalState {
             demo_store: None,
             grants_path_override: None,
             scroll: ScrollHandle::new(),
+            grants_scroll: ScrollHandle::new(),
             demo_seq: 0,
         }
     }
@@ -88,6 +90,7 @@ impl McpModalState {
         self.editing_label = false;
         self.revealed = None;
         self.notice = None;
+        self.grants_scroll = ScrollHandle::new();
         self.refresh();
     }
 
@@ -100,6 +103,7 @@ impl McpModalState {
         self.editing_label = false;
         self.revealed = None;
         self.notice = None;
+        self.grants_scroll = ScrollHandle::new();
         self.refresh();
     }
 
@@ -116,12 +120,14 @@ impl McpModalState {
         if let Some(store) = &self.demo_store {
             self.grants = store.summaries(now_ms);
             self.clamp_selection();
+            self.scroll_selected_into_view();
             return;
         }
         match load_grants(&self.resolved_path()) {
             Ok(store) => {
                 self.grants = store.summaries(now_ms);
                 self.clamp_selection();
+                self.scroll_selected_into_view();
             }
             Err(err) => {
                 self.grants.clear();
@@ -136,16 +142,24 @@ impl McpModalState {
         self.selected = self.selected.min(max_idx);
     }
 
+    fn scroll_selected_into_view(&self) {
+        if !self.grants.is_empty() {
+            self.grants_scroll.scroll_to_item(self.selected);
+        }
+    }
+
     /// Moves grant row selection down by one row (clamped).
     pub fn select_next(&mut self) {
         if !self.grants.is_empty() {
             self.selected = (self.selected + 1).min(self.grants.len().saturating_sub(1));
+            self.scroll_selected_into_view();
         }
     }
 
     /// Moves grant row selection up by one row (clamped).
     pub fn select_prev(&mut self) {
         self.selected = self.selected.saturating_sub(1);
+        self.scroll_selected_into_view();
     }
 
     /// Revokes the currently selected grant, if any.
@@ -235,6 +249,7 @@ impl McpModalState {
                     ));
                     self.grants = store.summaries(now_ms);
                     self.selected = self.grants.len().saturating_sub(1);
+                    self.scroll_selected_into_view();
                 }
                 Err(err) => {
                     self.notice = Some((err, true));
@@ -254,6 +269,7 @@ impl McpModalState {
                 ));
                 self.refresh();
                 self.selected = self.grants.len().saturating_sub(1);
+                self.scroll_selected_into_view();
             }
             Err(err) => {
                 self.notice = Some((err.to_string(), true));
@@ -317,6 +333,7 @@ impl McpModalState {
             self.notice = Some((format!("Pruned {count} inactive demo grant(s)."), false));
             self.grants = store.summaries(now_ms);
             self.clamp_selection();
+            self.scroll_selected_into_view();
             return;
         }
         match prune_inactive_grants(&self.resolved_path(), now_ms) {
@@ -390,19 +407,6 @@ pub(crate) fn render_mcp_modal(
         )
 }
 
-fn modal_btn(
-    id: &'static str,
-    label: &str,
-    active: bool,
-    pal: &GuiPalette,
-    radius: f32,
-    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
-) -> Stateful<Div> {
-    toolbar_btn(id, label, active, pal, radius, on_click)
-        .tab_index(0)
-        .focus_visible(|s| s.border_color(pal.accent).bg(pal.bg_hover))
-}
-
 fn render_header(
     subtitle: &str,
     pal: &GuiPalette,
@@ -443,7 +447,7 @@ fn render_header(
                 .flex()
                 .items_center()
                 .gap_1p5()
-                .child(modal_btn(
+                .child(toolbar_btn(
                     "mcp-refresh-btn",
                     "Refresh",
                     false,
@@ -454,7 +458,7 @@ fn render_header(
                         cx.notify();
                     }),
                 ))
-                .child(modal_btn(
+                .child(toolbar_btn(
                     "mcp-close-btn",
                     "Close",
                     false,
@@ -505,7 +509,7 @@ fn render_revealed_token(
                 .flex()
                 .items_center()
                 .gap_1p5()
-                .child(modal_btn(
+                .child(toolbar_btn(
                     "mcp-copy-token-btn",
                     "Copy token",
                     false,
@@ -517,7 +521,7 @@ fn render_revealed_token(
                         cx.notify();
                     }),
                 ))
-                .child(modal_btn(
+                .child(toolbar_btn(
                     "mcp-copy-cmd-btn",
                     "Copy client command",
                     false,
@@ -529,7 +533,7 @@ fn render_revealed_token(
                         cx.notify();
                     }),
                 ))
-                .child(modal_btn(
+                .child(toolbar_btn(
                     "mcp-dismiss-token-btn",
                     "Dismiss",
                     false,
@@ -560,7 +564,7 @@ fn render_create_grant_section(
     for (idx, tool) in McpTool::ALL.iter().enumerate() {
         let active = modal.selected_tools.get(idx).copied().unwrap_or(false);
         let btn_id = TOOL_IDS.get(idx).copied().unwrap_or("mcp-tool-x");
-        tools_row = tools_row.child(modal_btn(
+        tools_row = tools_row.child(toolbar_btn(
             btn_id,
             tool.name(),
             active,
@@ -590,7 +594,7 @@ fn render_create_grant_section(
                 .items_center()
                 .flex_wrap()
                 .gap_2()
-                .child(modal_btn(
+                .child(toolbar_btn(
                     "mcp-label-btn",
                     &format!("Label: {label_text}"),
                     modal.editing_label,
@@ -601,7 +605,7 @@ fn render_create_grant_section(
                         cx.notify();
                     }),
                 ))
-                .child(modal_btn(
+                .child(toolbar_btn(
                     "mcp-ttl-btn",
                     &format!("TTL: {ttl_label}"),
                     false,
@@ -612,7 +616,7 @@ fn render_create_grant_section(
                         cx.notify();
                     }),
                 ))
-                .child(modal_btn(
+                .child(toolbar_btn(
                     "mcp-create-btn",
                     "Create grant",
                     true,
@@ -681,7 +685,7 @@ fn render_grants_list(
     radius: f32,
     cx: &mut Context<BaroGuiView>,
 ) -> Div {
-    let mut section = div()
+    let section = div()
         .pt_2()
         .border_t_1()
         .border_color(pal.border_hairline)
@@ -705,8 +709,15 @@ fn render_grants_list(
         );
     }
 
+    let mut rows = div()
+        .id("mcp-grants-scroll")
+        .max_h(px(280.0))
+        .overflow_y_scroll()
+        .track_scroll(&modal.grants_scroll)
+        .flex()
+        .flex_col();
     for (idx, grant) in modal.grants.iter().enumerate() {
-        section = section.child(render_grant_row(
+        rows = rows.child(render_grant_row(
             idx,
             idx == modal.selected,
             grant,
@@ -715,7 +726,7 @@ fn render_grants_list(
             cx,
         ));
     }
-    section
+    section.child(rows)
 }
 
 fn render_grant_row(
@@ -797,8 +808,6 @@ fn render_grant_row(
                 .id(revoke_id)
                 .role(Role::Button)
                 .aria_label(revoke_aria)
-                .tab_index(0)
-                .focus_visible(|s| s.border_color(pal.accent).bg(pal.bg_hover))
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .px_2()
@@ -833,7 +842,7 @@ fn render_footer(
         .any(|g| g.status != McpGrantStatus::Active);
     let mut actions = div().flex().items_center().gap_1p5();
     if has_active {
-        actions = actions.child(modal_btn(
+        actions = actions.child(toolbar_btn(
             "mcp-revoke-all-btn",
             "Revoke all",
             false,
@@ -846,7 +855,7 @@ fn render_footer(
         ));
     }
     if has_inactive {
-        actions = actions.child(modal_btn(
+        actions = actions.child(toolbar_btn(
             "mcp-prune-btn",
             "Prune inactive",
             false,

@@ -636,3 +636,52 @@ fn diagnose_history_redacts_bare_cgroup_names_preserves_rules_and_blocks_live_or
     );
     assert_eq!(redacted_hit.total_matching, 1);
 }
+
+#[test]
+fn live_cgroup_top_memory_sort_ranks_by_current_not_lifetime_peak() {
+    let mut sim = SimCollector::with_scenario(7, SimScenario::AgentsMemory);
+    let mut snap = sim.preseed_history(1).pop().expect("snap");
+    let gib = 1_073_741_824_u64;
+    let mib = 1_048_576_u64;
+    snap.cgroups = vec![
+        CgroupSample {
+            path: Arc::from("/workloads.slice/old-peak.service"),
+            cpu_pct: NonNegF32::new(1.0),
+            cpu_throttled_pct: None,
+            memory_current: Bytes(100 * mib),
+            memory_peak: Some(Bytes(10 * gib)),
+            memory_psi: None,
+            io_read_bytes_per_sec: 0,
+            io_write_bytes_per_sec: 0,
+            oom_kills_delta: 0,
+            memory_high_events_delta: 0,
+            memory_max_events_delta: 0,
+            is_leaf: true,
+        },
+        CgroupSample {
+            path: Arc::from("/workloads.slice/active-mem.service"),
+            cpu_pct: NonNegF32::new(1.0),
+            cpu_throttled_pct: None,
+            memory_current: Bytes(8 * gib),
+            memory_peak: Some(Bytes(8 * gib)),
+            memory_psi: None,
+            io_read_bytes_per_sec: 0,
+            io_write_bytes_per_sec: 0,
+            oom_kills_delta: 0,
+            memory_high_events_delta: 0,
+            memory_max_events_delta: 0,
+            is_leaf: true,
+        },
+    ];
+    let top = build_live_cgroup_top(
+        Some(&snap),
+        snap.timestamp_ms,
+        baro_core::mcp::McpCgroupSort::Memory,
+        1,
+        None,
+        true,
+    );
+    assert_eq!(top.cgroups.len(), 1);
+    assert_eq!(top.cgroups[0].path, "/workloads.slice/active-mem.service");
+    assert_eq!(top.cgroups[0].memory_current_bytes, Some(8 * gib));
+}

@@ -355,6 +355,9 @@ fn seed_three_bucket_cgroups(db_path: &std::path::Path, now: u64) {
                     2,
                     2,
                 );
+                if let Some(last) = snap.cgroups.last_mut() {
+                    last.oom_kills_delta = 2;
+                }
             }
         }
         if let Some(batch) = agg.observe(snap) {
@@ -438,6 +441,72 @@ fn rollup_cgroup_top_ranks_uncapped_and_blocks_raw_filter_oracle() {
         .expect("redacted filter");
     assert_eq!(redacted_match.total_matching, 1);
     assert!(redacted_match.cgroups[0].path.contains("user-[uid].slice"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rollup_sizing_and_history_redact_before_filtering_and_block_glob_oracle() {
+    let dir = temp_dir("sizing-hist-oracle");
+    let grants_path = dir.join("mcp_grants.json");
+    let db_path = dir.join("history.db");
+    let now = now_unix_ms();
+
+    seed_three_bucket_cgroups(&db_path, now);
+    let created =
+        create_grant(&grants_path, "oracle", McpTool::ALL.to_vec(), None, now).expect("grant");
+    let live = LiveMcpBackend::new(LiveMcpConfig {
+        grants_path,
+        socket_path: None,
+        rollup_db_path: db_path,
+        demo: None,
+        token: Some(created.bearer_token),
+    });
+
+    // Redacted filter matches both top_cgroups and events consistently.
+    let sizing = live
+        .hardware_sizing(&McpHardwareSizingParams {
+            cgroup: Some(String::from("user-[uid].slice")),
+            ..McpHardwareSizingParams::default()
+        })
+        .expect("sizing");
+    assert_eq!(sizing.sizing.top_cgroups.len(), 1);
+    assert_ne!(
+        sizing.sizing.events,
+        [] as [baro_core::sizing::RollupEvent; 0]
+    );
+    assert_eq!(sizing.sizing.event_count, sizing.sizing.events.len());
+
+    let hist = live
+        .history_summary(&McpHistorySummaryParams {
+            window: Some(McpHistoryWindow::Hours48),
+            cgroup: Some(String::from("user-[uid].slice")),
+            ..McpHistorySummaryParams::default()
+        })
+        .expect("history");
+    assert_ne!(hist.events, [] as [baro_core::sizing::RollupEvent; 0]);
+    assert_eq!(hist.event_count, hist.events.len());
+
+    // Glob probe targeting hidden raw char 's' in `secret123` (absent from `[redacted]`) matches nothing.
+    let probe_sizing = live
+        .hardware_sizing(&McpHardwareSizingParams {
+            cgroup: Some(String::from("/user.slice/user-*.slice/*s*")),
+            ..McpHardwareSizingParams::default()
+        })
+        .expect("probe sizing");
+    assert_eq!(probe_sizing.sizing.top_cgroups.len(), 0);
+    assert_eq!(probe_sizing.sizing.events.len(), 0);
+    assert_eq!(probe_sizing.sizing.event_count, 0);
+
+    let probe_hist = live
+        .history_summary(&McpHistorySummaryParams {
+            window: Some(McpHistoryWindow::Hours48),
+            cgroup: Some(String::from("/user.slice/user-*.slice/*s*")),
+            ..McpHistorySummaryParams::default()
+        })
+        .expect("probe hist");
+    assert_eq!(probe_hist.events.len(), 0);
+    assert_eq!(probe_hist.event_count, 0);
 
     let _ = fs::remove_dir_all(&dir);
 }

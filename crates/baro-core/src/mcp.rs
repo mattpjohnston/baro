@@ -2020,14 +2020,8 @@ fn sort_cgroup_entries(entries: &mut [McpCgroupTopEntry], sort: McpCgroupSort) {
             .total_cmp(&a.cpu_pct)
             .then_with(|| a.path.cmp(&b.path)),
         McpCgroupSort::Memory => {
-            let b_mem = b
-                .memory_peak_bytes
-                .unwrap_or(0)
-                .max(b.memory_current_bytes.unwrap_or(0));
-            let a_mem = a
-                .memory_peak_bytes
-                .unwrap_or(0)
-                .max(a.memory_current_bytes.unwrap_or(0));
+            let b_mem = b.memory_current_bytes.or(b.memory_peak_bytes).unwrap_or(0);
+            let a_mem = a.memory_current_bytes.or(a.memory_peak_bytes).unwrap_or(0);
             b_mem.cmp(&a_mem).then_with(|| a.path.cmp(&b.path))
         }
         McpCgroupSort::Io => b

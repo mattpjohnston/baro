@@ -1602,6 +1602,61 @@ pub fn query_sizing_report_redacted_filter(
     query_sizing_report_inner(db_path, window, cgroup_filter, now_ms, true)
 }
 
+struct WindowRollupData {
+    tier: Option<RollupTier>,
+    buckets: Vec<RollupBucket>,
+    cgroups: Vec<CgroupSizingSummary>,
+}
+
+fn read_buckets_and_cgroups_for_window(
+    conn: &Connection,
+    window: SizingWindow,
+    from_ms: u64,
+    to_ms: u64,
+    now_ms: u64,
+    cgroup_filter: Option<&str>,
+    redacted_filter: bool,
+) -> Result<WindowRollupData, RollupStoreError> {
+    let preferred = window.preferred_tier(now_ms);
+    let mut chosen_tier = None;
+    let mut buckets = Vec::new();
+    for tier in tier_fallback_order(preferred) {
+        let rows = read_buckets_for_tier(conn, tier, from_ms, to_ms)?;
+        if !rows.is_empty() {
+            chosen_tier = Some(tier);
+            buckets = rows;
+            break;
+        }
+    }
+    let cg_tier = match chosen_tier {
+        Some(RollupTier::FiveMin) => RollupTier::FiveMin,
+        _ => RollupTier::OneMin,
+    };
+    let mut cgroups = read_cgroup_summaries(
+        conn,
+        cg_tier,
+        from_ms,
+        to_ms,
+        cgroup_filter,
+        redacted_filter,
+    )?;
+    if cgroups.is_empty() && cg_tier == RollupTier::OneMin {
+        cgroups = read_cgroup_summaries(
+            conn,
+            RollupTier::FiveMin,
+            from_ms,
+            to_ms,
+            cgroup_filter,
+            redacted_filter,
+        )?;
+    }
+    Ok(WindowRollupData {
+        tier: chosen_tier,
+        buckets,
+        cgroups,
+    })
+}
+
 /// Queries all matching cgroup rollup summaries uncapped, matching `cgroup_filter` strictly
 /// against redacted cgroup paths. Returns an empty vector when the database file is absent.
 ///
@@ -1617,30 +1672,16 @@ pub fn query_rollup_cgroups_redacted(
     let Some(conn) = open_ro(db_path)? else {
         return Ok(Vec::new());
     };
-    let preferred = window.preferred_tier(now_ms);
-    let mut chosen_tier = None;
-    for tier in tier_fallback_order(preferred) {
-        if !read_buckets_for_tier(&conn, tier, from_ms, to_ms)?.is_empty() {
-            chosen_tier = Some(tier);
-            break;
-        }
-    }
-    let cg_tier = match chosen_tier {
-        Some(RollupTier::FiveMin) => RollupTier::FiveMin,
-        _ => RollupTier::OneMin,
-    };
-    let mut cgroups = read_cgroup_summaries(&conn, cg_tier, from_ms, to_ms, cgroup_filter, true)?;
-    if cgroups.is_empty() && cg_tier == RollupTier::OneMin {
-        cgroups = read_cgroup_summaries(
-            &conn,
-            RollupTier::FiveMin,
-            from_ms,
-            to_ms,
-            cgroup_filter,
-            true,
-        )?;
-    }
-    Ok(cgroups)
+    let data = read_buckets_and_cgroups_for_window(
+        &conn,
+        window,
+        from_ms,
+        to_ms,
+        now_ms,
+        cgroup_filter,
+        true,
+    )?;
+    Ok(data.cgroups)
 }
 
 fn query_sizing_report_inner(
@@ -1667,41 +1708,34 @@ fn query_sizing_report_inner(
         }));
     };
     let host = read_host_meta(&conn);
-    let preferred = window.preferred_tier(now_ms);
-    let mut chosen_tier = None;
-    let mut buckets = Vec::new();
-    for tier in tier_fallback_order(preferred) {
-        let rows = read_buckets_for_tier(&conn, tier, from_ms, to_ms)?;
-        if !rows.is_empty() {
-            chosen_tier = Some(tier);
-            buckets = rows;
-            break;
-        }
-    }
-    let cg_tier = match chosen_tier {
-        Some(RollupTier::FiveMin) => RollupTier::FiveMin,
-        _ => RollupTier::OneMin,
-    };
-    let mut cgroups = read_cgroup_summaries(
+    let WindowRollupData {
+        tier: chosen_tier,
+        buckets,
+        mut cgroups,
+    } = read_buckets_and_cgroups_for_window(
         &conn,
-        cg_tier,
+        window,
         from_ms,
         to_ms,
+        now_ms,
         cgroup_filter,
         redacted_filter,
     )?;
-    if cgroups.is_empty() && cg_tier == RollupTier::OneMin {
-        cgroups = read_cgroup_summaries(
-            &conn,
-            RollupTier::FiveMin,
-            from_ms,
-            to_ms,
-            cgroup_filter,
-            redacted_filter,
-        )?;
-    }
-    let (events, total_events) =
+    let (mut events, total_events) =
         read_events(&conn, from_ms, to_ms, cgroup_filter, redacted_filter)?;
+    if redacted_filter {
+        // Redact before evaluate_sizing_report re-applies cgroup_filter so raw segments
+        // can never act as a glob oracle and redacted filters (e.g. user-[uid].slice) match.
+        for cg in &mut cgroups {
+            cg.path = baro_core::mcp::redact_cgroup_path(&cg.path);
+        }
+        for ev in &mut events {
+            ev.cgroup_path = ev
+                .cgroup_path
+                .as_deref()
+                .map(baro_core::mcp::redact_cgroup_path);
+        }
+    }
     Ok(evaluate_sizing_report(SizingQueryInput {
         host: host.as_ref(),
         window,

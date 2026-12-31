@@ -188,3 +188,42 @@ fn mcp_modal_supports_selection_and_revoke_all_keyboard_workflow()
     vcx.run_until_parked();
     Ok(())
 }
+
+#[test]
+fn mcp_modal_scrolls_selected_grant_into_view_when_list_overflows()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (view, mut vcx) = spawn_demo_view()?;
+    view.update(&mut vcx, |v, cx| {
+        v.mcp.open_demo();
+        for _ in 0..20 {
+            v.mcp.create_grant();
+        }
+        cx.notify();
+    });
+    vcx.refresh()?;
+    vcx.run_until_parked();
+    let bottom_offset = vcx.read_entity(&view, |v, _| v.mcp.grants_scroll.offset().y);
+    assert!(
+        bottom_offset < px(0.0),
+        "expected overflowing grant list to scroll down to selected grant 20, got {bottom_offset:?}"
+    );
+
+    view.update(&mut vcx, |v, cx| {
+        for _ in 0..19 {
+            v.mcp.select_prev();
+        }
+        cx.notify();
+    });
+    vcx.refresh()?;
+    vcx.run_until_parked();
+    let top_offset = vcx.read_entity(&view, |v, _| v.mcp.grants_scroll.offset().y);
+    assert_eq!(
+        top_offset,
+        px(0.0),
+        "expected grant list to scroll back to top for grant 1"
+    );
+
+    vcx.update(|window, _| window.remove_window());
+    vcx.run_until_parked();
+    Ok(())
+}
