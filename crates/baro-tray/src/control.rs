@@ -131,8 +131,9 @@ pub fn decode_control_status(line: &str) -> Result<TrayControlStatus, String> {
 /// Reads a single newline-delimited frame from `reader`, rejecting oversized lines without
 /// unbounded allocation.
 ///
-/// Returns `Ok(None)` on clean EOF, `Ok(Some(Some(line)))` for a valid-length line, and
-/// `Ok(Some(None))` when a line exceeded [`MAX_CONTROL_LINE_BYTES`] and was drained/skipped.
+/// Returns `Ok(None)` on clean EOF, `Ok(Some(Some(line)))` for a valid-length UTF-8 line, and
+/// `Ok(Some(None))` when a line exceeded [`MAX_CONTROL_LINE_BYTES`] (drained/skipped) or was not
+/// valid UTF-8.
 ///
 /// # Errors
 /// Returns an `std::io::Error` if the underlying reader fails.
@@ -160,8 +161,9 @@ pub fn read_bounded_line<R: BufRead>(reader: &mut R) -> std::io::Result<Option<O
         }
         return Ok(Some(None));
     }
-    let line = String::from_utf8(buf)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))?;
+    let Ok(line) = String::from_utf8(buf) else {
+        return Ok(Some(None));
+    };
     Ok(Some(Some(line)))
 }
 
@@ -287,6 +289,20 @@ mod tests {
             },
         };
         assert_eq!(bad_adhoc.into_tray_event(), None);
+
+        let mut bad_utf8 = Cursor::new(b"\xff\xfe\n{\"cmd\":\"quit\"}\n".to_vec());
+        assert_eq!(
+            read_bounded_line(&mut bad_utf8).expect("utf8 line 1"),
+            Some(None)
+        );
+        let after_bad_utf8 = read_bounded_line(&mut bad_utf8)
+            .expect("utf8 line 2")
+            .flatten()
+            .expect("payload after bad utf8");
+        assert_eq!(
+            decode_control_command(&after_bad_utf8).expect("decode after bad utf8"),
+            TrayControlCommand::Quit
+        );
 
         let stream = format!("{oversized}{{\"cmd\":\"quit\"}}\n");
         let mut reader = Cursor::new(stream.into_bytes());

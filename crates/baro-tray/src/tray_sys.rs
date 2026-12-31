@@ -975,7 +975,7 @@ mod macos {
         });
     }
 
-    /// Runs a standalone accessory-mode AppKit event loop hosting the macOS menu bar item.
+    /// Runs a standalone accessory-mode `AppKit` event loop hosting the macOS menu bar item.
     pub fn run_macos_tray_app(
         initial: TraySnapshot,
         queue: TrayEventQueue,
@@ -1057,8 +1057,8 @@ mod windows_tray {
     use windows::core::{PCWSTR, w};
 
     use crate::model::{
-        TrayAnchorPoint, TrayEvent, TrayEventQueue, TrayHealthBadge, TrayMenuItem,
-        TrayMenuRegistry, TrayReadoutMode, TraySnapshot, render_tray_icon_rgba, rgba_to_bgra,
+        TrayAnchorPoint, TrayEvent, TrayEventQueue, TrayMenuItem, TrayMenuRegistry, TraySnapshot,
+        render_tray_icon_rgba, rgba_to_bgra,
     };
 
     const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
@@ -1069,18 +1069,10 @@ mod windows_tray {
         (TRAY_ICON_SIZE as usize).div_ceil(16) * 2 * (TRAY_ICON_SIZE as usize);
 
     fn clone_snapshot(shared: &Arc<Mutex<TraySnapshot>>) -> TraySnapshot {
-        shared.lock().map_or_else(
-            |_| TraySnapshot {
-                badge: TrayHealthBadge::Healthy,
-                readout_mode: TrayReadoutMode::Off,
-                menu_bar_title: String::new(),
-                tooltip: String::from("Baro"),
-                hud_active: false,
-                dark_panel: true,
-                peers: Vec::new(),
-            },
-            |g| g.clone(),
-        )
+        shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn win32_monitor_metrics_at(pt: POINT) -> (f32, Option<u64>) {

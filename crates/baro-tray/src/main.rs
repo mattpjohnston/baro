@@ -255,6 +255,8 @@ fn install_shutdown_signals(shutdown: &Arc<AtomicBool>) -> Result<(), std::io::E
 }
 
 #[cfg(not(unix))]
+// REASON(2026-12-31): Matches Unix fallible signature for signal handler registration.
+#[allow(clippy::unnecessary_wraps)]
 fn install_shutdown_signals(_shutdown: &Arc<AtomicBool>) -> Result<(), std::io::Error> {
     Ok(())
 }
