@@ -4,8 +4,7 @@ use baro_collectors::parsers::{
     CpuTicks, MacosCpuEnergyState, MacosEnergyChannel, MacosSmcPowerDomain, MacosTempKind,
     WindowsCpuSample, WindowsDxgiAdapterInfo, WindowsNvmlGpuInfo, aggregate_windows_disk_busy,
     aggregate_windows_gpu_engine_busy, classify_macos_energy_channel, classify_macos_temp_sensor,
-    compute_macos_memory_breakdown, compute_macos_memory_pressure,
-    compute_macos_runnable_threads_avg, compute_windows_cpu_deltas,
+    compute_macos_memory_breakdown, compute_macos_memory_pressure, compute_windows_cpu_deltas,
     compute_windows_memory_breakdown, decode_smc_value, expand_windows_trusted_service_path,
     format_windows_os_name, ioreport_energy_to_watts, is_supported_smc_data_type,
     is_virtual_iface_name, is_virtual_windows_iface, is_windows_shell_or_system_overlay_exe,
@@ -597,52 +596,6 @@ fn macos_sensors_and_memory_handle_real_fixtures_and_invariants() {
     assert!(queued > 95.0 && queued <= 100.0);
 }
 
-#[test]
-fn macos_runnable_threads_avg_scales_timebase_and_floors_at_cpu_ticks() {
-    // Apple Silicon 125/3 ns per tick: 24_000_000 ticks in 1 s equals 1.0 runnable thread.
-    let one = compute_macos_runnable_threads_avg(
-        10_000_000,
-        34_000_000,
-        1_000_000,
-        25_000_000,
-        1_000_000_000.0,
-        (125, 3),
-    );
-    assert!((one - 1.0).abs() < 0.001, "expected ~1.0, got {one}");
-
-    let sixteen = compute_macos_runnable_threads_avg(
-        0,
-        384_000_000,
-        0,
-        24_000_000,
-        1_000_000_000.0,
-        (125, 3),
-    );
-    assert!(
-        (sixteen - 16.0).abs() < 0.01,
-        "expected ~16.0, got {sixteen}"
-    );
-
-    // Zero ri_runnable_time delta falls back to CPU tick delta.
-    let floor =
-        compute_macos_runnable_threads_avg(50, 50, 0, 48_000_000, 1_000_000_000.0, (125, 3));
-    assert!((floor - 2.0).abs() < 0.001, "expected ~2.0, got {floor}");
-
-    // Short/non-finite intervals and counter regressions return 0.0 safely.
-    assert_eq!(
-        compute_macos_runnable_threads_avg(0, 100, 0, 100, 500_000.0, (125, 3)),
-        0.0
-    );
-    assert_eq!(
-        compute_macos_runnable_threads_avg(0, 100, 0, 100, f64::NAN, (125, 3)),
-        0.0
-    );
-    assert_eq!(
-        compute_macos_runnable_threads_avg(200, 100, 200, 100, 1_000_000_000.0, (125, 3)),
-        0.0
-    );
-}
-
 struct FakeIfaceMsg<'a> {
     name: &'a str,
     flags: i32,
@@ -954,6 +907,14 @@ fn macos_cpu_energy_state_recovers_after_three_consecutive_zeros() {
 
     // Any subsequent positive reading re-enables IOReport CPU energy immediately.
     state.record_sample(Some(3.4));
+    assert!(state.is_alive());
+
+    // At a ~3s IOReport cadence, one ~2.85s zero window immediately triggers SMC fallback.
+    state.record_sample_with_dt_ms(Some(4.0), 2_850);
+    assert!(state.is_alive());
+    state.record_sample_with_dt_ms(Some(0.0), 2_850);
+    assert!(!state.is_alive());
+    state.record_sample_with_dt_ms(Some(1.8), 2_850);
     assert!(state.is_alive());
 
     assert!(is_supported_smc_data_type(*b"flt "));

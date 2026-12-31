@@ -1073,8 +1073,6 @@ impl std::fmt::Debug for StorageDriverCache {
 
 impl StorageDriverCache {
     fn refresh(&mut self, now: Instant) {
-        self.last_discovery = Some(now);
-        self.drivers.clear();
         if self.keys.is_none() {
             self.keys = StorageCfKeys::new();
         }
@@ -1082,7 +1080,6 @@ impl StorageDriverCache {
             return;
         };
         let stats_key = &keys.statistics;
-        let mut next = Vec::new();
         // SAFETY: Static C string passed to `IOServiceMatching`; reference ownership passes to `IOServiceGetMatchingServices`.
         let matching = unsafe { IOServiceMatching(c"IOBlockStorageDriver".as_ptr()) };
         if matching.is_null() {
@@ -1097,6 +1094,7 @@ impl StorageDriverCache {
         let Some(_iter_guard) = IoObject::new(iter) else {
             return;
         };
+        let mut next = Vec::new();
         loop {
             // SAFETY: `iter` is an active `IOKit` iterator kept alive by `_iter_guard`.
             let handle = unsafe { IOIteratorNext(iter) };
@@ -1120,6 +1118,7 @@ impl StorageDriverCache {
             }
         }
         self.drivers = next;
+        self.last_discovery = Some(now);
     }
 
     pub(crate) fn read(&mut self, now: Instant) -> Vec<MacosBlockDevRaw> {
@@ -1250,15 +1249,12 @@ impl std::fmt::Debug for GpuAcceleratorCache {
 
 impl GpuAcceleratorCache {
     fn refresh(&mut self, now: Instant) {
-        self.last_discovery = Some(now);
-        self.accelerators.clear();
         if self.keys.is_none() {
             self.keys = GpuCfKeys::new();
         }
         let Some(keys) = self.keys.as_ref() else {
             return;
         };
-        let mut next = Vec::new();
         // SAFETY: Static C string passed to `IOServiceMatching`; reference ownership passes to `IOServiceGetMatchingServices`.
         let matching = unsafe { IOServiceMatching(c"IOAccelerator".as_ptr()) };
         if matching.is_null() {
@@ -1273,6 +1269,7 @@ impl GpuAcceleratorCache {
         let Some(_iter_guard) = IoObject::new(iter) else {
             return;
         };
+        let mut next = Vec::new();
         loop {
             // SAFETY: `iter` is kept alive by `_iter_guard`.
             let handle = unsafe { IOIteratorNext(iter) };
@@ -1318,6 +1315,7 @@ impl GpuAcceleratorCache {
             });
         }
         self.accelerators = next;
+        self.last_discovery = Some(now);
     }
 
     pub(crate) fn read(&mut self, now: Instant) -> Vec<MacosGpuRaw> {
@@ -1405,28 +1403,6 @@ pub(crate) struct MacosProcRaw {
 }
 
 impl MacosProcRaw {
-    pub(crate) fn from_cached_rusage(
-        key: (u32, u64, u64),
-        parent_pid: u32,
-        name_buf: [u8; 32],
-        name_len: u8,
-        rusage: &MacosProcRusage,
-    ) -> Self {
-        Self {
-            pid: key.0,
-            ppid: parent_pid,
-            start_tvsec: key.1,
-            start_tvusec: key.2,
-            name_buf,
-            name_len,
-            cpu_time_raw: Some(rusage.cpu_time_raw),
-            rss_bytes: rusage.rss_bytes,
-            io_bytes_total: Some(rusage.io_bytes_total),
-            runnable_threads: 0,
-            task_denied: false,
-        }
-    }
-
     pub(crate) fn name_bytes(&self) -> ([u8; 32], u8) {
         (self.name_buf, self.name_len)
     }
@@ -1463,7 +1439,7 @@ impl MacosProcRaw {
     }
 }
 
-/// Process counters and identity fingerprints obtained from a single `proc_pid_rusage(RUSAGE_INFO_V4)` call.
+/// Process counters and identity fingerprints obtained from a single `proc_pid_rusage(RUSAGE_INFO_V2)` call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MacosProcRusage {
     pub(crate) start_abstime: u64,
@@ -1472,7 +1448,6 @@ pub(crate) struct MacosProcRusage {
     pub(crate) cpu_time_raw: u64,
     pub(crate) rss_bytes: u64,
     pub(crate) io_bytes_total: u64,
-    pub(crate) runnable_time_raw: u64,
 }
 
 /// Lightweight BSD identity fields returned by `PROC_PIDTBSDINFO` during staggered warm refreshes.
@@ -1586,21 +1561,16 @@ fn read_proc_taskall_checked(
     Ok((info.pbsd, info.ptinfo))
 }
 
-/// Reads `RUSAGE_INFO_V4` for one PID in a single syscall.
+/// Reads `RUSAGE_INFO_V2` for one PID in a single syscall.
 pub(crate) fn read_proc_rusage(pid: i32) -> Option<MacosProcRusage> {
-    let mut rusage = MaybeUninit::<libc::rusage_info_v4>::zeroed();
-    // SAFETY: `rusage` receives `RUSAGE_INFO_V4` for `pid`.
-    let rusage_ret = unsafe {
-        libc::proc_pid_rusage(
-            pid,
-            libc::RUSAGE_INFO_V4,
-            rusage.as_mut_ptr().cast::<libc::rusage_info_t>(),
-        )
-    };
+    let mut rusage = MaybeUninit::<libc::rusage_info_v2>::zeroed();
+    let rusage_ptr = rusage.as_mut_ptr().cast::<libc::rusage_info_t>();
+    // SAFETY: `rusage` receives `RUSAGE_INFO_V2` for `pid`.
+    let rusage_ret = unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V2, rusage_ptr) };
     if rusage_ret != 0 {
         return None;
     }
-    // SAFETY: Kernel initialized full `rusage_info_v4` structure on success.
+    // SAFETY: Kernel initialized full `rusage_info_v2` structure on success.
     let ru = unsafe { rusage.assume_init() };
     let rss_bytes = if ru.ri_phys_footprint > 0 {
         ru.ri_phys_footprint
@@ -1616,8 +1586,22 @@ pub(crate) fn read_proc_rusage(pid: i32) -> Option<MacosProcRusage> {
         io_bytes_total: ru
             .ri_diskio_bytesread
             .saturating_add(ru.ri_diskio_byteswritten),
-        runnable_time_raw: ru.ri_runnable_time,
     })
+}
+
+/// Reads current runnable thread count (`pti_numrunning`) via `PROC_PIDTASKINFO`.
+pub(crate) fn read_proc_runnable_threads(pid: i32) -> Option<u32> {
+    let mut info = MaybeUninit::<libc::proc_taskinfo>::zeroed();
+    let info_size = i32::try_from(mem::size_of::<libc::proc_taskinfo>()).ok()?;
+    let info_ptr = info.as_mut_ptr().cast();
+    // SAFETY: `info` receives `PROC_PIDTASKINFO` for `pid`.
+    let ret = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTASKINFO, 0, info_ptr, info_size) };
+    if ret != info_size {
+        return None;
+    }
+    // SAFETY: Kernel initialized full `proc_taskinfo` structure on success.
+    let task = unsafe { info.assume_init() };
+    u32::try_from(task.pti_numrunning.max(0)).ok()
 }
 
 /// Refreshes lightweight BSD metadata (`ppid`, `name`, start time, zombie flag) for a warm PID.
@@ -1635,7 +1619,7 @@ pub(crate) fn read_proc_bsd_refresh(pid: i32) -> Option<MacosProcBsdLite> {
     })
 }
 
-/// Cold probe reading full BSD/task metadata plus `rusage_info_v4`, surfacing `EPERM` distinctly.
+/// Cold probe reading full BSD/task metadata plus `rusage_info_v2`, surfacing `EPERM` distinctly.
 pub(crate) fn read_proc_sample_cold(pid: i32, euid: u32) -> MacosProcProbe {
     let (bsd, task_opt) = match read_proc_taskall_checked(pid) {
         Ok((bsd, task)) => (bsd, Some(task)),
@@ -2011,12 +1995,20 @@ impl IoReportSampler {
             );
         }
 
+        let elapsed_ms = self
+            .prev_sample
+            .as_ref()
+            .map_or(IOREPORT_POLL_INTERVAL.as_millis() as u64, |(_, prev_at)| {
+                now.duration_since(*prev_at).as_millis() as u64
+            });
+
         // SAFETY: `self.sub` and `self.subbed` remain valid owned CF objects for `self`'s lifetime.
         let cur_raw = unsafe {
             (self.create_samples)(self.sub.as_ptr(), self.subbed.as_mut_ptr(), ptr::null())
         };
         let Some(cur) = CfRef::from_owned(cur_raw) else {
-            self.cpu_energy_state.record_sample(None);
+            self.cpu_energy_state
+                .record_sample_with_dt_ms(None, elapsed_ms);
             let raw = MacosPowerRaw {
                 cpu_alive: self.cpu_energy_state.is_alive(),
                 priming: false,
@@ -2039,12 +2031,13 @@ impl IoReportSampler {
         };
 
         let dt = now.duration_since(prev_at).as_secs_f64();
+        let dt_ms = (dt * 1_000.0).round() as u64;
         // SAFETY: Both `prev` and `cur` are valid `IOReport` sample dictionaries.
         let delta_raw = unsafe { (self.create_delta)(prev.as_ptr(), cur.as_ptr(), ptr::null()) };
         self.prev_sample = Some((cur, now));
 
         let Some(delta_dict) = CfRef::from_owned(delta_raw) else {
-            self.cpu_energy_state.record_sample(None);
+            self.cpu_energy_state.record_sample_with_dt_ms(None, dt_ms);
             let raw = MacosPowerRaw {
                 cpu_alive: self.cpu_energy_state.is_alive(),
                 priming: false,
@@ -2054,7 +2047,8 @@ impl IoReportSampler {
             return (raw, true);
         };
         let (pkg_cpu_w, gfx_w) = self.extract_watts_from_delta(delta_dict.as_ptr(), dt);
-        self.cpu_energy_state.record_sample(pkg_cpu_w);
+        self.cpu_energy_state
+            .record_sample_with_dt_ms(pkg_cpu_w, dt_ms);
         let raw = MacosPowerRaw {
             cpu_w: pkg_cpu_w,
             cpu_alive: self.cpu_energy_state.is_alive(),
