@@ -22,7 +22,7 @@ Clients can also use direct collection or simulated snapshots. Keep OS-specific 
 
 **Time.** Rank retained incidents by severity before comparing their strength. Find the most recent contiguous unconstrained period on that host before the incident. A pressure comparison can include Notice in its reference period. A Notice comparison requires Healthy readings. Pick an actual sample close to the per-resource medians so every process and reading coexisted. Preserve the selected timestamps, range, sample count, short-history fallback and incomplete process coverage. Replaying exact timestamps reproduces the measurements without reselecting a baseline. See the [comparison contract](crates/baro-core/tests/comparison.rs).
 
-**Compatibility.** Packet evidence changes the framed snapshot and delta encoding. All peers must speak protocol v3. Older JSON snapshots can omit evidence. Never invent denominators when reading them. Stop a v2 daemon with its matching client when ready to discard its volatile history, then upgrade the client set and daemon together. The planned public query schema has a separate version from the transport.
+**Compatibility.** Packet evidence changes the framed snapshot and delta encoding. All peers must speak protocol v4. Older JSON snapshots can omit evidence. Never invent denominators when reading them. Stop a v3 daemon with its matching client when ready to discard its volatile history, then upgrade the client set and daemon together. The planned public query schema has a separate version from the transport.
 
 ## Understand · Alpha 2
 

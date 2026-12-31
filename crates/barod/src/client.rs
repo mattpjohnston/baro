@@ -9725,6 +9725,7 @@ mod tests {
                 .collect(),
             metric_updates: Vec::new(),
             removed_pids: Vec::new(),
+            cgroups: Vec::new(),
         };
         let _ = std::mem::size_of::<ProcessSample>();
         let srv = thread::spawn(move || {

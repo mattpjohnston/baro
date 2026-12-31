@@ -829,7 +829,7 @@ fn remote_config_protocol_round_trips_and_policy_defaults_allow_remote_config() 
     };
     use baro_core::settings::DaemonSettings;
 
-    assert_eq!(PROTOCOL_VERSION, 3);
+    assert_eq!(PROTOCOL_VERSION, 4);
     let default_policy = DevicePolicy::default_workstation();
     assert!(default_policy.allows_scope(AccessScope::MonitoringReadOnly));
     assert!(default_policy.allows_scope(AccessScope::RemoteConfig));

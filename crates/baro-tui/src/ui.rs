@@ -930,11 +930,15 @@ fn subsystem_line_count(snap: &SystemSnapshot, eval: &EvaluatedView, is_full: bo
     };
     let io_net_rows =
         u16::from(eval.shows(Metric::Storage)) + u16::from(eval.shows(Metric::Network));
+    let top_cg_row = u16::from(
+        is_full && baro_core::presentation::top_active_cgroup_summary(&snap.cgroups).is_some(),
+    );
     u16::from(eval.shows(Metric::Cpu))
         + u16::from(eval.shows(Metric::Memory))
         + gpu_rows
         + frame_row
         + io_net_rows
+        + top_cg_row
 }
 
 fn narrow_subsystem_count(eval: &EvaluatedView) -> u16 {
@@ -1591,6 +1595,19 @@ fn render_subsystems(
     append_io_net_rows(
         &mut lines, state, snap, eval, active_idx, layout, width, palette,
     );
+    if layout.expand_multi_gpu()
+        && let Some(cg) = baro_core::presentation::top_active_cgroup_summary(&snap.cgroups)
+    {
+        let color = if snap.cgroups.iter().any(|c| c.oom_kills_delta > 0) {
+            palette.stall
+        } else {
+            palette.text_secondary
+        };
+        lines.push(Line::from(Span::styled(
+            truncate(&format!(" Top host cgroup  {cg}"), width),
+            Style::default().fg(color),
+        )));
+    }
 
     frame.render_widget(Paragraph::new(lines), area);
 }
@@ -1705,6 +1722,10 @@ fn format_memory_context_fields(
         format!("Swap {}", mem.swap_used.format_compact()),
         3,
     ));
+    if let Some(note) = baro_core::presentation::memory_vmstat_note(mem) {
+        let prio = if note.starts_with("OOM +") { 1 } else { 2 };
+        fields.push(ContextField::new(note, prio));
+    }
     fields
 }
 

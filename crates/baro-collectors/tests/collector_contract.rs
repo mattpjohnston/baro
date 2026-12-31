@@ -9,14 +9,15 @@ use baro_collectors::parsers::{
     format_windows_os_name, ioreport_energy_to_watts, is_supported_smc_data_type,
     is_virtual_iface_name, is_virtual_windows_iface, is_windows_shell_or_system_overlay_exe,
     macos_iflist2_abi, macos_storage_busy_pct, merge_windows_gpus, merge_windows_process_vram,
-    normalize_windows_cwd, pack_windows_luid, parse_diskstats, parse_drm_fdinfo,
+    normalize_windows_cwd, pack_windows_luid, parse_cgroup_cpu_stat, parse_cgroup_io_stat,
+    parse_cgroup_memory_events, parse_cgroup_u64, parse_diskstats, parse_drm_fdinfo,
     parse_environ_session_tag, parse_iokit_user_client_creator, parse_kern_procargs2,
     parse_macos_iflist2, parse_meminfo, parse_net_dev, parse_proc_io, parse_proc_pid_stat,
-    parse_proc_stat, parse_psi, parse_uptime_secs, parse_windows_pdh_gpu_adapter_mem_instance,
-    parse_windows_pdh_gpu_engine_instance, parse_windows_pdh_gpu_mem_instance,
-    parse_windows_service_image_dir, parse_windows_utf16_environ_session_tag,
-    resolve_macos_cpu_power_w, resolve_windows_frame_metrics, select_windows_presentmon_chain,
-    windows_cpu_ticks_from_100ns,
+    parse_proc_stat, parse_psi, parse_uptime_secs, parse_vmstat,
+    parse_windows_pdh_gpu_adapter_mem_instance, parse_windows_pdh_gpu_engine_instance,
+    parse_windows_pdh_gpu_mem_instance, parse_windows_service_image_dir,
+    parse_windows_utf16_environ_session_tag, resolve_macos_cpu_power_w,
+    resolve_windows_frame_metrics, select_windows_presentmon_chain, windows_cpu_ticks_from_100ns,
 };
 use baro_core::collector::Collector;
 use baro_core::lens::evaluate;
@@ -75,6 +76,17 @@ fn linux_collector_satisfies_contract_and_latency_budget_on_real_host() {
         "warm collector took {} us (expected < 100 ms in debug)",
         third.collector_duration_us
     );
+    assert!(third.memory.swap_in_pages_per_sec.is_some());
+    assert!(third.memory.swap_out_pages_per_sec.is_some());
+    assert!(third.memory.major_faults_per_sec.is_some());
+    if std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
+        assert!(!third.cgroups.is_empty(), "expected live cgroup v2 samples");
+    }
+    if std::fs::read_to_string("/proc/diskstats")
+        .is_ok_and(|s| s.lines().any(|l| l.split_whitespace().count() >= 14))
+    {
+        assert!(third.storage.queue_depth.is_some());
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -135,6 +147,12 @@ fn macos_collector_satisfies_contract_and_latency_budget_on_real_host() {
         "warm collector took {} us (expected < 100 ms in debug)",
         third.collector_duration_us
     );
+    assert!(third.memory.swap_in_pages_per_sec.is_none());
+    assert!(third.memory.swap_out_pages_per_sec.is_none());
+    assert!(third.memory.major_faults_per_sec.is_none());
+    assert!(third.memory.oom_kills_delta.is_none());
+    assert!(third.storage.queue_depth.is_none());
+    assert_eq!(third.cgroups, [] as [baro_core::types::CgroupSample; 0]);
 }
 
 #[cfg(target_os = "windows")]
@@ -342,6 +360,12 @@ fn windows_collector_satisfies_contract_and_reads_remote_child_peb_on_real_host(
         "warm collector took {} us (expected < 100 ms in debug)",
         third.collector_duration_us
     );
+    assert!(third.memory.swap_in_pages_per_sec.is_none());
+    assert!(third.memory.swap_out_pages_per_sec.is_none());
+    assert!(third.memory.major_faults_per_sec.is_none());
+    assert!(third.memory.oom_kills_delta.is_none());
+    assert!(third.storage.queue_depth.is_none());
+    assert_eq!(third.cgroups, [] as [baro_core::types::CgroupSample; 0]);
 }
 
 #[test]
@@ -1766,4 +1790,79 @@ fn network_parser_retains_packet_denominators_and_rejects_invalid_counters() {
         parse_net_dev("eth0: 100 bogus 0 0 0 0 0 0 50 1 0 0"),
         Vec::new()
     );
+}
+
+#[test]
+fn vmstat_diskstats_col13_and_cgroup_parsers_handle_fixtures_and_edges() {
+    let vm = parse_vmstat("pswpin 100\npswpout 250\npgmajfault 40\noom_kill 3\n");
+    assert_eq!(vm.pswpin, Some(100));
+    assert_eq!(vm.pswpout, Some(250));
+    assert_eq!(vm.pgmajfault, Some(40));
+    assert_eq!(vm.oom_kill, Some(3));
+    let missing = parse_vmstat("nr_free_pages 999\npswpin bogus\n");
+    assert_eq!(missing.pswpin, None);
+    assert_eq!(missing.pswpout, None);
+    assert_eq!(missing.oom_kill, None);
+
+    let ds_14 = parse_diskstats(
+        "   8       0 sda 10 0 160 20 5 0 80 15 1 25 900 0 0 0\n\
+           8       1 sda1 10 0 160 20 5 0 80 15 1 25 900 0 0 0\n",
+    );
+    assert_eq!(ds_14.len(), 1);
+    assert_eq!(ds_14.first().expect("sda").weighted_io_time_ms, Some(900));
+    let ds_12 = parse_diskstats("   8       0 sda 10 0 160 20 5 0 80 15 1\n");
+    assert_eq!(ds_12.len(), 0);
+    let ds_13_exact = parse_diskstats("   8       0 sda 10 0 160 20 5 0 80 15 1 25\n");
+    assert_eq!(
+        ds_13_exact.first().expect("sda13").weighted_io_time_ms,
+        None
+    );
+    let ds_nonzero =
+        parse_diskstats(" 259       0 nvme0n1 10 0 160 20 5 0 80 15 1 25 4200 0 0 0\n");
+    assert_eq!(
+        ds_nonzero.first().expect("nvme0n1").weighted_io_time_ms,
+        Some(4200)
+    );
+
+    let cpu = parse_cgroup_cpu_stat("usage_usec 123456\nthrottled_usec 789\n").expect("cpu.stat");
+    assert_eq!(cpu.usage_usec, 123_456);
+    assert_eq!(cpu.throttled_usec, Some(789));
+    assert!(parse_cgroup_cpu_stat("user_usec 10\n").is_none());
+
+    let ev = parse_cgroup_memory_events("low 1\nhigh 5\nmax 2\noom 4\noom_kill 3\n");
+    assert_eq!(ev.high, 5);
+    assert_eq!(ev.max, 2);
+    assert_eq!(ev.oom_kill, 3);
+
+    let io = parse_cgroup_io_stat(
+        "8:0 rbytes=100 wbytes=200 rios=1 wios=2\n251:0 rbytes=50 wbytes=25 dbytes=0\n",
+    );
+    assert_eq!(io.read_bytes, 150);
+    assert_eq!(io.write_bytes, 225);
+
+    // Filtered io.stat excludes zram/dm virtual devices while summing whole physical block devs.
+    let io_filtered = baro_collectors::parsers::parse_cgroup_io_stat_filtered(
+        "8:0 rbytes=100 wbytes=200 rios=1 wios=2\n\
+         252:0 rbytes=999 wbytes=888 rios=9 wios=9\n\
+         259:0 rbytes=40 wbytes=60 rios=2 wios=3\n\
+         253:0 rbytes=777 wbytes=666 rios=4 wios=4\n",
+        Some(&[(8, 0), (259, 0)]),
+    );
+    assert_eq!(io_filtered.read_bytes, 140);
+    assert_eq!(io_filtered.write_bytes, 260);
+
+    assert_eq!(parse_cgroup_u64("4096\n"), Some(4096));
+    assert_eq!(parse_cgroup_u64("max\n"), None);
+    assert_eq!(parse_cgroup_u64("bad"), None);
+}
+
+proptest! {
+    #[test]
+    fn vmstat_and_cgroup_parsers_never_panic_on_arbitrary_text(input in "\\PC{0,256}") {
+        let _ = parse_vmstat(&input);
+        let _ = parse_cgroup_cpu_stat(&input);
+        let _ = parse_cgroup_memory_events(&input);
+        let _ = parse_cgroup_io_stat(&input);
+        let _ = parse_cgroup_u64(&input);
+    }
 }

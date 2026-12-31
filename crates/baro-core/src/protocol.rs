@@ -13,12 +13,12 @@ use crate::diagnostics::DaemonDiagnosticsPayload;
 use crate::pairing::AccessScope;
 use crate::settings::DaemonSettings;
 use crate::types::{
-    Bytes, CpuMetrics, FrameMetrics, GpuMetrics, HealthState, HostId, HostInfo, MemoryMetrics,
-    NetworkMetrics, NonNegF32, Pid, ProcessSample, StorageMetrics, SystemSnapshot,
+    Bytes, CgroupSample, CpuMetrics, FrameMetrics, GpuMetrics, HealthState, HostId, HostInfo,
+    MemoryMetrics, NetworkMetrics, NonNegF32, Pid, ProcessSample, StorageMetrics, SystemSnapshot,
 };
 
 /// Wire protocol version exchanged between `barod` servers and clients.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Upper bound on any framed protocol payload (4 MiB) preventing corrupt length OOMs.
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -114,6 +114,8 @@ pub struct SnapshotDelta {
     pub meta_upserts: Vec<ProcessMeta>,
     pub removed_pids: Vec<u32>,
     pub metric_updates: Vec<ProcessMetricsDelta>,
+    #[serde(default)]
+    pub cgroups: Vec<CgroupSample>,
 }
 
 /// Framed snapshot entry inside backfill batches or live ticks.
@@ -593,6 +595,7 @@ impl DeltaEncoder {
             meta_upserts,
             removed_pids,
             metric_updates,
+            cgroups: snap.cgroups.clone(),
         });
         if self.emit_compacted_metadata && snap.compacted_omitted_procs > 0 {
             StreamFrame::CompactedDelta {
@@ -747,6 +750,7 @@ impl DeltaDecoder {
             processes,
             collector_duration_us: delta.collector_duration_us,
             compacted_omitted_procs,
+            cgroups: delta.cgroups,
         })
     }
 }

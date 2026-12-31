@@ -46,6 +46,8 @@ pub struct MemInfoRaw {
 /// Per-device block storage cumulative counters from `diskstats`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DiskDeviceRaw {
+    pub major: u32,
+    pub minor: u32,
     pub name: String,
     pub reads_completed: u64,
     pub read_time_ms: u64,
@@ -54,6 +56,166 @@ pub struct DiskDeviceRaw {
     pub read_bytes: u64,
     pub write_bytes: u64,
     pub io_ticks_ms: u64,
+    /// Kernel field 11 (`weighted_io_time_ms`, 0-indexed column 13) when present.
+    pub weighted_io_time_ms: Option<u64>,
+}
+
+/// Cumulative counters parsed from Linux `/proc/vmstat` (never fabricates zero for absent keys).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VmStatRaw {
+    pub pswpin: Option<u64>,
+    pub pswpout: Option<u64>,
+    pub pgmajfault: Option<u64>,
+    pub oom_kill: Option<u64>,
+}
+
+/// Parsed counters from a Linux cgroup v2 `cpu.stat` file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CgroupCpuStatRaw {
+    pub usage_usec: u64,
+    pub throttled_usec: Option<u64>,
+}
+
+/// Parsed event counters from a Linux cgroup v2 `memory.events` file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CgroupMemEventsRaw {
+    pub high: u64,
+    pub max: u64,
+    pub oom_kill: u64,
+}
+
+/// Summed read/write byte counters from a Linux cgroup v2 `io.stat` file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CgroupIoStatRaw {
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+}
+
+/// Parses Linux `/proc/vmstat` without substituting zero for missing counters.
+#[must_use]
+pub fn parse_vmstat(content: &str) -> VmStatRaw {
+    let mut out = VmStatRaw::default();
+    for line in content.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(key) = parts.next() else {
+            continue;
+        };
+        let Some(val) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        match key {
+            "pswpin" => out.pswpin = Some(val),
+            "pswpout" => out.pswpout = Some(val),
+            "pgmajfault" => out.pgmajfault = Some(val),
+            "oom_kill" => out.oom_kill = Some(val),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Parses Linux cgroup v2 `cpu.stat`, requiring `usage_usec`.
+#[must_use]
+pub fn parse_cgroup_cpu_stat(content: &str) -> Option<CgroupCpuStatRaw> {
+    let mut usage_usec = None;
+    let mut throttled_usec = None;
+    for line in content.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(key) = parts.next() else {
+            continue;
+        };
+        let Some(val) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        match key {
+            "usage_usec" => usage_usec = Some(val),
+            "throttled_usec" => throttled_usec = Some(val),
+            _ => {}
+        }
+    }
+    usage_usec.map(|usage_usec| CgroupCpuStatRaw {
+        usage_usec,
+        throttled_usec,
+    })
+}
+
+/// Parses Linux cgroup v2 `memory.events` (`high`, `max`, `oom_kill`).
+#[must_use]
+pub fn parse_cgroup_memory_events(content: &str) -> CgroupMemEventsRaw {
+    let mut out = CgroupMemEventsRaw::default();
+    for line in content.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(key) = parts.next() else {
+            continue;
+        };
+        let Some(val) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        match key {
+            "high" => out.high = val,
+            "max" => out.max = val,
+            "oom_kill" => out.oom_kill = val,
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Sums `rbytes=` and `wbytes=` across all block devices listed in cgroup v2 `io.stat`.
+#[must_use]
+pub fn parse_cgroup_io_stat(content: &str) -> CgroupIoStatRaw {
+    parse_cgroup_io_stat_filtered(content, None)
+}
+
+/// Sums `rbytes=` and `wbytes=` in cgroup v2 `io.stat`, optionally restricting to whole
+/// physical block devices `(major, minor)` so zram/dm/loop traffic is not double-counted.
+#[must_use]
+pub fn parse_cgroup_io_stat_filtered(
+    content: &str,
+    allowed_devs: Option<&[(u32, u32)]>,
+) -> CgroupIoStatRaw {
+    let mut out = CgroupIoStatRaw::default();
+    let filter = allowed_devs.filter(|devs| !devs.is_empty());
+    for line in content.lines() {
+        let mut tokens = line.split_whitespace();
+        let Some(dev_token) = tokens.next() else {
+            continue;
+        };
+        if let Some(devs) = filter {
+            let Some((maj_s, min_s)) = dev_token.split_once(':') else {
+                continue;
+            };
+            let (Ok(maj), Ok(min)) = (maj_s.parse::<u32>(), min_s.parse::<u32>()) else {
+                continue;
+            };
+            if !devs.contains(&(maj, min)) {
+                continue;
+            }
+        }
+        for token in tokens {
+            if let Some(raw) = token.strip_prefix("rbytes=")
+                && let Ok(val) = raw.parse::<u64>()
+            {
+                out.read_bytes = out.read_bytes.saturating_add(val);
+            } else if let Some(raw) = token.strip_prefix("wbytes=")
+                && let Ok(val) = raw.parse::<u64>()
+            {
+                out.write_bytes = out.write_bytes.saturating_add(val);
+            }
+        }
+    }
+    out
+}
+
+/// Parses a single-integer cgroup v2 file such as `memory.current` or `memory.peak`,
+/// returning `None` for `"max"` or malformed content.
+#[must_use]
+pub fn parse_cgroup_u64(content: &str) -> Option<u64> {
+    let token = content.trim();
+    if token.is_empty() || token == "max" {
+        return None;
+    }
+    token.parse::<u64>().ok()
 }
 
 /// Per-interface cumulative network counters from `net/dev`.
@@ -344,6 +506,11 @@ pub fn parse_diskstats(content: &str) -> Vec<DiskDeviceRaw> {
         };
 
         devices.push(DiskDeviceRaw {
+            major: cols
+                .first()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0),
+            minor: cols.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0),
             name: dev_name.to_string(),
             reads_completed: parse_col(3),
             read_bytes: parse_col(5).saturating_mul(512),
@@ -352,6 +519,7 @@ pub fn parse_diskstats(content: &str) -> Vec<DiskDeviceRaw> {
             write_bytes: parse_col(9).saturating_mul(512),
             write_time_ms: parse_col(10),
             io_ticks_ms: parse_col(12),
+            weighted_io_time_ms: cols.get(13).and_then(|s| s.parse::<u64>().ok()),
         });
     }
 

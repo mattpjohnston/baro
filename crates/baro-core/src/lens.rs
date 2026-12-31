@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use serde::{Deserialize, Serialize};
 
 use crate::profiles::{Grouping, LensBook, Metric, Profile, SortBy};
@@ -131,7 +133,11 @@ impl EvaluatedView {
                 self.cpu_psi_warning,
             );
             states.cpu = cpu;
-            states.memory = memory;
+            states.memory = if frame.has_cgroup_oom() {
+                HealthState::Stalled
+            } else {
+                memory
+            };
             return states;
         }
         let snap = frame.to_snapshot();
@@ -343,9 +349,21 @@ fn evaluate_cpu_memory_states(
     let crit_low_headroom = total_ram > 0
         && u128::from(mem_metrics.available.as_u64()) * 100 < u128::from(total_ram) * 8;
 
-    let memory = if mem_full >= 5.0 || mem_press >= 82.0 || (crit_low_headroom && mem_some >= 5.0) {
+    let swap_thrashing = mem_metrics.swap_out_pages_per_sec.is_some_and(|n| n > 0)
+        && mem_metrics.swap_total.as_u64() > 0
+        && u128::from(mem_metrics.swap_used.as_u64()) * 100
+            >= u128::from(mem_metrics.swap_total.as_u64()) * 90;
+    let memory = if mem_metrics.oom_kills_delta.is_some_and(|n| n > 0)
+        || mem_full >= 5.0
+        || mem_press >= 82.0
+        || (crit_low_headroom && mem_some >= 5.0)
+    {
         HealthState::Stalled
-    } else if mem_some >= 20.0 || mem_press >= f32::from(memory_warning) || crit_low_headroom {
+    } else if swap_thrashing
+        || mem_some >= 20.0
+        || mem_press >= f32::from(memory_warning)
+        || crit_low_headroom
+    {
         HealthState::Pressured
     } else {
         HealthState::Healthy
@@ -358,7 +376,7 @@ fn evaluate_with_thresholds(
     memory_warning: u8,
     cpu_psi_warning: u8,
 ) -> SubsystemStates {
-    let (cpu, memory) = evaluate_cpu_memory_states(
+    let (cpu, mut memory) = evaluate_cpu_memory_states(
         &snapshot.cpu,
         &snapshot.memory,
         &snapshot.host.os_name,
@@ -366,13 +384,21 @@ fn evaluate_with_thresholds(
         memory_warning,
         cpu_psi_warning,
     );
+    if snapshot.cgroups.iter().any(|cg| cg.oom_kills_delta > 0) {
+        memory = HealthState::Stalled;
+    }
 
     let io_some = snapshot
         .storage
         .psi
         .map_or(0.0, |p| p.primary_some().value());
     let io_full = snapshot.storage.psi.map_or(0.0, |p| p.full_avg10.value());
-    let storage = if snapshot.storage.psi.is_some() {
+    let queued_saturation = snapshot.storage.busy_pct.value() >= 90.0
+        && snapshot
+            .storage
+            .queue_depth
+            .is_some_and(|q| q.value() >= 8.0);
+    let mut storage = if snapshot.storage.psi.is_some() {
         if io_full >= 5.0 {
             HealthState::Stalled
         } else if io_some >= 25.0 {
@@ -396,6 +422,14 @@ fn evaluate_with_thresholds(
             HealthState::Healthy
         }
     };
+    if queued_saturation {
+        let target = if snapshot.storage.await_ms.value() >= 50.0 || io_full >= 5.0 {
+            HealthState::Stalled
+        } else {
+            HealthState::Pressured
+        };
+        storage = storage.max(target);
+    }
 
     let any_throttled = snapshot.gpus.iter().any(|g| g.throttled);
     let dl_state = detect_possible_io_limited_gpu(snapshot, io_some, io_full).map(|(_, s)| s);
@@ -434,7 +468,8 @@ fn detect_anomaly(
     snapshot: &SystemSnapshot,
     subsystems: SubsystemStates,
 ) -> (Option<Anomaly>, PressureDomain) {
-    let mut candidates: Vec<(Anomaly, PressureDomain)> = Vec::with_capacity(6);
+    let mut candidates: Vec<(Anomaly, PressureDomain)> = Vec::with_capacity(7);
+    push_oom_anomaly(&mut candidates, snapshot);
 
     if evaluate_frame_health(snapshot) != HealthState::Healthy
         && let Some(frame) = &snapshot.frame
@@ -523,6 +558,43 @@ fn detect_anomaly(
     }
 
     best.map_or((None, PressureDomain::None), |(a, d)| (Some(a), d))
+}
+
+fn push_oom_anomaly(candidates: &mut Vec<(Anomaly, PressureDomain)>, snapshot: &SystemSnapshot) {
+    let host_oom = snapshot.memory.oom_kills_delta.unwrap_or(0);
+    let oom_cgroup = snapshot
+        .cgroups
+        .iter()
+        .filter(|cg| cg.oom_kills_delta > 0)
+        .max_by_key(|cg| (cg.is_leaf, cg.oom_kills_delta));
+    if host_oom > 0 || oom_cgroup.is_some() {
+        let detail = oom_cgroup.map_or_else(
+            || format!("{host_oom} process(es) killed by OOM killer"),
+            |cg| {
+                if host_oom > cg.oom_kills_delta {
+                    format!(
+                        "{host_oom} OOM kill(s) ({} in cgroup {})",
+                        cg.oom_kills_delta,
+                        cg.short_name()
+                    )
+                } else {
+                    format!(
+                        "{} kill(s) in cgroup {}",
+                        cg.oom_kills_delta,
+                        cg.short_name()
+                    )
+                }
+            },
+        );
+        candidates.push((
+            Anomaly {
+                state: HealthState::Stalled,
+                title: String::from("OOM killer triggered"),
+                detail,
+            },
+            PressureDomain::Memory,
+        ));
+    }
 }
 
 fn push_subsystem_anomalies(
@@ -650,7 +722,7 @@ fn push_network_anomaly(
 
 fn format_memory_anomaly_detail(snapshot: &SystemSnapshot) -> String {
     let mem_press = snapshot.memory.pressure_pct.value();
-    if let Some(psi) = snapshot.memory.psi {
+    let mut detail = if let Some(psi) = snapshot.memory.psi {
         format!(
             "Pressure score {mem_press:.0}/100, PSI {:.1}% some / {:.1}% full, swap {}",
             psi.primary_some().value(),
@@ -664,11 +736,18 @@ fn format_memory_anomaly_detail(snapshot: &SystemSnapshot) -> String {
             snapshot.memory.total.format_compact(),
             snapshot.memory.swap_used.format_compact()
         )
+    };
+    if let Some(swap_out) = snapshot.memory.swap_out_pages_per_sec.filter(|&n| n > 0) {
+        let _ = write!(detail, ", swap-out {swap_out} pg/s");
     }
+    if let Some(majflt) = snapshot.memory.major_faults_per_sec.filter(|&n| n > 0) {
+        let _ = write!(detail, ", majflt {majflt}/s");
+    }
+    detail
 }
 
 fn format_storage_anomaly_detail(snapshot: &SystemSnapshot, io_some: f32, io_full: f32) -> String {
-    if snapshot.storage.psi.is_some() {
+    let mut detail = if snapshot.storage.psi.is_some() {
         format!(
             "I/O PSI {io_some:.0}% some / {io_full:.0}% full, await {:.1}ms",
             snapshot.storage.await_ms.value()
@@ -679,5 +758,9 @@ fn format_storage_anomaly_detail(snapshot: &SystemSnapshot, io_some: f32, io_ful
             snapshot.storage.await_ms.value(),
             snapshot.storage.busy_pct.value()
         )
+    };
+    if let Some(qd) = snapshot.storage.queue_depth.filter(|q| q.value() >= 0.5) {
+        let _ = write!(detail, ", qdepth {:.1}", qd.value());
     }
+    detail
 }

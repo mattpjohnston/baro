@@ -21,9 +21,10 @@ use baro_core::types::{
 };
 
 use crate::parsers::{
-    CpuStatRaw, DiskDeviceRaw, MemInfoRaw, NetIfaceRaw, is_virtual_iface_name, parse_diskstats,
-    parse_drm_fdinfo, parse_environ_session_tag, parse_meminfo, parse_net_dev, parse_proc_io,
-    parse_proc_pid_stat_ref, parse_proc_stat, parse_psi, parse_uptime_secs,
+    CpuStatRaw, DiskDeviceRaw, MemInfoRaw, NetIfaceRaw, VmStatRaw, is_virtual_iface_name,
+    parse_diskstats, parse_drm_fdinfo, parse_environ_session_tag, parse_meminfo, parse_net_dev,
+    parse_proc_io, parse_proc_pid_stat_ref, parse_proc_stat, parse_psi, parse_uptime_secs,
+    parse_vmstat,
 };
 
 #[derive(Debug, Clone)]
@@ -52,6 +53,7 @@ const DEFAULT_NOFILE_SOFT_LIMIT: usize = 1024;
 const MAX_FIXED_FD_CAP: usize = 64;
 const MAX_PROC_STAT_FD_CAP: usize = 1024;
 const MAX_PROC_IO_FD_CAP: usize = 384;
+const MAX_CGROUP_FD_CAP: usize = 384;
 const FIXED_FD_REVALIDATE_TICKS: u64 = 60;
 const PF_KTHREAD: u64 = 0x0020_0000;
 
@@ -60,6 +62,7 @@ struct FdBudget {
     fixed: usize,
     stat: usize,
     io: usize,
+    cgroup: usize,
 }
 
 impl FdBudget {
@@ -72,13 +75,21 @@ impl FdBudget {
                 fixed: 0,
                 stat: 0,
                 io: 0,
+                cgroup: 0,
             };
         }
         let fixed = (usable / 8).clamp(16, MAX_FIXED_FD_CAP).min(usable);
         let proc_budget = usable.saturating_sub(fixed);
-        let stat = (proc_budget.saturating_mul(3) / 4).min(MAX_PROC_STAT_FD_CAP);
-        let io = proc_budget.saturating_sub(stat).min(MAX_PROC_IO_FD_CAP);
-        Self { fixed, stat, io }
+        let cgroup = (proc_budget / 4).min(MAX_CGROUP_FD_CAP);
+        let remaining = proc_budget.saturating_sub(cgroup);
+        let stat = (remaining.saturating_mul(3) / 4).min(MAX_PROC_STAT_FD_CAP);
+        let io = remaining.saturating_sub(stat).min(MAX_PROC_IO_FD_CAP);
+        Self {
+            fixed,
+            stat,
+            io,
+            cgroup,
+        }
     }
 }
 
@@ -108,7 +119,7 @@ fn detect_nofile_soft_limit() -> usize {
         .unwrap_or(DEFAULT_NOFILE_SOFT_LIMIT)
 }
 
-fn is_fd_exhausted(err: &std::io::Error) -> bool {
+pub(super) fn is_fd_exhausted(err: &std::io::Error) -> bool {
     // Linux errno values: EMFILE = 24 (per-process FD table), ENFILE = 23 (system-wide FD table).
     matches!(err.raw_os_error(), Some(24 | 23))
 }
@@ -199,6 +210,7 @@ struct LinuxFdCache {
     io_fds: HashMap<(u32, u64), CachedIoFd>,
     budget: FdBudget,
     tick: u64,
+    shed_epoch: u64,
     #[cfg(test)]
     emfile_countdown: Option<u32>,
 }
@@ -211,6 +223,7 @@ impl LinuxFdCache {
             io_fds: HashMap::with_capacity(budget.io.min(256)),
             budget,
             tick: 0,
+            shed_epoch: 0,
             #[cfg(test)]
             emfile_countdown: None,
         }
@@ -235,6 +248,8 @@ impl LinuxFdCache {
         self.budget.fixed = (self.budget.fixed / 2).min(detected.fixed);
         self.budget.stat = (self.budget.stat / 2).min(detected.stat);
         self.budget.io = (self.budget.io / 2).min(detected.io);
+        self.budget.cgroup = (self.budget.cgroup / 2).min(detected.cgroup);
+        self.shed_epoch = self.shed_epoch.saturating_add(1);
     }
 
     #[cfg(test)]
@@ -596,7 +611,7 @@ struct CachedProcMeta {
     pending_vram_growth: bool,
 }
 
-struct ScratchBuffers {
+pub(super) struct ScratchBuffers {
     text: String,
     comm: String,
     bytes: Vec<u8>,
@@ -628,7 +643,7 @@ fn set_text_from_bytes(text: &mut String, bytes: &[u8]) {
 }
 
 impl ScratchBuffers {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             text: String::with_capacity(8192),
             comm: String::with_capacity(32),
@@ -637,12 +652,12 @@ impl ScratchBuffers {
         }
     }
 
-    fn text(&self) -> &str {
+    pub(super) fn text(&self) -> &str {
         &self.text
     }
 
     /// Single-`pread64` fast path for small procfs/sysfs records (`< 8 KiB`), continuing by offset to EOF.
-    fn fill_small_str_at_zero(&mut self, file: &File) -> std::io::Result<()> {
+    pub(super) fn fill_small_str_at_zero(&mut self, file: &File) -> std::io::Result<()> {
         self.text.clear();
         let n = read_at_retry(file, &mut self.small_buf, 0)?;
         if n < self.small_buf.len() {
@@ -700,6 +715,7 @@ pub struct LinuxCollector {
     prev_cpu: Option<CpuStatRaw>,
     prev_total_ticks: Option<u64>,
     prev_disks: Option<(HashMap<String, DiskDeviceRaw>, Instant)>,
+    prev_vmstat: Option<(VmStatRaw, Instant)>,
     prev_net: Option<(HashMap<String, NetIfaceRaw>, Instant)>,
     network_tracker: baro_core::network::NetworkTracker,
     prev_rapl: Option<(u64, Instant)>,
@@ -720,6 +736,8 @@ pub struct LinuxCollector {
     host_info_cache: Option<(HostId, String, String)>,
     counter_outcomes: LinuxCounterOutcomes,
     fd_cache: LinuxFdCache,
+    cgroup_collector: crate::linux_cgroup::CgroupV2Collector,
+    last_shed_epoch: u64,
     scratch: ScratchBuffers,
 }
 
@@ -825,12 +843,15 @@ impl LinuxCollector {
         let cpu_temp_path = discover_cpu_temp_path();
         let rapl_energy_path = discover_rapl_path();
         let page_size_bytes = detect_page_size();
-        let fd_cache = LinuxFdCache::new(FdBudget::from_soft_limit(detect_nofile_soft_limit()));
+        let budget = FdBudget::from_soft_limit(detect_nofile_soft_limit());
+        let fd_cache = LinuxFdCache::new(budget);
+        let cgroup_collector = crate::linux_cgroup::CgroupV2Collector::new(budget.cgroup);
 
         Self {
             prev_cpu: None,
             prev_total_ticks: None,
             prev_disks: None,
+            prev_vmstat: None,
             prev_net: None,
             network_tracker: baro_core::network::NetworkTracker::default(),
             prev_rapl: None,
@@ -851,6 +872,8 @@ impl LinuxCollector {
             host_info_cache: None,
             counter_outcomes: LinuxCounterOutcomes::default(),
             fd_cache,
+            cgroup_collector,
+            last_shed_epoch: 0,
             scratch: ScratchBuffers::new(),
         }
     }
@@ -912,6 +935,24 @@ impl Default for LinuxCollector {
 }
 
 impl LinuxCollector {
+    fn collect_vmstat_rates(&mut self, start: Instant) -> VmStatRates {
+        let vmstat_raw = self
+            .fd_cache
+            .read_fixed_to_string(Path::new("/proc/vmstat"), &mut self.scratch)
+            .ok()
+            .map(parse_vmstat);
+        let rates = compute_vmstat_rates(
+            self.prev_vmstat.as_ref(),
+            vmstat_raw,
+            self.page_size_bytes,
+            start,
+        );
+        if let Some(raw) = vmstat_raw {
+            self.prev_vmstat = Some((raw, start));
+        }
+        rates
+    }
+
     fn collect_process_list(
         &mut self,
         gpu_collect: &GpuCollectResult,
@@ -940,6 +981,17 @@ impl LinuxCollector {
                 .finish_tick(vram_used, self.tick_counter, vram_growth_deferred);
         }
         processes
+    }
+}
+
+fn collect_allowed_io_devs(
+    disk_devices: &[DiskDeviceRaw],
+    prev_disks: Option<&(HashMap<String, DiskDeviceRaw>, Instant)>,
+) -> Vec<(u32, u32)> {
+    if disk_devices.is_empty() {
+        prev_disks.map_or_default(|(map, _)| map.values().map(|d| (d.major, d.minor)).collect())
+    } else {
+        disk_devices.iter().map(|d| (d.major, d.minor)).collect()
     }
 }
 
@@ -994,7 +1046,8 @@ impl Collector for LinuxCollector {
 
         let network = self.collect_network(start);
 
-        let memory = build_memory_metrics(mem_raw, psi.memory);
+        let vmstat_rates = self.collect_vmstat_rates(start);
+        let memory = build_memory_metrics(mem_raw, psi.memory, vmstat_rates);
         let gpu_collect = self.collect_gpus();
 
         let cpu_temp_c = self
@@ -1004,6 +1057,18 @@ impl Collector for LinuxCollector {
         let cpu_power_w = self.read_cpu_power(start);
 
         let processes = self.collect_process_list(&gpu_collect, total_cpu_delta, cpu_cores, start);
+        if self.fd_cache.shed_epoch != self.last_shed_epoch {
+            self.last_shed_epoch = self.fd_cache.shed_epoch;
+            self.cgroup_collector.shed_fds(self.fd_cache.budget.cgroup);
+        }
+        let allowed_io_devs = collect_allowed_io_devs(&disk_devices, self.prev_disks.as_ref());
+        let cgroups = self.cgroup_collector.collect(
+            self.tick_counter,
+            vmstat_rates.oom_kills_delta.unwrap_or(0),
+            (!allowed_io_devs.is_empty()).then_some(allowed_io_devs.as_slice()),
+            start,
+            &mut self.scratch,
+        );
 
         self.prev_total_ticks = Some(cpu_raw.aggregate.total);
         self.prev_cpu = Some(cpu_raw.clone());
@@ -1041,6 +1106,7 @@ impl Collector for LinuxCollector {
             processes,
             collector_duration_us: elapsed_us,
             compacted_omitted_procs: 0,
+            cgroups,
         })
     }
 
@@ -1133,7 +1199,70 @@ fn read_psi_file(
     }
 }
 
-fn build_memory_metrics(mem_raw: MemInfoRaw, mem_psi: Option<PsiMetric>) -> MemoryMetrics {
+#[derive(Debug, Clone, Copy, Default)]
+struct VmStatRates {
+    pageouts_per_sec: Option<u64>,
+    swap_in_pages_per_sec: Option<u64>,
+    swap_out_pages_per_sec: Option<u64>,
+    major_faults_per_sec: Option<u64>,
+    oom_kills_delta: Option<u64>,
+}
+
+fn rate_from_opt(prev: Option<u64>, cur: Option<u64>, dt: f64) -> Option<u64> {
+    let c = cur?;
+    let Some(p) = prev else {
+        return Some(0);
+    };
+    if dt <= 0.001 {
+        return Some(0);
+    }
+    Some((c.saturating_sub(p) as f64 / dt).round() as u64)
+}
+
+fn compute_vmstat_rates(
+    prev: Option<&(VmStatRaw, Instant)>,
+    cur: Option<VmStatRaw>,
+    page_size_bytes: u64,
+    now: Instant,
+) -> VmStatRates {
+    let Some(c) = cur else {
+        return VmStatRates::default();
+    };
+    let (p, dt) = prev.map_or((None, 0.0), |(prev_raw, prev_at)| {
+        (Some(prev_raw), now.duration_since(*prev_at).as_secs_f64())
+    });
+    let swap_in_pages_per_sec = rate_from_opt(p.and_then(|v| v.pswpin), c.pswpin, dt);
+    let swap_out_pages_per_sec = rate_from_opt(p.and_then(|v| v.pswpout), c.pswpout, dt);
+    let major_faults_per_sec = rate_from_opt(p.and_then(|v| v.pgmajfault), c.pgmajfault, dt);
+    let pageouts_per_sec = match (p.and_then(|v| v.pswpout), c.pswpout) {
+        (Some(prev_pages), Some(cur_pages)) if dt > 0.001 => Some(
+            (cur_pages
+                .saturating_sub(prev_pages)
+                .saturating_mul(page_size_bytes) as f64
+                / dt) as u64,
+        ),
+        (_, Some(_)) => Some(0),
+        _ => None,
+    };
+    let oom_kills_delta = match (p.and_then(|v| v.oom_kill), c.oom_kill) {
+        (Some(prev_oom), Some(cur_oom)) => Some(cur_oom.saturating_sub(prev_oom)),
+        (_, Some(_)) => Some(0),
+        _ => None,
+    };
+    VmStatRates {
+        pageouts_per_sec,
+        swap_in_pages_per_sec,
+        swap_out_pages_per_sec,
+        major_faults_per_sec,
+        oom_kills_delta,
+    }
+}
+
+fn build_memory_metrics(
+    mem_raw: MemInfoRaw,
+    mem_psi: Option<PsiMetric>,
+    vmstat: VmStatRates,
+) -> MemoryMetrics {
     let swap_used = mem_raw
         .swap_total_bytes
         .saturating_sub(mem_raw.swap_free_bytes);
@@ -1161,9 +1290,13 @@ fn build_memory_metrics(mem_raw: MemInfoRaw, mem_psi: Option<PsiMetric>) -> Memo
         swap_total: Bytes(mem_raw.swap_total_bytes),
         swap_used: Bytes(swap_used),
         compressed: None,
-        pageouts_per_sec: None,
+        pageouts_per_sec: vmstat.pageouts_per_sec,
         pressure_pct,
         psi: mem_psi,
+        swap_in_pages_per_sec: vmstat.swap_in_pages_per_sec,
+        swap_out_pages_per_sec: vmstat.swap_out_pages_per_sec,
+        major_faults_per_sec: vmstat.major_faults_per_sec,
+        oom_kills_delta: vmstat.oom_kills_delta,
     }
 }
 
@@ -1193,6 +1326,7 @@ fn compute_disk_deltas(
         next_map.insert(dev.name.clone(), dev.clone());
     }
 
+    let any_weighted = devices.iter().any(|d| d.weighted_io_time_ms.is_some());
     let Some((prev_map, prev_at)) = prev else {
         return (
             StorageMetrics {
@@ -1201,6 +1335,7 @@ fn compute_disk_deltas(
                 busy_pct: Percent::ZERO,
                 await_ms: Millis::ZERO,
                 psi,
+                queue_depth: any_weighted.then_some(NonNegF32::ZERO),
             },
             next_map,
         );
@@ -1215,6 +1350,7 @@ fn compute_disk_deltas(
                 busy_pct: Percent::ZERO,
                 await_ms: Millis::ZERO,
                 psi,
+                queue_depth: any_weighted.then_some(NonNegF32::ZERO),
             },
             next_map,
         );
@@ -1225,6 +1361,7 @@ fn compute_disk_deltas(
     let mut d_ios = 0_u64;
     let mut d_io_time_ms = 0_u64;
     let mut max_busy_pct = 0.0_f32;
+    let mut max_queue_depth: Option<f32> = None;
 
     for cur in devices {
         let Some(p) = prev_map.get(&cur.name) else {
@@ -1248,6 +1385,11 @@ fn compute_disk_deltas(
         if dev_busy > max_busy_pct {
             max_busy_pct = dev_busy;
         }
+        if let (Some(cur_w), Some(prev_w)) = (cur.weighted_io_time_ms, p.weighted_io_time_ms) {
+            let d_weighted = cur_w.saturating_sub(prev_w) as f64;
+            let qd = (d_weighted / (dt * 1000.0)) as f32;
+            max_queue_depth = Some(max_queue_depth.map_or(qd, |prev_q| prev_q.max(qd)));
+        }
     }
 
     let read_bps = (d_read_bytes as f64 / dt) as u64;
@@ -1265,6 +1407,9 @@ fn compute_disk_deltas(
             busy_pct: Percent::new(max_busy_pct),
             await_ms,
             psi,
+            queue_depth: max_queue_depth
+                .or(any_weighted.then_some(0.0))
+                .map(NonNegF32::new),
         },
         next_map,
     )
@@ -3283,22 +3428,25 @@ mod tests {
                 fixed: 0,
                 stat: 0,
                 io: 0,
+                cgroup: 0,
             }
         );
         assert_eq!(
             FdBudget::from_soft_limit(512),
             FdBudget {
                 fixed: 32,
-                stat: 168,
-                io: 56,
+                stat: 126,
+                io: 42,
+                cgroup: 56,
             }
         );
         assert_eq!(
             FdBudget::from_soft_limit(1024),
             FdBudget {
                 fixed: 64,
-                stat: 336,
-                io: 112,
+                stat: 252,
+                io: 84,
+                cgroup: 112,
             }
         );
         assert_eq!(
@@ -3307,6 +3455,7 @@ mod tests {
                 fixed: 64,
                 stat: 1024,
                 io: 384,
+                cgroup: 384,
             }
         );
         assert_eq!(
@@ -3315,6 +3464,7 @@ mod tests {
                 fixed: 64,
                 stat: 1024,
                 io: 384,
+                cgroup: 384,
             }
         );
     }
@@ -3482,6 +3632,7 @@ mod tests {
             fixed: 16,
             stat: 2,
             io: 1,
+            cgroup: 0,
         });
         let mut scratch = ScratchBuffers::new();
 
@@ -3523,6 +3674,7 @@ mod tests {
                 fixed: 8,
                 stat: 1,
                 io: 0,
+                cgroup: 0,
             }
         );
         cache.shed_with_soft_limit(12);
@@ -3532,6 +3684,7 @@ mod tests {
                 fixed: 0,
                 stat: 0,
                 io: 0,
+                cgroup: 0,
             }
         );
     }

@@ -2794,6 +2794,12 @@ fn emit_once(snapshot: &SystemSnapshot, json: bool) -> Result<(), Box<dyn std::e
             }
             write!(out, " {:.1}% full", psi.full_avg10.value())?;
         }
+        if let Some(note) = baro_core::presentation::memory_vmstat_note(mem) {
+            write!(out, "  {note}")?;
+        }
+        if let Some(qd) = snapshot.storage.queue_depth {
+            write!(out, "  Q {:.1}", qd.value())?;
+        }
         write!(
             out,
             "  GPUs {}  Network {}",
@@ -2803,6 +2809,9 @@ fn emit_once(snapshot: &SystemSnapshot, json: bool) -> Result<(), Box<dyn std::e
         let power = power_label(snapshot);
         if !power.is_empty() {
             write!(out, "  {power}")?;
+        }
+        if let Some(cg) = baro_core::presentation::top_active_cgroup_summary(&snapshot.cgroups) {
+            write!(out, "  Top host cgroup {cg}")?;
         }
         if let Some(alert) = view.anomaly {
             write!(out, "  {}  {}", alert.title, alert.detail)?;

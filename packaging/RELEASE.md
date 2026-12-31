@@ -10,7 +10,7 @@ Start with **README.txt** for launch, requirements, upgrade and removal instruct
 - In a terminal, run `baro --demo --demo-scenario ml` and press **c**. Use **[** and **]** to step through the recording. Press **q** to exit.
 - For a script, run `baro history --demo --peak --json`. Pass the returned `before_ms` and `after_ms` to `baro history --demo --from <before_ms> --to <after_ms> --json` for an exact replay. Use the full path from README.txt if Baro is outside your PATH.
 
-For live readings, keep all four programs together. Match client and daemon versions on every machine. This build uses protocol v3. Stop older daemons with their matching client before upgrading. Stopping or restarting discards in-memory history. Saved settings survive removal. Keep remote endpoints on trusted networks or paired `pair://` links.
+For live readings, keep all four programs together. Match client and daemon versions on every machine. This build uses protocol v4. Stop older daemons with their matching client before upgrading. Stopping or restarting discards in-memory history. Saved settings survive removal. Keep remote endpoints on trusted networks or paired `pair://` links.
 
 ## Scope
 

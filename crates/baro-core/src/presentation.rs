@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use crate::history::HistoryStore;
 use crate::types::{SystemSnapshot, Watts};
 
@@ -160,13 +162,76 @@ impl HistoryPeaks {
 #[must_use]
 pub fn storage_context(storage: &crate::types::StorageMetrics) -> String {
     use crate::types::format_rate;
+    let qdepth = storage
+        .queue_depth
+        .map_or_else(String::new, |q| format!("  Q {:.1}", q.value()));
     let wait = storage.psi.map_or_else(String::new, |psi| {
         format!("  {:.1}% stalled", psi.primary_some().value())
     });
     format!(
-        "R {}  W {}  {:.1}ms wait{wait}",
+        "R {}  W {}  {:.1}ms wait{qdepth}{wait}",
         format_rate(storage.read_bytes_per_sec),
         format_rate(storage.write_bytes_per_sec),
         storage.await_ms.value()
     )
+}
+
+/// Concise vmstat pressure suffix when swap I/O, heavy major faults, or OOM kills occur.
+/// Returns `None` on healthy baselines so displays stay quiet.
+#[must_use]
+pub fn memory_vmstat_note(mem: &crate::types::MemoryMetrics) -> Option<String> {
+    if let Some(kills) = mem.oom_kills_delta.filter(|&n| n > 0) {
+        return Some(format!("OOM +{kills}"));
+    }
+    let swap_in = mem.swap_in_pages_per_sec.unwrap_or(0);
+    let swap_out = mem.swap_out_pages_per_sec.unwrap_or(0);
+    if swap_in > 0 || swap_out > 0 {
+        return Some(format!("Swap I/O {swap_in}/{swap_out} pg/s"));
+    }
+    if let Some(majflt) = mem.major_faults_per_sec.filter(|&n| n >= 10) {
+        return Some(format!("Majflt {majflt}/s"));
+    }
+    None
+}
+
+/// Sentence-case one-line summary of the highest-priority active cgroup v2 workload.
+/// Prefers leaf scopes/services over parent slices; returns `None` when none are active.
+#[must_use]
+pub fn top_active_cgroup_summary(cgroups: &[crate::types::CgroupSample]) -> Option<String> {
+    let pool_has_leaf = cgroups.iter().any(|cg| cg.is_leaf);
+    let top = cgroups
+        .iter()
+        .filter(|cg| !pool_has_leaf || cg.is_leaf)
+        .filter(|cg| {
+            cg.oom_kills_delta > 0
+                || cg.cpu_pct.value() > 0.0
+                || cg.io_read_bytes_per_sec > 0
+                || cg.io_write_bytes_per_sec > 0
+                || cg.memory_current.as_u64() > 0
+        })
+        .max_by(|a, b| {
+            (a.oom_kills_delta > 0)
+                .cmp(&(b.oom_kills_delta > 0))
+                .then_with(|| a.oom_kills_delta.cmp(&b.oom_kills_delta))
+                .then_with(|| a.cpu_pct.cmp(&b.cpu_pct))
+                .then_with(|| {
+                    a.io_read_bytes_per_sec
+                        .saturating_add(a.io_write_bytes_per_sec)
+                        .cmp(
+                            &b.io_read_bytes_per_sec
+                                .saturating_add(b.io_write_bytes_per_sec),
+                        )
+                })
+                .then_with(|| a.memory_current.cmp(&b.memory_current))
+        })?;
+    let mut summary = format!(
+        "{} · {:.0}% CPU · {}",
+        top.short_name(),
+        top.cpu_pct.value(),
+        top.memory_current.format_compact()
+    );
+    if top.oom_kills_delta > 0 {
+        let _ = write!(summary, " · OOM +{}", top.oom_kills_delta);
+    }
+    Some(summary)
 }
