@@ -345,7 +345,9 @@ unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> BOOL {
     BOOL(1)
 }
 
-/// Registers a Windows console control / logoff / shutdown handler that triggers `on_shutdown`.
+/// Registers a Windows console control handler (`Ctrl+C`, `Ctrl+Break`, `Close`) that triggers
+/// `on_shutdown`. Note: Windows does not deliver `CTRL_LOGOFF_EVENT` or `CTRL_SHUTDOWN_EVENT` to
+/// console processes that load `user32.dll`.
 ///
 /// # Errors
 /// Returns an `io::Error` if `SetConsoleCtrlHandler` fails or another handler is already installed.

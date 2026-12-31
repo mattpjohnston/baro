@@ -171,11 +171,11 @@ def render_formula_ruby(version: str, tag: str, checksums: dict[str, str]) -> st
     pkgshare.install "barod.service"
   end
 
-  service do
-    run [opt_bin/"barod"]
-    keep_alive crashed: true
-    log_path var/"log/barod.log"
-    error_log_path var/"log/barod.log"
+  def caveats
+    <<~EOS
+      To keep continuous 30-day history running across logins via systemd --user:
+        baro server install
+    EOS
   end
 
   test do

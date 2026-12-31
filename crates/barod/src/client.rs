@@ -1018,6 +1018,12 @@ pub fn ensure_local_daemon(socket_path: &Path, autostart: bool) -> io::Result<()
         ));
     }
 
+    if socket_path == crate::server::default_socket_path()
+        && let Some(res) = crate::service::try_start_via_service()
+    {
+        return res;
+    }
+
     // The listener opens only after the first sample. A cold collector and
     // Windows TCP connection attempts both contribute to the elapsed time.
     let mut child = spawn_local_daemon_command(&resolve_barod_binary(), socket_path)?;

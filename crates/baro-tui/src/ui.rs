@@ -4913,6 +4913,17 @@ fn push_settings_notice_lines(
                 "stopping clears buffered in-memory history.",
             );
         }
+        Some(ConfirmDaemonAction::InstallService) => {
+            push_settings_confirm_block(
+                lines,
+                body_height,
+                width,
+                palette,
+                " Confirm background service install",
+                "Restarts the local barod daemon under login autostart.",
+                "restarting clears buffered in-memory history (SQLite rollups are kept).",
+            );
+        }
         Some(ConfirmDaemonAction::UninstallService) => {
             push_settings_confirm_block(
                 lines,
@@ -4956,6 +4967,7 @@ fn render_settings_footer(
     let hint = match editor.confirm_action {
         Some(ConfirmDaemonAction::Restart) => " [y/Enter] Confirm restart  [n/Esc] Cancel",
         Some(ConfirmDaemonAction::Stop) => " [y/Enter] Confirm stop  [n/Esc] Cancel",
+        Some(ConfirmDaemonAction::InstallService) => " [y/Enter] Enable service  [n/Esc] Cancel",
         Some(ConfirmDaemonAction::UninstallService) => " [y/Enter] Remove service  [n/Esc] Cancel",
         None if editor.demo_mode && editor.target.is_local() => {
             " Demo mode (read-only)  [p] Prefs  [Esc] Close"
@@ -4973,11 +4985,11 @@ fn render_settings_footer(
         None if editor.target.is_remote() => {
             " [Enter]Save [d]Reset [r]Restart [g]Reload [p]Prefs [Esc]"
         }
-        None if width >= 116 => {
-            " [0-9] Edit  [Tab/j/k] Field  [Enter] Save  [d] Def  [s] Start  [x] Stop  [r] Rest  [i] Svc  [u] Uninst  [g] Reload  [p] Prefs  [Esc]"
+        None if width >= 120 => {
+            " [0-9] Edit  [Enter] Save  [d] Defaults  [s] Start  [x] Stop  [r] Restart  [i] Service  [u] Remove  [g] Reload  [Esc]"
         }
         None if width >= 96 => {
-            " [Enter]Save [d]Def [s]Start [x]Stop [r]Rest [i]Svc [u]Uninst [g]Reload [p]Prefs [Esc]"
+            " [Enter]Save [d]Def [s]Start [x]Stop [r]Rest [i]Svc [u]Rm [g]Reload [p]Prefs [Esc]"
         }
         None if width >= 70 => {
             " [Enter]Save [d]Def [s]Start [x]Stop [r]Rest [i]Svc [u]Rm [p]Prefs [Esc]"

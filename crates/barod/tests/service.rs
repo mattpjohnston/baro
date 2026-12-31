@@ -10,7 +10,8 @@ use baro_core::sizing::SizingWindow;
 use barod::rollup_store::query_sizing_report;
 use barod::service::{
     LAUNCHD_LABEL, WINDOWS_TASK_NAME, escape_systemd_exec_arg, escape_xml, reject_if_symlink,
-    render_launchd_plist, render_systemd_unit, render_windows_task_xml, write_text_atomic_checked,
+    render_launchd_plist, render_systemd_unit, render_windows_task_xml,
+    stabilize_service_exec_path, write_text_atomic_checked,
 };
 
 fn unique_tmp_dir(tag: &str) -> std::path::PathBuf {
@@ -40,6 +41,7 @@ fn systemd_unit_escaping_and_packaged_asset_match() {
     assert!(simple.contains("NoNewPrivileges=yes\n"));
     assert!(simple.contains("UMask=0077\n"));
     assert!(simple.contains("TimeoutStopSec=15s\n"));
+    assert!(simple.contains("KillMode=process\n"));
 
     let tricky = escape_systemd_exec_arg("/opt/my baro/$HOME/100%/\"quoted\"\\bin");
     assert_eq!(
@@ -77,10 +79,13 @@ fn launchd_plist_and_windows_task_xml_escape_and_match_assets() {
     let xml = render_windows_task_xml(
         Path::new(r"C:\Program Files\Baro & Tools\baro-gui.exe"),
         Some("--ensure-daemon"),
+        Some(r"CORP\a<b>"),
     )
     .expect("render windows task xml");
     assert!(xml.contains(WINDOWS_TASK_NAME));
     assert!(xml.contains("<LogonTrigger>"));
+    assert!(xml.contains("<UserId>CORP\\a&lt;b&gt;</UserId>"));
+    assert_eq!(xml.matches("<UserId>").count(), 2);
     assert!(xml.contains("<RunLevel>LeastPrivilege</RunLevel>"));
     assert!(xml.contains(r"C:\Program Files\Baro &amp; Tools\baro-gui.exe"));
     assert!(xml.contains("<Arguments>--ensure-daemon</Arguments>"));
@@ -97,9 +102,118 @@ fn launchd_plist_and_windows_task_xml_escape_and_match_assets() {
         render_windows_task_xml(
             Path::new(r"%LOCALAPPDATA%\Programs\Baro\baro-gui.exe"),
             Some("--ensure-daemon"),
+            Some(r"%USERDOMAIN%\%USERNAME%"),
         )
         .expect("render reference windows xml")
     );
+}
+
+#[test]
+fn stabilize_exec_path_rejects_appimage_and_prefers_stable_homebrew_path() {
+    assert!(
+        stabilize_service_exec_path(Path::new("/tmp/.mount_baroABC/usr/bin/barod"), None, false)
+            .is_err()
+    );
+    assert!(
+        stabilize_service_exec_path(Path::new("/usr/bin/barod"), None, true).is_err(),
+        "APPIMAGE/APPDIR env must reject registration"
+    );
+
+    let brew_link = Path::new("/home/linuxbrew/.linuxbrew/bin/barod");
+    let brew_cellar = Path::new("/home/linuxbrew/.linuxbrew/Cellar/baro/0.1.0/bin/barod");
+    assert_eq!(
+        stabilize_service_exec_path(brew_link, Some(brew_cellar), false).expect("brew path"),
+        brew_link
+    );
+
+    let mac_link = Path::new("/Users/matt/.local/bin/barod");
+    let mac_app = Path::new("/Applications/Baro.app/Contents/MacOS/barod");
+    assert_eq!(
+        stabilize_service_exec_path(mac_link, Some(mac_app), false).expect("mac path"),
+        mac_app
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn fake_systemctl_verifies_install_rollback_and_noop_uninstall() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = unique_tmp_dir("fake-systemctl");
+    let fake_bin = dir.join("bin");
+    let xdg_cfg = dir.join("config");
+    let xdg_run = dir.join("run");
+    let log_file = dir.join("systemctl.log");
+    fs::create_dir_all(&fake_bin).expect("mkdir bin");
+    fs::create_dir_all(xdg_cfg.join("baro")).expect("mkdir baro cfg");
+    fs::create_dir_all(&xdg_run).expect("mkdir run");
+
+    let baro_bin = Path::new(env!("CARGO_BIN_EXE_barod"))
+        .parent()
+        .expect("target dir")
+        .join("baro");
+    if !baro_bin.is_file() {
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    }
+
+    let script_path = fake_bin.join("systemctl");
+    let script = format!(
+        "#!/bin/sh\n\
+         echo \"$*\" >> \"{}\"\n\
+         case \"$*\" in\n\
+           *show-environment*) exit 0 ;;\n\
+           *is-enabled*) echo disabled; exit 1 ;;\n\
+           *is-active*) echo inactive; exit 3 ;;\n\
+           *daemon-reload*) exit 0 ;;\n\
+           *\"enable --now\"*) echo boom >&2; exit 1 ;;\n\
+           *\"disable --now\"*) exit 0 ;;\n\
+           *) exit 0 ;;\n\
+         esac\n",
+        log_file.display()
+    );
+    fs::write(&script_path, script).expect("write fake systemctl");
+    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let path_env = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = Command::new(&baro_bin)
+        .args(["server", "install"])
+        .env("PATH", &path_env)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_RUNTIME_DIR", &xdg_run)
+        .output()
+        .expect("run baro server install");
+    assert!(!out.status.success(), "expected install failure");
+    let unit_path = xdg_cfg.join("systemd/user/barod.service");
+    assert!(
+        !unit_path.exists(),
+        "failed install must roll back created unit file"
+    );
+    let log = fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(
+        log.contains("disable --now barod.service"),
+        "failed install must undo enablement via disable --now, got log:\n{log}"
+    );
+
+    let uninst = Command::new(&baro_bin)
+        .args(["server", "uninstall", "--json"])
+        .env("PATH", &path_env)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_RUNTIME_DIR", &xdg_run)
+        .output()
+        .expect("run baro server uninstall");
+    assert!(uninst.status.success(), "noop uninstall should succeed");
+    let uninst_json = String::from_utf8_lossy(&uninst.stdout);
+    assert!(
+        uninst_json.contains("\"changed\": false"),
+        "noop uninstall must report changed: false, got {uninst_json}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

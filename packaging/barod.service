@@ -11,7 +11,7 @@ ExecStart=/usr/bin/barod
 Restart=on-failure
 RestartSec=2s
 TimeoutStopSec=15s
-KillMode=mixed
+KillMode=process
 NoNewPrivileges=yes
 UMask=0077
 

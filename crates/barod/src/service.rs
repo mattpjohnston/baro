@@ -4,7 +4,9 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(any(target_os = "macos", windows))]
+use std::time::Instant;
 
 use serde::Serialize;
 
@@ -217,7 +219,7 @@ pub fn write_text_atomic_checked(
             #[cfg(unix)]
             let mode = Some(meta.permissions().mode() & 0o777);
             #[cfg(not(unix))]
-            let mode = None;
+            let mode: Option<u32> = None;
             (Some(bytes), mode)
         }
         Ok(_) => {
@@ -353,7 +355,7 @@ pub fn render_systemd_unit(exec_path: &Path) -> io::Result<String> {
          Restart=on-failure\n\
          RestartSec=2s\n\
          TimeoutStopSec=15s\n\
-         KillMode=mixed\n\
+         KillMode=process\n\
          NoNewPrivileges=yes\n\
          UMask=0077\n\
          \n\
@@ -403,8 +405,12 @@ pub fn render_launchd_plist(exec_path: &Path, log_path: &Path) -> io::Result<Str
 /// Renders the Windows Task Scheduler per-user logon task XML (`LogonTrigger`, `LeastPrivilege`).
 ///
 /// # Errors
-/// Returns `ErrorKind::InvalidInput` if `exec_path` or `args` contains control chars or invalid UTF-8.
-pub fn render_windows_task_xml(exec_path: &Path, args: Option<&str>) -> io::Result<String> {
+/// Returns `ErrorKind::InvalidInput` if `exec_path`, `args`, or `user_id` contains control chars or invalid UTF-8.
+pub fn render_windows_task_xml(
+    exec_path: &Path,
+    args: Option<&str>,
+    user_id: Option<&str>,
+) -> io::Result<String> {
     let raw_exec = exec_path
         .to_str()
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "path must be valid UTF-8"))?;
@@ -427,6 +433,23 @@ pub fn render_windows_task_xml(exec_path: &Path, args: Option<&str>) -> io::Resu
         }
         None => String::new(),
     };
+    let (trigger_user_line, principal_user_line) =
+        match user_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(uid) => {
+                if uid.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        "task user id must be free of control characters",
+                    ));
+                }
+                let escaped = escape_xml(uid);
+                (
+                    format!("      <UserId>{escaped}</UserId>\n"),
+                    format!("      <UserId>{escaped}</UserId>\n"),
+                )
+            }
+            None => (String::new(), String::new()),
+        };
     Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -437,11 +460,11 @@ pub fn render_windows_task_xml(exec_path: &Path, args: Option<&str>) -> io::Resu
   <Triggers>
     <LogonTrigger>
       <Enabled>true</Enabled>
-    </LogonTrigger>
+{trigger_user_line}    </LogonTrigger>
   </Triggers>
   <Principals>
     <Principal id="Author">
-      <LogonType>InteractiveToken</LogonType>
+{principal_user_line}      <LogonType>InteractiveToken</LogonType>
       <RunLevel>LeastPrivilege</RunLevel>
     </Principal>
   </Principals>
@@ -478,19 +501,67 @@ pub fn render_windows_task_xml(exec_path: &Path, args: Option<&str>) -> io::Resu
     ))
 }
 
+/// Validates and stabilizes a resolved `barod` executable path for persistent service registration.
+///
+/// Rejects ephemeral `AppImage` mount paths and avoids pinning Homebrew `/Cellar/<version>/` paths.
+///
+/// # Errors
+/// Returns `ErrorKind::Unsupported` if running from an ephemeral `AppImage` mount.
+pub fn stabilize_service_exec_path(
+    candidate: &Path,
+    canonical: Option<&Path>,
+    in_appimage_env: bool,
+) -> io::Result<PathBuf> {
+    let cand_str = candidate.to_string_lossy();
+    let canon_str = canonical.map(|p| p.to_string_lossy());
+    if in_appimage_env
+        || cand_str.contains("/.mount_")
+        || canon_str.as_ref().is_some_and(|s| s.contains("/.mount_"))
+    {
+        return Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "cannot register an ephemeral AppImage mount path as a background service; install via .deb, .rpm, Homebrew, or install.sh first",
+        ));
+    }
+    if let Some(canon) = canonical
+        && let Some((prefix, _rest)) = canon.to_string_lossy().split_once("/Cellar/")
+    {
+        if candidate.is_absolute() && !cand_str.contains("/Cellar/") {
+            return Ok(candidate.to_path_buf());
+        }
+        let bin_name = canon
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("barod");
+        let opt_bin = PathBuf::from(prefix).join("opt/baro/bin").join(bin_name);
+        if opt_bin.is_file() {
+            return Ok(opt_bin);
+        }
+        let brew_bin = PathBuf::from(prefix).join("bin").join(bin_name);
+        if brew_bin.is_file() {
+            return Ok(brew_bin);
+        }
+        return Ok(candidate.to_path_buf());
+    }
+    Ok(canonical.unwrap_or(candidate).to_path_buf())
+}
+
 /// Resolves the active `barod` executable path for service registration and verifies it is a regular file.
 ///
 /// # Errors
-/// Returns an `io::Error` if the binary cannot be found or is not a regular file.
+/// Returns an `io::Error` if the binary cannot be found, is not a regular file, or runs from an `AppImage`.
 pub fn resolve_service_barod_binary() -> io::Result<PathBuf> {
     let candidate = resolve_barod_binary();
-    if candidate.is_file() {
-        return fs::canonicalize(&candidate).or(Ok(candidate));
+    if !candidate.is_file() {
+        return Err(io::Error::new(
+            ErrorKind::NotFound,
+            format!("could not locate barod binary at '{}'", candidate.display()),
+        ));
     }
-    Err(io::Error::new(
-        ErrorKind::NotFound,
-        format!("could not locate barod binary at '{}'", candidate.display()),
-    ))
+    let in_appimage = std::env::var_os("APPIMAGE").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("APPDIR").is_some_and(|v| !v.is_empty());
+    let canonical = fs::canonicalize(&candidate).ok();
+    stabilize_service_exec_path(&candidate, canonical.as_deref(), in_appimage)
 }
 
 /// Renders the current platform's service definition for `exec_path` (`baro server install --print`).
@@ -509,7 +580,9 @@ pub fn render_service_definition(exec_path: &Path) -> io::Result<String> {
     #[cfg(windows)]
     {
         let (cmd, args) = windows_task_command(exec_path);
-        render_windows_task_xml(&cmd, args)
+        let user = windows::resolve_windows_user_id()
+            .unwrap_or_else(|_| String::from(r"%USERDOMAIN%\%USERNAME%"));
+        render_windows_task_xml(&cmd, args, Some(&user))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
@@ -611,7 +684,7 @@ pub(crate) fn try_start_via_service() -> Option<io::Result<()>> {
     }
     #[cfg(target_os = "macos")]
     {
-        macos::try_restart_via_service()
+        macos::try_start_via_service()
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -635,7 +708,7 @@ pub(crate) fn try_restart_via_service() -> Option<io::Result<()>> {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows))]
 fn wait_for_daemon_active(timeout: Duration) -> io::Result<()> {
     let deadline = Instant::now() + timeout;
     loop {
@@ -685,11 +758,12 @@ mod linux {
     use std::io::{self, ErrorKind};
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
 
     use super::{
         FileBackup, START_WAIT_TIMEOUT, SYSTEMD_SYSTEM_UNIT_PATH, SYSTEMD_UNIT_NAME,
         ServiceActionReport, ServiceManagerKind, ServiceState, ServiceStatus, reject_if_symlink,
-        render_systemd_unit, resolve_service_barod_binary, run_service_cmd, wait_for_daemon_active,
+        render_systemd_unit, resolve_service_barod_binary, run_service_cmd,
         write_text_atomic_checked,
     };
 
@@ -791,22 +865,107 @@ mod linux {
         }
     }
 
+    fn is_unit_active() -> bool {
+        run_service_cmd("systemctl", &["--user", "is-active", SYSTEMD_UNIT_NAME]).is_ok_and(|o| {
+            o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "active"
+        })
+    }
+
+    fn wait_for_unit_and_daemon(timeout: Duration) -> io::Result<()> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if is_unit_active() && crate::settings::active().is_ok() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    ErrorKind::TimedOut,
+                    "systemd unit did not become active and reachable within 5s",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn run_systemctl_checked(args: &[&str]) -> io::Result<()> {
+        let out = run_service_cmd("systemctl", args)?;
+        if out.status.success() {
+            return Ok(());
+        }
+        Err(io::Error::other(
+            String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        ))
+    }
+
     pub(super) fn try_control_via_service(verb: &str) -> Option<io::Result<()>> {
         let cur = status();
         if !cur.enabled || cur.manager != ServiceManagerKind::SystemdUser {
             return None;
         }
-        let out = match run_service_cmd("systemctl", &["--user", verb, SYSTEMD_UNIT_NAME]) {
-            Ok(o) => o,
-            Err(err) => return Some(Err(err)),
-        };
-        if !out.status.success() {
-            let msg = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        let unit_active = is_unit_active();
+        if !unit_active && crate::settings::active().is_ok() {
+            // Stop an unmanaged ad-hoc daemon on the default socket so the unit does not hit AddrInUse.
+            if let Err(err) =
+                crate::client::stop_local_daemon(&crate::server::default_socket_path())
+            {
+                return Some(Err(err));
+            }
+        }
+        if let Err(err) = run_systemctl_checked(&["--user", verb, SYSTEMD_UNIT_NAME]) {
             return Some(Err(io::Error::other(format!(
-                "systemctl --user {verb} {SYSTEMD_UNIT_NAME} failed: {msg}"
+                "systemctl --user {verb} {SYSTEMD_UNIT_NAME} failed: {err}"
             ))));
         }
-        Some(wait_for_daemon_active(START_WAIT_TIMEOUT))
+        Some(wait_for_unit_and_daemon(START_WAIT_TIMEOUT))
+    }
+
+    fn prepare_linux_unit_backup(exec: &Path, user_path: &Path) -> io::Result<Option<FileBackup>> {
+        let sys_unit = Path::new(SYSTEMD_SYSTEM_UNIT_PATH);
+        let use_system_unit = exec == Path::new("/usr/bin/barod") && sys_unit.is_file();
+        if use_system_unit {
+            reject_if_symlink(user_path)?;
+            if user_path.exists() {
+                let prev = fs::read(user_path)?;
+                let mode = fs::metadata(user_path)?.permissions().mode() & 0o777;
+                fs::remove_file(user_path)?;
+                Ok(Some(FileBackup {
+                    path: user_path.to_path_buf(),
+                    previous: Some(prev),
+                    previous_mode: Some(mode),
+                    committed: false,
+                }))
+            } else {
+                Ok(None)
+            }
+        } else {
+            let unit_text = render_systemd_unit(exec)?;
+            Ok(Some(write_text_atomic_checked(
+                user_path, &unit_text, 0o644,
+            )?))
+        }
+    }
+
+    fn rollback_linux_install(
+        backup: Option<FileBackup>,
+        was_enabled: bool,
+        was_unit_active: bool,
+        had_adhoc_daemon: bool,
+    ) {
+        if !was_enabled {
+            let _ = run_service_cmd(
+                "systemctl",
+                &["--user", "disable", "--now", SYSTEMD_UNIT_NAME],
+            );
+        }
+        if let Some(mut guard) = backup {
+            guard.restore();
+        }
+        let _ = run_service_cmd("systemctl", &["--user", "daemon-reload"]);
+        if was_unit_active {
+            let _ = run_service_cmd("systemctl", &["--user", "start", SYSTEMD_UNIT_NAME]);
+        } else if had_adhoc_daemon {
+            let _ = crate::client::ensure_local_daemon(&crate::server::default_socket_path(), true);
+        }
     }
 
     pub(super) fn install() -> io::Result<ServiceActionReport> {
@@ -828,70 +987,28 @@ mod linux {
                 "cannot resolve systemd user unit directory (XDG_CONFIG_HOME/HOME unset)",
             )
         })?;
-        let sys_unit = Path::new(SYSTEMD_SYSTEM_UNIT_PATH);
-        let use_system_unit = exec == Path::new("/usr/bin/barod") && sys_unit.is_file();
         let before = status();
-        let backup = if use_system_unit {
-            reject_if_symlink(&user_path)?;
-            if user_path.exists() {
-                let prev = fs::read(&user_path)?;
-                let mode = fs::metadata(&user_path)?.permissions().mode() & 0o777;
-                fs::remove_file(&user_path)?;
-                Some(FileBackup {
-                    path: user_path.clone(),
-                    previous: Some(prev),
-                    previous_mode: Some(mode),
-                    committed: false,
-                })
-            } else {
-                None
-            }
-        } else {
-            let unit_text = render_systemd_unit(&exec)?;
-            Some(write_text_atomic_checked(&user_path, &unit_text, 0o644)?)
-        };
+        let was_enabled = before.enabled;
+        let was_unit_active = before.state == ServiceState::InstalledRunning;
+        let had_adhoc_daemon = !was_unit_active && crate::settings::active().is_ok();
+        let backup = prepare_linux_unit_backup(&exec, &user_path)?;
 
         let activate = (|| -> io::Result<()> {
-            let reload = run_service_cmd("systemctl", &["--user", "daemon-reload"])?;
-            if !reload.status.success() {
-                return Err(io::Error::other(
-                    String::from_utf8_lossy(&reload.stderr).trim().to_owned(),
-                ));
-            }
-            if before.state == ServiceState::InstalledRunning {
-                let en = run_service_cmd("systemctl", &["--user", "enable", SYSTEMD_UNIT_NAME])?;
-                if !en.status.success() {
-                    return Err(io::Error::other(
-                        String::from_utf8_lossy(&en.stderr).trim().to_owned(),
-                    ));
-                }
-                let rs = run_service_cmd("systemctl", &["--user", "restart", SYSTEMD_UNIT_NAME])?;
-                if !rs.status.success() {
-                    return Err(io::Error::other(
-                        String::from_utf8_lossy(&rs.stderr).trim().to_owned(),
-                    ));
-                }
+            run_systemctl_checked(&["--user", "daemon-reload"])?;
+            if was_unit_active {
+                run_systemctl_checked(&["--user", "enable", SYSTEMD_UNIT_NAME])?;
+                run_systemctl_checked(&["--user", "restart", SYSTEMD_UNIT_NAME])?;
             } else {
-                // Stop any ad-hoc daemon on the default socket so the unit does not hit AddrInUse.
-                let _ = crate::client::stop_local_daemon(&crate::server::default_socket_path());
-                let en = run_service_cmd(
-                    "systemctl",
-                    &["--user", "enable", "--now", SYSTEMD_UNIT_NAME],
-                )?;
-                if !en.status.success() {
-                    return Err(io::Error::other(
-                        String::from_utf8_lossy(&en.stderr).trim().to_owned(),
-                    ));
+                if had_adhoc_daemon {
+                    crate::client::stop_local_daemon(&crate::server::default_socket_path())?;
                 }
+                run_systemctl_checked(&["--user", "enable", "--now", SYSTEMD_UNIT_NAME])?;
             }
-            wait_for_daemon_active(START_WAIT_TIMEOUT)
+            wait_for_unit_and_daemon(START_WAIT_TIMEOUT)
         })();
 
         if let Err(err) = activate {
-            if let Some(mut guard) = backup {
-                guard.restore();
-                let _ = run_service_cmd("systemctl", &["--user", "daemon-reload"]);
-            }
+            rollback_linux_install(backup, was_enabled, was_unit_active, had_adhoc_daemon);
             return Err(err);
         }
         if let Some(guard) = backup {
@@ -913,8 +1030,17 @@ mod linux {
 
     pub(super) fn uninstall() -> io::Result<ServiceActionReport> {
         let before = status();
-        let mut changed = before.enabled;
-        if systemctl_user_available() {
+        let user_path = user_unit_path();
+        let user_file_existed = match user_path.as_ref() {
+            Some(p) => {
+                reject_if_symlink(p)?;
+                p.exists()
+            }
+            None => false,
+        };
+        let had_service = before.enabled || user_file_existed;
+        let mut changed = had_service;
+        if had_service && systemctl_user_available() {
             let out = run_service_cmd(
                 "systemctl",
                 &["--user", "disable", "--now", SYSTEMD_UNIT_NAME],
@@ -931,18 +1057,17 @@ mod linux {
                 }
             }
         }
-        if let Some(user_path) = user_unit_path() {
-            reject_if_symlink(&user_path)?;
-            if user_path.exists() {
-                fs::remove_file(&user_path)?;
-                changed = true;
-            }
+        if let Some(ref p) = user_path
+            && p.exists()
+        {
+            fs::remove_file(p)?;
+            changed = true;
         }
-        if systemctl_user_available() {
+        if had_service && systemctl_user_available() {
             let _ = run_service_cmd("systemctl", &["--user", "daemon-reload"]);
         }
-        if crate::settings::active().is_ok() {
-            let _ = crate::client::stop_local_daemon(&crate::server::default_socket_path());
+        if had_service && crate::settings::active().is_ok() {
+            crate::client::stop_local_daemon(&crate::server::default_socket_path())?;
             changed = true;
         }
         Ok(ServiceActionReport {
@@ -960,6 +1085,7 @@ mod macos {
     use std::io::{self, ErrorKind};
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
+    use std::time::{Duration, Instant};
 
     use super::{
         LAUNCHD_LABEL, START_WAIT_TIMEOUT, ServiceActionReport, ServiceManagerKind, ServiceState,
@@ -1024,7 +1150,25 @@ mod macos {
         }
     }
 
-    pub(super) fn try_restart_via_service() -> Option<io::Result<()>> {
+    fn wait_for_unloaded(target: &str, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            let loaded = run_service_cmd("launchctl", &["print", target])
+                .is_ok_and(|out| out.status.success());
+            if !loaded {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn job_has_pid(target: &str) -> bool {
+        run_service_cmd("launchctl", &["print", target]).is_ok_and(|out| {
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("pid = ")
+        })
+    }
+
+    fn control_via_launchd(restart: bool) -> Option<io::Result<()>> {
         let cur = status();
         if !cur.enabled {
             return None;
@@ -1035,7 +1179,28 @@ mod macos {
         if !loaded {
             return None;
         }
-        let out = match run_service_cmd("launchctl", &["kickstart", "-k", &target]) {
+        if !job_has_pid(&target)
+            && crate::settings::active().is_ok()
+            && let Err(err) =
+                crate::client::stop_local_daemon(&crate::server::default_socket_path())
+        {
+            return Some(Err(err));
+        }
+        let prev_instance = if restart {
+            crate::client::probe_endpoints(&[baro_core::hosts::Endpoint::Unix(
+                crate::server::default_socket_path(),
+            )])
+            .ok()
+            .and_then(|p| p.instance_id)
+        } else {
+            None
+        };
+        let args: &[&str] = if restart {
+            &["kickstart", "-k", &target]
+        } else {
+            &["kickstart", &target]
+        };
+        let out = match run_service_cmd("launchctl", args) {
             Ok(o) => o,
             Err(err) => return Some(Err(err)),
         };
@@ -1045,7 +1210,33 @@ mod macos {
                 "launchctl kickstart failed: {msg}"
             ))));
         }
+        if let Some(prev) = prev_instance {
+            let deadline = Instant::now() + START_WAIT_TIMEOUT;
+            loop {
+                if let Ok(p) = crate::client::probe_endpoints(&[baro_core::hosts::Endpoint::Unix(
+                    crate::server::default_socket_path(),
+                )]) && p.instance_id != Some(prev)
+                {
+                    return Some(Ok(()));
+                }
+                if Instant::now() >= deadline {
+                    return Some(Err(io::Error::new(
+                        ErrorKind::TimedOut,
+                        "restarted launchd job did not come up with a new instance within 5s",
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
         Some(wait_for_daemon_active(START_WAIT_TIMEOUT))
+    }
+
+    pub(super) fn try_start_via_service() -> Option<io::Result<()>> {
+        control_via_launchd(false)
+    }
+
+    pub(super) fn try_restart_via_service() -> Option<io::Result<()>> {
+        control_via_launchd(true)
     }
 
     pub(super) fn install() -> io::Result<ServiceActionReport> {
@@ -1060,8 +1251,11 @@ mod macos {
             fs::create_dir_all(log_dir)?;
             fs::set_permissions(log_dir, fs::Permissions::from_mode(0o700))?;
         }
+        let before = status();
+        let had_adhoc_daemon =
+            before.state != ServiceState::InstalledRunning && crate::settings::active().is_ok();
         let content = render_launchd_plist(&exec, &log_path)?;
-        let backup = write_text_atomic_checked(&path, &content, 0o644)?;
+        let mut backup = write_text_atomic_checked(&path, &content, 0o644)?;
         let dom = domain();
         let target = service_target();
         let plist_str = path.to_str().ok_or_else(|| {
@@ -1070,19 +1264,30 @@ mod macos {
 
         let activate = (|| -> io::Result<()> {
             let _ = run_service_cmd("launchctl", &["bootout", &target]);
-            let _ = crate::client::stop_local_daemon(&crate::server::default_socket_path());
+            wait_for_unloaded(&target, Duration::from_secs(1));
+            if had_adhoc_daemon {
+                crate::client::stop_local_daemon(&crate::server::default_socket_path())?;
+            }
+            let _ = run_service_cmd("launchctl", &["enable", &target]);
             let boot = run_service_cmd("launchctl", &["bootstrap", &dom, plist_str])?;
             if !boot.status.success() {
                 return Err(io::Error::other(
                     String::from_utf8_lossy(&boot.stderr).trim().to_owned(),
                 ));
             }
-            let _ = run_service_cmd("launchctl", &["enable", &target]);
             wait_for_daemon_active(START_WAIT_TIMEOUT)
         })();
 
         if let Err(err) = activate {
-            drop(backup);
+            let _ = run_service_cmd("launchctl", &["bootout", &target]);
+            wait_for_unloaded(&target, Duration::from_secs(1));
+            backup.restore();
+            if before.enabled && before.state == ServiceState::InstalledRunning {
+                let _ = run_service_cmd("launchctl", &["bootstrap", &dom, plist_str]);
+            } else if had_adhoc_daemon {
+                let _ =
+                    crate::client::ensure_local_daemon(&crate::server::default_socket_path(), true);
+            }
             return Err(err);
         }
         backup.commit();
@@ -1096,17 +1301,29 @@ mod macos {
 
     pub(super) fn uninstall() -> io::Result<ServiceActionReport> {
         let target = service_target();
-        let _ = run_service_cmd("launchctl", &["bootout", &target]);
-        let mut changed = false;
-        if let Some(path) = plist_path() {
-            reject_if_symlink(&path)?;
-            if path.exists() {
-                fs::remove_file(&path)?;
-                changed = true;
+        let path = plist_path();
+        let file_existed = match path.as_ref() {
+            Some(p) => {
+                reject_if_symlink(p)?;
+                p.exists()
             }
+            None => false,
+        };
+        let loaded =
+            run_service_cmd("launchctl", &["print", &target]).is_ok_and(|out| out.status.success());
+        let had_service = file_existed || loaded;
+        if loaded {
+            let _ = run_service_cmd("launchctl", &["bootout", &target]);
         }
-        if crate::settings::active().is_ok() {
-            let _ = crate::client::stop_local_daemon(&crate::server::default_socket_path());
+        let mut changed = had_service;
+        if let Some(ref p) = path
+            && p.exists()
+        {
+            fs::remove_file(p)?;
+            changed = true;
+        }
+        if had_service && crate::settings::active().is_ok() {
+            crate::client::stop_local_daemon(&crate::server::default_socket_path())?;
             changed = true;
         }
         Ok(ServiceActionReport {
@@ -1176,11 +1393,34 @@ mod windows {
         }
     }
 
+    pub(super) fn resolve_windows_user_id() -> io::Result<String> {
+        let user = std::env::var("USERNAME").map_err(|_| {
+            io::Error::new(
+                ErrorKind::NotFound,
+                "USERNAME environment variable is unset",
+            )
+        })?;
+        let trimmed = user.trim();
+        if trimmed.is_empty() {
+            return Err(io::Error::new(
+                ErrorKind::NotFound,
+                "USERNAME environment variable is empty",
+            ));
+        }
+        if let Ok(domain) = std::env::var("USERDOMAIN")
+            && !domain.trim().is_empty()
+        {
+            return Ok(format!("{}\\{trimmed}", domain.trim()));
+        }
+        Ok(trimmed.to_owned())
+    }
+
     pub(super) fn install() -> io::Result<ServiceActionReport> {
         let _ = crate::settings::load(&crate::settings::default_path())?;
         let exec = resolve_service_barod_binary()?;
         let (cmd, args) = windows_task_command(&exec);
-        let xml = render_windows_task_xml(&cmd, args)?;
+        let user_id = resolve_windows_user_id()?;
+        let xml = render_windows_task_xml(&cmd, args, Some(&user_id))?;
         let utf16_xml = xml.replacen("encoding=\"UTF-8\"", "encoding=\"UTF-16\"", 1);
         let dir = crate::client::config_dir();
         fs::create_dir_all(&dir)?;
@@ -1215,11 +1455,24 @@ mod windows {
 
     pub(super) fn uninstall() -> io::Result<ServiceActionReport> {
         let before = status();
-        let mut changed = before.enabled;
-        let _ = run_service_cmd("schtasks", &["/Delete", "/TN", WINDOWS_TASK_NAME, "/F"]);
-        if crate::settings::active().is_ok() {
-            let _ = crate::client::stop_local_daemon(&crate::server::default_socket_path());
-            changed = true;
+        let had_task = before.enabled;
+        let mut changed = had_task;
+        if had_task {
+            let del = run_service_cmd("schtasks", &["/Delete", "/TN", WINDOWS_TASK_NAME, "/F"])?;
+            if !del.status.success() {
+                let stderr = String::from_utf8_lossy(&del.stderr).trim().to_owned();
+                let lower = stderr.to_lowercase();
+                let missing = lower.contains("cannot find") || lower.contains("does not exist");
+                if !missing {
+                    return Err(io::Error::other(format!(
+                        "schtasks /Delete {WINDOWS_TASK_NAME} failed: {stderr}"
+                    )));
+                }
+                changed = false;
+            }
+        }
+        if changed && crate::settings::active().is_ok() {
+            crate::client::stop_local_daemon(&crate::server::default_socket_path())?;
         }
         Ok(ServiceActionReport {
             action: "uninstall",

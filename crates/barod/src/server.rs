@@ -408,6 +408,9 @@ impl DaemonServer {
         path: PathBuf,
         max_bytes: u64,
     ) -> Result<(), RollupStoreError> {
+        if self.shared.shutdown.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let writer = RollupWriterHandle::spawn(path, max_bytes)?;
         let latest = match self.shared.state.lock() {
             Ok(guard) => guard.history.latest().cloned(),
@@ -425,6 +428,13 @@ impl DaemonServer {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
+        if self.shared.shutdown.load(Ordering::Acquire) {
+            drop(guard);
+            let final_batch = aggregator.flush_all();
+            let mut writer = writer;
+            writer.flush_and_shutdown(final_batch);
+            return Ok(());
+        }
         *guard = Some(RollupRuntime {
             aggregator,
             writer,
@@ -633,6 +643,14 @@ impl Drop for DaemonServer {
         self.shutdown();
         if let Some(handle) = self.collector_thread.take() {
             let _ = handle.join();
+        }
+        let runtime = match self.shared.rollup.lock() {
+            Ok(mut g) => g.take(),
+            Err(p) => p.into_inner().take(),
+        };
+        if let Some(mut rt) = runtime {
+            let final_batch = rt.aggregator.flush_all();
+            rt.writer.flush_and_shutdown(final_batch);
         }
     }
 }

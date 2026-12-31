@@ -201,6 +201,7 @@ pub enum PendingSettingsOp {
 pub enum ConfirmDaemonAction {
     Restart,
     Stop,
+    InstallService,
     UninstallService,
 }
 
@@ -1159,6 +1160,9 @@ impl DaemonSettingsEditor {
                     }
                     ConfirmDaemonAction::Restart => String::from("Local daemon restart cancelled."),
                     ConfirmDaemonAction::Stop => String::from("Local daemon stop cancelled."),
+                    ConfirmDaemonAction::InstallService => {
+                        String::from("Background service install cancelled.")
+                    }
                     ConfirmDaemonAction::UninstallService => {
                         String::from("Background service removal cancelled.")
                     }
@@ -1198,6 +1202,13 @@ impl DaemonSettingsEditor {
                             self.banner = Some(SettingsBanner::info("Stopping local barod..."));
                             self.queued_command = Some(SettingsCommand::Stop);
                         }
+                    }
+                    ConfirmDaemonAction::InstallService => {
+                        self.pending_op = Some(PendingSettingsOp::InstallingService);
+                        self.banner = Some(SettingsBanner::info(
+                            "Installing and starting background service...",
+                        ));
+                        self.queued_command = Some(SettingsCommand::InstallService);
                     }
                     ConfirmDaemonAction::UninstallService => {
                         self.pending_op = Some(PendingSettingsOp::UninstallingService);
@@ -1398,6 +1409,11 @@ impl DaemonSettingsEditor {
             self.banner = Some(SettingsBanner::error(
                 "Cannot enable background service until saved settings load cleanly.",
             ));
+            return;
+        }
+        if matches!(self.active, ActiveDaemonState::Running(_)) {
+            self.confirm_action = Some(ConfirmDaemonAction::InstallService);
+            self.banner = None;
             return;
         }
         self.pending_op = Some(PendingSettingsOp::InstallingService);
@@ -1653,8 +1669,24 @@ mod tests {
         assert_eq!(modal.tick_draft, "");
         assert_eq!(modal.confirm_action, None);
 
-        // Plain `i` queues InstallService.
+        // Plain `i` while running asks for confirmation; `n` cancels, `y` queues InstallService.
         let _ = modal.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        assert_eq!(
+            modal.confirm_action,
+            Some(ConfirmDaemonAction::InstallService)
+        );
+        assert!(modal.take_command().is_none());
+        let _ = modal.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert_eq!(modal.confirm_action, None);
+        let _ = modal.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        let _ = modal.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert_eq!(modal.take_command(), Some(SettingsCommand::InstallService));
+        modal.pending_op = None;
+
+        // Plain `i` while offline queues InstallService immediately without confirmation.
+        modal.active = ActiveDaemonState::Offline(String::from("stopped"));
+        let _ = modal.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        assert_eq!(modal.confirm_action, None);
         assert_eq!(modal.take_command(), Some(SettingsCommand::InstallService));
         modal.pending_op = None;
 

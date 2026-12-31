@@ -8136,8 +8136,18 @@ impl BaroGuiView {
         }
     }
 
-    fn install_settings_service(&mut self, cx: &mut Context<Self>) {
-        if self.settings.begin_install_service() {
+    fn request_settings_install_service(&mut self, cx: &mut Context<Self>) {
+        if self.settings.request_install_service() {
+            self.run_lifecycle(
+                cx,
+                SettingsBackend::install_service,
+                SettingsEditor::finish_install_service,
+            );
+        }
+    }
+
+    fn confirm_settings_install_service(&mut self, cx: &mut Context<Self>) {
+        if self.settings.confirm_install_service() {
             self.run_lifecycle(
                 cx,
                 SettingsBackend::install_service,
@@ -8223,6 +8233,9 @@ impl BaroGuiView {
             "enter" => match self.settings.confirm {
                 Some(SettingsConfirm::Restart) => self.confirm_settings_restart(cx),
                 Some(SettingsConfirm::Stop) => self.confirm_settings_stop(cx),
+                Some(SettingsConfirm::InstallService) => {
+                    self.confirm_settings_install_service(cx);
+                }
                 Some(SettingsConfirm::UninstallService) => {
                     self.confirm_settings_uninstall_service(cx);
                 }
@@ -8238,7 +8251,7 @@ impl BaroGuiView {
             "r" if plain => {
                 self.settings.request_restart();
             }
-            "i" if plain => self.install_settings_service(cx),
+            "i" if plain => self.request_settings_install_service(cx),
             "u" if plain => {
                 self.settings.request_uninstall_service();
             }
@@ -8501,7 +8514,7 @@ impl BaroGuiView {
                 pal,
                 radius,
                 cx.listener(|this, _, _, cx| {
-                    this.install_settings_service(cx);
+                    this.request_settings_install_service(cx);
                     cx.notify();
                 }),
             )
@@ -8626,6 +8639,16 @@ impl BaroGuiView {
                 "settings-confirm-stop-btn",
                 "Stop and clear history  Enter",
             ),
+            SettingsConfirm::InstallService => (
+                "install-service-warning",
+                "baro-settings-install-service-warning",
+                String::from("Enable background service?"),
+                String::from(
+                    "Enabling login autostart restarts the local daemon under the service manager, clearing in-memory history (SQLite rollups are kept; peer connections are not affected).",
+                ),
+                "settings-confirm-install-service-btn",
+                "Enable and restart  Enter",
+            ),
             SettingsConfirm::UninstallService => (
                 "uninstall-service-warning",
                 "baro-settings-uninstall-service-warning",
@@ -8718,6 +8741,9 @@ impl BaroGuiView {
                             match confirm {
                                 SettingsConfirm::Stop => this.confirm_settings_stop(cx),
                                 SettingsConfirm::Restart => this.confirm_settings_restart(cx),
+                                SettingsConfirm::InstallService => {
+                                    this.confirm_settings_install_service(cx);
+                                }
                                 SettingsConfirm::UninstallService => {
                                     this.confirm_settings_uninstall_service(cx);
                                 }

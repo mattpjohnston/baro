@@ -65,11 +65,7 @@ pub fn active() -> io::Result<DaemonSettings> {
 /// Reports a stale settings file, startup failure or an unavailable daemon.
 pub fn start(expected: DaemonSettings) -> io::Result<DaemonSettings> {
     let _lock = check_current(&default_path(), expected)?;
-    if let Some(res) = crate::service::try_start_via_service() {
-        res?;
-    } else {
-        ensure_local_daemon(&default_socket_path(), true)?;
-    }
+    ensure_local_daemon(&default_socket_path(), true)?;
     active()
 }
 

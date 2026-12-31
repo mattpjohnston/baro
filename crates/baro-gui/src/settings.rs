@@ -488,6 +488,7 @@ pub enum SettingsBusy {
 pub enum SettingsConfirm {
     Stop,
     Restart,
+    InstallService,
     UninstallService,
 }
 
@@ -988,6 +989,40 @@ impl SettingsEditor {
         }
     }
 
+    /// Requests service enable: asks for confirmation if a local daemon is currently running.
+    /// Returns `true` when installation can start immediately (daemon is offline).
+    pub fn request_install_service(&mut self) -> bool {
+        if self.is_remote {
+            self.notice = Some(SettingsNotice::Info(String::from(
+                "background service install is local-only",
+            )));
+            return false;
+        }
+        if !self.open || self.busy != SettingsBusy::Idle || self.confirm.is_some() {
+            return false;
+        }
+        if matches!(self.active, Some(Ok(_))) {
+            self.confirm = Some(SettingsConfirm::InstallService);
+            self.notice = None;
+            return false;
+        }
+        self.begin_install_service()
+    }
+
+    pub fn confirm_install_service(&mut self) -> bool {
+        if self.is_remote
+            || !self.open
+            || self.confirm != Some(SettingsConfirm::InstallService)
+            || self.busy != SettingsBusy::Idle
+        {
+            return false;
+        }
+        self.confirm = None;
+        self.busy = SettingsBusy::InstallingService;
+        self.notice = None;
+        true
+    }
+
     pub fn begin_install_service(&mut self) -> bool {
         if self.is_remote {
             self.notice = Some(SettingsNotice::Info(String::from(
@@ -1282,7 +1317,12 @@ mod tests {
             Some(ServiceState::NotInstalled)
         );
 
-        assert!(editor.begin_install_service());
+        assert!(!editor.request_install_service());
+        assert_eq!(editor.confirm, Some(SettingsConfirm::InstallService));
+        editor.cancel_confirm();
+        assert_eq!(editor.confirm, None);
+        assert!(!editor.request_install_service());
+        assert!(editor.confirm_install_service());
         let install_res = backend.install_service();
         editor.finish_install_service(install_res);
         assert_eq!(
@@ -1301,6 +1341,15 @@ mod tests {
             Some(ServiceState::NotInstalled)
         );
         assert!(matches!(editor.active, Some(Err(_))));
+
+        // Offline daemon skips confirmation and starts install immediately.
+        assert!(editor.request_install_service());
+        assert_eq!(editor.confirm, None);
+        editor.finish_install_service(backend.install_service());
+        assert_eq!(
+            editor.service.as_ref().map(|s| s.state),
+            Some(ServiceState::InstalledRunning)
+        );
 
         let remote_backend = SettingsBackend::UnsupportedRemote {
             label: String::from("lab"),

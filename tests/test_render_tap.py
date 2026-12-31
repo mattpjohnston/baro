@@ -132,7 +132,8 @@ class RenderTapTests(unittest.TestCase):
             self.assertIn('bin.install "baro", "barod", "baro-gui"', formula)
             self.assertIn('libexec.install "baro-net-pair"', formula)
             self.assertIn('pkgshare.install "barod.service"', formula)
-            self.assertIn("service do", formula)
+            self.assertIn("baro server install", formula)
+            self.assertNotIn("service do", formula)
             self.assertIn(
                 'assert_predicate libexec/"baro-net-pair", :executable?', formula
             )
