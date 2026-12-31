@@ -1440,8 +1440,9 @@ fn query_legacy_summary_bounds(
     }
 }
 
-/// Fetches a bounded history window respecting `deadline`, falling back to legacy
-/// `RequestBackfill` on the exact same remaining deadline when needed.
+/// Fetches a bounded history window respecting `deadline`, stepping down
+/// `WindowCompressed -> Window -> RequestBackfill` on the exact same remaining deadline so
+/// released daemons that reject only the compressed tag keep `SessionMeta` and compaction counts.
 fn fetch_window_with_deadline(
     ep: &Endpoint,
     from_ms: Option<u64>,
@@ -1449,40 +1450,55 @@ fn fetch_window_with_deadline(
     max_frames: Option<usize>,
     deadline: Instant,
 ) -> Result<DecodedBackfill, CollectError> {
-    let mut stream = connect_ep_with_deadline(ep, deadline)?;
-    let req = ClientRequest::RequestHistory {
-        protocol_version: PROTOCOL_VERSION,
-        query: HistoryQuery::WindowCompressed {
+    let queries = [
+        HistoryQuery::WindowCompressed {
             from_ms,
             to_ms,
             max_frames,
         },
-    };
-    match send_ping_and_request(&mut stream, WINDOW_NONCE, &req, deadline)? {
-        Some(ServerMessage::Hello {
-            protocol_version, ..
-        }) if protocol_version == PROTOCOL_VERSION => {
-            read_decoded_backfill_until(&mut stream, deadline, max_frames)
+        HistoryQuery::Window {
+            from_ms,
+            to_ms,
+            max_frames,
+        },
+    ];
+    for query in queries {
+        if deadline_expired(Some(deadline)) {
+            return Err(CollectError::Io(String::from("timed out")));
         }
-        Some(ServerMessage::Error { message }) if !is_legacy_unsupported(&message) => {
-            Err(CollectError::Io(message))
-        }
-        Some(ServerMessage::Error { .. }) | None => {
-            if deadline_expired(Some(deadline)) {
-                return Err(CollectError::Io(String::from("timed out")));
+        let mut stream = connect_ep_with_deadline(ep, deadline)?;
+        let req = ClientRequest::RequestHistory {
+            protocol_version: PROTOCOL_VERSION,
+            query,
+        };
+        match send_ping_and_request(&mut stream, WINDOW_NONCE, &req, deadline)? {
+            Some(ServerMessage::Hello {
+                protocol_version, ..
+            }) if protocol_version == PROTOCOL_VERSION => {
+                return read_decoded_backfill_until(&mut stream, deadline, max_frames);
             }
-            let (frames, _, _) =
-                fetch_legacy_backfill_filtered(ep, from_ms, to_ms, max_frames, deadline)?;
-            Ok(DecodedBackfill {
-                frames,
-                session_meta: None,
-            })
+            Some(ServerMessage::Error { message }) if !is_legacy_unsupported(&message) => {
+                return Err(CollectError::Io(message));
+            }
+            Some(ServerMessage::Error { .. }) | None => {
+                drop(stream);
+            }
+            Some(ServerMessage::History(HistoryReply::Rejected(rej))) => {
+                return Err(CollectError::Parse(format!(
+                    "history window rejected: {rej:?}"
+                )));
+            }
+            Some(_) => return Err(CollectError::Parse(String::from("expected server hello"))),
         }
-        Some(ServerMessage::History(HistoryReply::Rejected(rej))) => Err(CollectError::Parse(
-            format!("history window rejected: {rej:?}"),
-        )),
-        Some(_) => Err(CollectError::Parse(String::from("expected server hello"))),
     }
+    if deadline_expired(Some(deadline)) {
+        return Err(CollectError::Io(String::from("timed out")));
+    }
+    let (frames, _, _) = fetch_legacy_backfill_filtered(ep, from_ms, to_ms, max_frames, deadline)?;
+    Ok(DecodedBackfill {
+        frames,
+        session_meta: None,
+    })
 }
 
 /// Fetches the single latest snapshot respecting `deadline` and enforcing a 1-frame client limit.

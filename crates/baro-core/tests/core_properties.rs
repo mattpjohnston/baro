@@ -2060,3 +2060,99 @@ fn wire_compression_rejects_non_full_inner_and_preserves_v3_discriminants() {
         }
     );
 }
+
+#[test]
+fn history_store_and_compact_snapshot_retain_identical_pids() {
+    let mut sim = SimCollector::new(19);
+    let mut base = sim.collect().expect("base");
+    let gib = 1_073_741_824_u64;
+    let mib = 1_048_576_u64;
+    base.processes.clear();
+
+    let mk_proc =
+        |pid: u32, ppid: u32, cpu: f32, rss: u64, vram: u64, io: u64, session_tag: Option<&str>| {
+            ProcessSample {
+                pid: Pid::new(pid).unwrap_or(Pid::ONE),
+                ppid,
+                name: Arc::from(format!("p-{pid}")),
+                cmdline: Arc::from(format!("cmd-{pid}")),
+                cwd: None,
+                session_tag: session_tag.map(Arc::from),
+                cpu_pct: NonNegF32::new(cpu),
+                rss: Bytes(rss),
+                vram: Bytes(vram),
+                io_bytes_per_sec: io,
+            }
+        };
+
+    // 40-hop ancestor chain rooted at PID 100 ending at high-CPU leaf PID 139.
+    base.processes.push(mk_proc(100, 1, 0.0, mib, 0, 0, None));
+    for pid in 101..140 {
+        let cpu = if pid == 139 { 95.0 } else { 0.0 };
+        base.processes
+            .push(mk_proc(pid, pid - 1, cpu, mib, 0, 0, None));
+    }
+    // 0%-CPU RSS leaks, I/O culprits, 2 GiB + 4 GiB VRAM culprits, and 3 distinct session tags.
+    for i in 0..8_u32 {
+        base.processes.push(mk_proc(
+            200 + i,
+            1,
+            0.0,
+            (20 - u64::from(i)) * gib,
+            0,
+            0,
+            None,
+        ));
+        base.processes.push(mk_proc(
+            300 + i,
+            1,
+            0.0,
+            mib,
+            0,
+            (100 - u64::from(i)) * mib,
+            None,
+        ));
+        base.processes.push(mk_proc(
+            400 + i,
+            1,
+            1.0,
+            mib,
+            (6 - u64::from(i).min(5)) * gib,
+            0,
+            None,
+        ));
+    }
+    base.processes
+        .push(mk_proc(500, 1, 50.0, mib, 0, 0, Some("sess-a")));
+    base.processes
+        .push(mk_proc(501, 1, 49.0, mib, 0, 0, Some("sess-b")));
+    base.processes
+        .push(mk_proc(502, 1, 48.0, mib, 0, 0, Some("sess-c")));
+    // Low-priority noise processes ensuring truncation beyond max_procs.
+    for i in 0..40_u32 {
+        base.processes
+            .push(mk_proc(600 + i, 1, 0.1, mib, 0, 0, None));
+    }
+
+    let mut direct = base.clone();
+    compact_snapshot_processes(&mut direct, 24);
+
+    let mut store = HistoryStore::new(NonZeroUsize::new(4).expect("cap"));
+    store.push(base);
+    store.compact_aged_processes(0, 24, None);
+    let stored = store.get(0).expect("stored");
+
+    let direct_pids: Vec<u32> = direct.processes.iter().map(|p| p.pid.get()).collect();
+    let stored_pids: Vec<u32> = stored.processes.iter().map(|p| p.pid.get()).collect();
+    assert_eq!(stored_pids, direct_pids);
+    assert_eq!(
+        stored.compacted_omitted_procs,
+        direct.compacted_omitted_procs
+    );
+    assert!(stored_pids.contains(&139));
+    assert!(stored_pids.contains(&500));
+    assert!(stored_pids.contains(&501));
+    // Verify 32-hop ancestor walk from PID 139 reaches PID 107 (139 - 32) and stops before 106.
+    assert!(stored_pids.contains(&107));
+    assert!(!stored_pids.contains(&106));
+}

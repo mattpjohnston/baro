@@ -3126,7 +3126,7 @@ fn fetch_backfill_window_with_connector(
     to_ms: Option<u64>,
     max_frames: Option<usize>,
     timeout: Duration,
-    connect_ep: impl FnMut(
+    mut connect_ep: impl FnMut(
         &Endpoint,
         Option<&[SocketAddr]>,
         Instant,
@@ -3140,78 +3140,225 @@ fn fetch_backfill_window_with_connector(
             "invalid history window: from_ms ({f}) > to_ms ({t})"
         )));
     }
-    let req = ClientRequest::RequestHistory {
-        protocol_version: PROTOCOL_VERSION,
-        query: HistoryQuery::WindowCompressed {
+    if endpoints.is_empty() {
+        return Err(CollectError::Io(String::from("no endpoints configured")));
+    }
+
+    let queries = [
+        HistoryQuery::WindowCompressed {
             from_ms,
             to_ms,
             max_frames,
         },
-    };
-    run_pipelined_rpc_with_connector(
-        endpoints,
-        timeout,
-        connect_ep,
-        |stream, _, deadline| {
-            let (first_msg, _) =
-                match send_pipelined_probe_and_read_first(stream, WINDOW_NONCE, &req, deadline) {
-                    PipelinedRpcAttempt::Ok(pair) => pair,
-                    PipelinedRpcAttempt::FallbackNeeded(err) => {
-                        return PipelinedRpcAttempt::FallbackNeeded(err);
-                    }
-                    PipelinedRpcAttempt::Failed(err) => return PipelinedRpcAttempt::Failed(err),
-                    PipelinedRpcAttempt::Terminal(err) => {
-                        return PipelinedRpcAttempt::Terminal(err);
-                    }
-                };
-            match first_msg {
-                ServerMessage::Hello {
-                    protocol_version,
-                    history_capacity,
-                    tick_ms,
-                    ..
-                } => {
-                    if protocol_version != PROTOCOL_VERSION {
-                        return PipelinedRpcAttempt::Failed(CollectError::Parse(format!(
-                            "protocol version {protocol_version} != {PROTOCOL_VERSION}"
-                        )));
-                    }
-                    match read_backfill_frames_with_deadline(stream, Some(deadline), max_frames) {
-                        Ok((frames, session_meta)) => {
-                            if frames.iter().any(|snap| {
-                                from_ms.is_some_and(|f| snap.timestamp_ms < f)
-                                    || to_ms.is_some_and(|t| snap.timestamp_ms > t)
-                            }) {
-                                return PipelinedRpcAttempt::Failed(CollectError::Parse(
-                                    String::from(
-                                        "history window returned sample outside requested bounds",
-                                    ),
-                                ));
-                            }
-                            PipelinedRpcAttempt::Ok(WindowedBackfillBatch {
-                                frames,
-                                history_capacity,
-                                tick_ms,
-                                session_meta,
-                            })
-                        }
-                        Err(err) => err.into_pipelined_attempt(),
+        HistoryQuery::Window {
+            from_ms,
+            to_ms,
+            max_frames,
+        },
+    ];
+    let mut last_err = String::from("no endpoint succeeded");
+    for ep in endpoints {
+        let transport_label = ep.transport_name();
+        let deadline = Instant::now() + timeout;
+        if remaining_deadline(deadline).is_err() {
+            last_err = format!("{transport_label}: {}", ProtocolError::TimedOut);
+            continue;
+        }
+        let resolved_tcp = match ep {
+            Endpoint::Tcp { host, port } => {
+                let dns_deadline = deadline.min(Instant::now() + CONNECT_TIMEOUT);
+                match resolve_tcp_addrs_with_deadline_cancel(host, *port, dns_deadline, None) {
+                    Ok(addrs) => Some(addrs),
+                    Err(err) => {
+                        last_err = format!("{transport_label}: {err}");
+                        continue;
                     }
                 }
-                ServerMessage::History(HistoryReply::Rejected(rej)) => PipelinedRpcAttempt::Failed(
-                    CollectError::Parse(format!("history window rejected: {rej:?}")),
-                ),
-                _ => PipelinedRpcAttempt::Failed(CollectError::Parse(String::from(
-                    "expected server hello",
-                ))),
             }
-        },
-        |stream, _, deadline| {
-            fetch_legacy_window_on_stream_with_deadline(
-                stream, from_ms, to_ms, max_frames, deadline,
-            )
-        },
-    )
+            _ => None,
+        };
+
+        // Step down WindowCompressed -> Window -> RequestBackfill on the same endpoint and
+        // deadline so released daemons that reject only the compressed tag keep SessionMeta
+        // and compacted_omitted_procs intact.
+        match run_window_queries_on_endpoint(
+            ep,
+            transport_label,
+            resolved_tcp.as_deref(),
+            &queries,
+            from_ms,
+            to_ms,
+            max_frames,
+            deadline,
+            WINDOW_NONCE,
+            &mut connect_ep,
+        ) {
+            WindowEndpointStep::Done(res) => return res,
+            WindowEndpointStep::RetryNext(err) => last_err = err,
+            WindowEndpointStep::NeedsLegacy(primary_err) => {
+                let mut legacy_action = |stream: &mut BarodStream, _: &str, dl: Option<Instant>| {
+                    fetch_legacy_window_on_stream_with_deadline(
+                        stream, from_ms, to_ms, max_frames, dl,
+                    )
+                };
+                match run_pipelined_fallback_attempt(
+                    ep,
+                    transport_label,
+                    resolved_tcp.as_deref(),
+                    deadline,
+                    None,
+                    &primary_err,
+                    &mut connect_ep,
+                    &mut legacy_action,
+                ) {
+                    FallbackOutcome::Done(res) => return res,
+                    FallbackOutcome::RetryNext(err) => last_err = err,
+                }
+            }
+        }
+    }
+    Err(CollectError::Io(last_err))
+}
+
+enum WindowEndpointStep {
+    Done(Result<WindowedBackfillBatch, CollectError>),
+    RetryNext(String),
+    NeedsLegacy(CollectError),
+}
+
+// REASON(2026-12-31): Window step-down coordinates endpoint dialing, per-query fallback, and legacy handoff explicitly.
+#[expect(clippy::too_many_arguments)]
+fn run_window_queries_on_endpoint(
+    ep: &Endpoint,
+    transport_label: &str,
+    resolved_tcp: Option<&[SocketAddr]>,
+    queries: &[HistoryQuery],
+    from_ms: Option<u64>,
+    to_ms: Option<u64>,
+    max_frames: Option<usize>,
+    deadline: Instant,
+    nonce: u64,
+    connect_ep: &mut impl FnMut(
+        &Endpoint,
+        Option<&[SocketAddr]>,
+        Instant,
+    ) -> io::Result<(BarodStream, String)>,
+) -> WindowEndpointStep {
+    let mut fallback_err: Option<CollectError> = None;
+    for query in queries {
+        if let Err(err) = remaining_deadline(deadline) {
+            return WindowEndpointStep::RetryNext(format_transport_error(transport_label, &err));
+        }
+        let (mut stream, _) = match connect_ep(ep, resolved_tcp, deadline) {
+            Ok(pair) => pair,
+            Err(err) => {
+                let base = format_connect_error(transport_label, &err);
+                if is_terminal_io_error(&err) {
+                    return WindowEndpointStep::Done(Err(CollectError::Io(base)));
+                }
+                let msg = match fallback_err {
+                    Some(ref prev) => format!("{base} ({})", collect_error_detail(prev)),
+                    None => base,
+                };
+                return WindowEndpointStep::RetryNext(msg);
+            }
+        };
+        let attempt = try_window_query_on_stream(
+            &mut stream,
+            nonce,
+            query.clone(),
+            from_ms,
+            to_ms,
+            max_frames,
+            deadline,
+        );
+        // Drop the previous stream before any retry dial so `pair://` locks never contend.
+        drop(stream);
+        match attempt {
+            PipelinedRpcAttempt::Ok(val) => return WindowEndpointStep::Done(Ok(val)),
+            PipelinedRpcAttempt::Terminal(err) => {
+                return WindowEndpointStep::Done(Err(CollectError::Io(format_transport_error(
+                    transport_label,
+                    &err,
+                ))));
+            }
+            PipelinedRpcAttempt::Failed(err) => {
+                return WindowEndpointStep::RetryNext(format_transport_error(
+                    transport_label,
+                    &err,
+                ));
+            }
+            PipelinedRpcAttempt::FallbackNeeded(err) => {
+                fallback_err = Some(err);
+            }
+        }
+    }
+    match fallback_err {
+        Some(err) => WindowEndpointStep::NeedsLegacy(err),
+        None => WindowEndpointStep::RetryNext(String::from("no endpoint succeeded")),
+    }
+}
+
+fn try_window_query_on_stream(
+    stream: &mut BarodStream,
+    nonce: u64,
+    query: HistoryQuery,
+    from_ms: Option<u64>,
+    to_ms: Option<u64>,
+    max_frames: Option<usize>,
+    deadline: Instant,
+) -> PipelinedRpcAttempt<WindowedBackfillBatch> {
+    let req = ClientRequest::RequestHistory {
+        protocol_version: PROTOCOL_VERSION,
+        query,
+    };
+    let (first_msg, _) = match send_pipelined_probe_and_read_first(stream, nonce, &req, deadline) {
+        PipelinedRpcAttempt::Ok(pair) => pair,
+        PipelinedRpcAttempt::FallbackNeeded(err) => {
+            return PipelinedRpcAttempt::FallbackNeeded(err);
+        }
+        PipelinedRpcAttempt::Failed(err) => return PipelinedRpcAttempt::Failed(err),
+        PipelinedRpcAttempt::Terminal(err) => return PipelinedRpcAttempt::Terminal(err),
+    };
+    match first_msg {
+        ServerMessage::Hello {
+            protocol_version,
+            history_capacity,
+            tick_ms,
+            ..
+        } => {
+            if protocol_version != PROTOCOL_VERSION {
+                return PipelinedRpcAttempt::Failed(CollectError::Parse(format!(
+                    "protocol version {protocol_version} != {PROTOCOL_VERSION}"
+                )));
+            }
+            match read_backfill_frames_with_deadline(stream, Some(deadline), max_frames) {
+                Ok((frames, session_meta)) => {
+                    if frames.iter().any(|snap| {
+                        from_ms.is_some_and(|f| snap.timestamp_ms < f)
+                            || to_ms.is_some_and(|t| snap.timestamp_ms > t)
+                    }) {
+                        return PipelinedRpcAttempt::Failed(CollectError::Parse(String::from(
+                            "history window returned sample outside requested bounds",
+                        )));
+                    }
+                    PipelinedRpcAttempt::Ok(WindowedBackfillBatch {
+                        frames,
+                        history_capacity,
+                        tick_ms,
+                        session_meta,
+                    })
+                }
+                Err(err) => err.into_pipelined_attempt(),
+            }
+        }
+        ServerMessage::History(HistoryReply::Rejected(rej)) => PipelinedRpcAttempt::Failed(
+            CollectError::Parse(format!("history window rejected: {rej:?}")),
+        ),
+        _ => {
+            PipelinedRpcAttempt::Failed(CollectError::Parse(String::from("expected server hello")))
+        }
+    }
 }
 
 /// Retained backfill snapshots paired with the daemon's advertised capacity and cadence.
@@ -5434,10 +5581,28 @@ fn collect_until_retry(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubscribeMode {
+    SessionCompressed,
+    Session,
+    Legacy,
+}
+
+impl SubscribeMode {
+    const fn next_fallback(self) -> Option<Self> {
+        match self {
+            Self::SessionCompressed => Some(Self::Session),
+            Self::Session => Some(Self::Legacy),
+            Self::Legacy => None,
+        }
+    }
+}
+
 enum StreamOutcome {
     ChannelClosed,
     Suspended,
-    LegacySubscribeFallback {
+    SubscribeFallback {
+        next_mode: SubscribeMode,
         confirmed: bool,
     },
     Upgraded {
@@ -5721,7 +5886,7 @@ struct WorkerLoopState {
     supervisor_config: SupervisorConfig,
     supervisor: ConnectionSupervisorState,
     continuity: SessionContinuityState,
-    confirmed_legacy_endpoints: HashMap<usize, Instant>,
+    confirmed_subscribe_modes: HashMap<usize, (SubscribeMode, Instant)>,
     backoff_ms: u64,
     ever_connected: bool,
     collector: Option<NativeCollector>,
@@ -5736,7 +5901,7 @@ struct StreamAttempt<'a> {
     stream: BarodStream,
     transport: &'a str,
     t0: Instant,
-    force_legacy_once: bool,
+    force_mode_once: Option<SubscribeMode>,
 }
 
 impl WorkerLoopState {
@@ -5757,7 +5922,7 @@ impl WorkerLoopState {
             supervisor_config,
             supervisor,
             continuity: SessionContinuityState::default(),
-            confirmed_legacy_endpoints: HashMap::new(),
+            confirmed_subscribe_modes: HashMap::new(),
             backoff_ms: 500,
             ever_connected: false,
             collector: None,
@@ -5767,14 +5932,14 @@ impl WorkerLoopState {
         }
     }
 
-    fn is_confirmed_legacy(&mut self, idx: usize) -> bool {
-        if let Some(&marked_at) = self.confirmed_legacy_endpoints.get(&idx) {
+    fn subscribe_mode_for(&mut self, idx: usize) -> SubscribeMode {
+        if let Some(&(mode, marked_at)) = self.confirmed_subscribe_modes.get(&idx) {
             if marked_at.elapsed() < LEGACY_SUBSCRIBE_RECHECK_INTERVAL {
-                return true;
+                return mode;
             }
-            let _ = self.confirmed_legacy_endpoints.remove(&idx);
+            let _ = self.confirmed_subscribe_modes.remove(&idx);
         }
-        false
+        SubscribeMode::SessionCompressed
     }
 
     fn wait_while_detached(&mut self, ctx: &StreamCtx<'_>) -> bool {
@@ -5833,7 +5998,7 @@ impl WorkerLoopState {
             mut stream,
             transport,
             t0,
-            force_legacy_once,
+            force_mode_once,
         } = attempt;
         let route = RouteKind::from_endpoint(ep);
         if let Err(err) = stream.set_read_timeout(Some(ctx.stream_read_timeout)) {
@@ -5842,12 +6007,12 @@ impl WorkerLoopState {
         if let Err(err) = stream.set_write_timeout(Some(RPC_TIMEOUT)) {
             return AttemptControl::TryNext(format!("{}: {err}", ep.transport_name()));
         }
-        let use_legacy_subscribe = force_legacy_once || self.is_confirmed_legacy(idx);
-        match stream_endpoint(
+        let subscribe_mode = force_mode_once.unwrap_or_else(|| self.subscribe_mode_for(idx));
+        let outcome = stream_endpoint(
             ctx,
             idx,
             route,
-            use_legacy_subscribe,
+            subscribe_mode,
             &mut stream,
             transport,
             t0,
@@ -5859,17 +6024,40 @@ impl WorkerLoopState {
             &mut self.backoff_ms,
             &mut self.collector,
             &mut self.observed_epoch,
-        ) {
+        );
+        // Remember uncompressed Session once a peer answers Hello after rejecting only the
+        // compressed request, avoiding a wasted first dial on every reconnect. Leave Legacy
+        // uncached on transient pre-Hello EOF so future reconnects still renegotiate SessionMeta.
+        if subscribe_mode == SubscribeMode::Session
+            && force_mode_once == Some(SubscribeMode::Session)
+            && matches!(
+                outcome,
+                StreamOutcome::Suspended | StreamOutcome::Disconnected(_)
+            )
+        {
+            let _ = self
+                .confirmed_subscribe_modes
+                .insert(idx, (SubscribeMode::Session, Instant::now()));
+        }
+        match outcome {
             StreamOutcome::ChannelClosed => AttemptControl::ExitWorker,
             StreamOutcome::Suspended => {
                 self.last_working_idx = Some(idx);
                 AttemptControl::RestartCycle
             }
-            StreamOutcome::LegacySubscribeFallback { confirmed } => {
+            StreamOutcome::SubscribeFallback {
+                next_mode,
+                confirmed,
+            } => {
                 if confirmed {
-                    let _ = self.confirmed_legacy_endpoints.insert(idx, Instant::now());
+                    let _ = self
+                        .confirmed_subscribe_modes
+                        .insert(idx, (next_mode, Instant::now()));
                 }
-                AttemptControl::RetryLegacySameEndpoint { confirmed }
+                AttemptControl::RetrySubscribeSameEndpoint {
+                    next_mode,
+                    confirmed,
+                }
             }
             StreamOutcome::Upgraded {
                 endpoint_idx,
@@ -5901,7 +6089,10 @@ impl WorkerLoopState {
 enum AttemptControl {
     ExitWorker,
     RestartCycle,
-    RetryLegacySameEndpoint { confirmed: bool },
+    RetrySubscribeSameEndpoint {
+        next_mode: SubscribeMode,
+        confirmed: bool,
+    },
     TryNext(String),
     Backoff(String),
 }
@@ -5990,7 +6181,7 @@ fn run_remote_worker(
 fn run_worker_cycle(ctx: &StreamCtx<'_>, state: &mut WorkerLoopState) -> Option<String> {
     let mut last_err = String::from("no endpoints configured");
     let mut try_indices = ordered_endpoint_indices(ctx.endpoints, state.last_working_idx);
-    let mut promoted_retry_legacy_idx: Option<usize> = None;
+    let mut promoted_retry_mode: Option<(usize, SubscribeMode)> = None;
 
     if let Some((promoted_idx, stream, transport)) = state.promoted_stream.take() {
         try_indices.retain(|&i| i != promoted_idx);
@@ -6003,13 +6194,16 @@ fn run_worker_cycle(ctx: &StreamCtx<'_>, state: &mut WorkerLoopState) -> Option<
                     stream,
                     transport: &transport,
                     t0: Instant::now(),
-                    force_legacy_once: false,
+                    force_mode_once: None,
                 },
             ) {
                 AttemptControl::ExitWorker | AttemptControl::RestartCycle => return None,
-                AttemptControl::RetryLegacySameEndpoint { confirmed } => {
+                AttemptControl::RetrySubscribeSameEndpoint {
+                    next_mode,
+                    confirmed,
+                } => {
                     if !confirmed {
-                        promoted_retry_legacy_idx = Some(promoted_idx);
+                        promoted_retry_mode = Some((promoted_idx, next_mode));
                     }
                     try_indices.insert(0, promoted_idx);
                 }
@@ -6023,14 +6217,16 @@ fn run_worker_cycle(ctx: &StreamCtx<'_>, state: &mut WorkerLoopState) -> Option<
         let Some(ep) = ctx.endpoints.get(idx) else {
             continue;
         };
-        let mut force_legacy_once = promoted_retry_legacy_idx.take_if(|i| *i == idx).is_some();
+        let mut force_mode_once = promoted_retry_mode
+            .take_if(|(i, _)| *i == idx)
+            .map(|(_, mode)| mode);
         loop {
             if ctx.shutdown.load(Ordering::Acquire) || ctx.signals.is_suspended() {
                 return None;
             }
-            // Consume the single-retry legacy flag BEFORE dialing so a failed connect can never
-            // leak legacy `Subscribe` onto a later healthy reconnect cycle.
-            let attempt_force_legacy = std::mem::take(&mut force_legacy_once);
+            // Consume the single-retry fallback mode BEFORE dialing so a failed connect can never
+            // leak a downgraded request onto a later healthy reconnect cycle.
+            let attempt_force_mode = force_mode_once.take();
             let t0 = Instant::now();
             let route = RouteKind::from_endpoint(ep);
             let connection = match ep {
@@ -6058,13 +6254,16 @@ fn run_worker_cycle(ctx: &StreamCtx<'_>, state: &mut WorkerLoopState) -> Option<
                     stream,
                     transport: &transport,
                     t0,
-                    force_legacy_once: attempt_force_legacy,
+                    force_mode_once: attempt_force_mode,
                 },
             ) {
                 AttemptControl::ExitWorker | AttemptControl::RestartCycle => return None,
-                AttemptControl::RetryLegacySameEndpoint { confirmed } => {
+                AttemptControl::RetrySubscribeSameEndpoint {
+                    next_mode,
+                    confirmed,
+                } => {
                     if !confirmed {
-                        force_legacy_once = true;
+                        force_mode_once = Some(next_mode);
                     }
                 }
                 AttemptControl::TryNext(err) => {
@@ -6127,13 +6326,53 @@ fn reset_supervisor_connected(
     let _ = supervisor.step(SupervisorEvent::Connected { route, now_ms });
 }
 
+fn subscribe_request_for_mode(
+    mode: SubscribeMode,
+    continuity: &SessionContinuityState,
+) -> ClientRequest {
+    match mode {
+        SubscribeMode::Legacy => ClientRequest::Subscribe {
+            protocol_version: PROTOCOL_VERSION,
+            since_ts_ms: continuity.last_seen_ts,
+        },
+        SubscribeMode::Session => ClientRequest::SubscribeSession {
+            protocol_version: PROTOCOL_VERSION,
+            since_ts_ms: continuity.last_seen_ts,
+            expected_instance_id: continuity.last_instance_id,
+        },
+        SubscribeMode::SessionCompressed => ClientRequest::SubscribeSessionCompressed {
+            protocol_version: PROTOCOL_VERSION,
+            since_ts_ms: continuity.last_seen_ts,
+            expected_instance_id: continuity.last_instance_id,
+        },
+    }
+}
+
+fn hello_error_to_outcome(mode: SubscribeMode, err: HelloHandshakeError) -> StreamOutcome {
+    match err {
+        HelloHandshakeError::ExplicitUnsupported | HelloHandshakeError::ClosedBeforeHello => {
+            if let Some(next_mode) = mode.next_fallback() {
+                StreamOutcome::SubscribeFallback {
+                    next_mode,
+                    confirmed: matches!(err, HelloHandshakeError::ExplicitUnsupported),
+                }
+            } else {
+                StreamOutcome::HandshakeFailed(CollectError::Io(String::from(
+                    "peer closed during hello",
+                )))
+            }
+        }
+        HelloHandshakeError::Failed(err) => StreamOutcome::HandshakeFailed(err),
+    }
+}
+
 // REASON(2026-12-23): Streaming handshake coordinates supervisor transitions, session continuity, backfill, and live handover explicitly.
 #[allow(clippy::too_many_arguments)]
 fn stream_endpoint(
     ctx: &StreamCtx<'_>,
     endpoint_idx: usize,
     route: RouteKind,
-    use_legacy_subscribe: bool,
+    subscribe_mode: SubscribeMode,
     stream: &mut BarodStream,
     transport: &str,
     connect_started: Instant,
@@ -6146,18 +6385,7 @@ fn stream_endpoint(
     collector: &mut Option<NativeCollector>,
     observed_epoch: &mut u64,
 ) -> StreamOutcome {
-    let sub_req = if use_legacy_subscribe {
-        ClientRequest::Subscribe {
-            protocol_version: PROTOCOL_VERSION,
-            since_ts_ms: continuity.last_seen_ts,
-        }
-    } else {
-        ClientRequest::SubscribeSessionCompressed {
-            protocol_version: PROTOCOL_VERSION,
-            since_ts_ms: continuity.last_seen_ts,
-            expected_instance_id: continuity.last_instance_id,
-        }
-    };
+    let sub_req = subscribe_request_for_mode(subscribe_mode, continuity);
     if let Err(err) = write_frame(stream, &sub_req) {
         return StreamOutcome::HandshakeFailed(protocol_error_to_collect_error(err));
     }
@@ -6173,18 +6401,7 @@ fn stream_endpoint(
         ctx.handshake_timeout,
     ) {
         Ok(info) => info,
-        Err(HelloHandshakeError::ExplicitUnsupported) if !use_legacy_subscribe => {
-            return StreamOutcome::LegacySubscribeFallback { confirmed: true };
-        }
-        Err(HelloHandshakeError::ClosedBeforeHello) if !use_legacy_subscribe => {
-            return StreamOutcome::LegacySubscribeFallback { confirmed: false };
-        }
-        Err(HelloHandshakeError::ExplicitUnsupported | HelloHandshakeError::ClosedBeforeHello) => {
-            return StreamOutcome::HandshakeFailed(CollectError::Io(String::from(
-                "peer closed during hello",
-            )));
-        }
-        Err(HelloHandshakeError::Failed(err)) => return StreamOutcome::HandshakeFailed(err),
+        Err(err) => return hello_error_to_outcome(subscribe_mode, err),
     };
 
     supervisor.set_sample_interval_ms(tick_ms);
@@ -9017,18 +9234,22 @@ mod tests {
 
         let srv = thread::spawn(move || {
             let rd = Duration::from_secs(1);
-            if let Some(mut s1) = accept_tcp_with_stop(&listener, &stop_srv, Duration::from_secs(2))
-                && let Ok(Some(ClientRequest::Ping { nonce })) =
-                    read_frame_bounded::<_, ClientRequest>(&mut s1, rd, Some(&stop_srv))
-            {
-                let _ = write_frame(
-                    &mut s1,
-                    &ServerMessage::Pong {
-                        nonce,
-                        server_ts_ms: 1,
-                    },
-                );
-                let _ = read_frame_bounded::<_, ClientRequest>(&mut s1, rd, Some(&stop_srv));
+            // Reject both WindowCompressed and Window before serving legacy RequestBackfill.
+            for _ in 0..2 {
+                if let Some(mut s) =
+                    accept_tcp_with_stop(&listener, &stop_srv, Duration::from_secs(2))
+                    && let Ok(Some(ClientRequest::Ping { nonce })) =
+                        read_frame_bounded::<_, ClientRequest>(&mut s, rd, Some(&stop_srv))
+                {
+                    let _ = write_frame(
+                        &mut s,
+                        &ServerMessage::Pong {
+                            nonce,
+                            server_ts_ms: 1,
+                        },
+                    );
+                    let _ = read_frame_bounded::<_, ClientRequest>(&mut s, rd, Some(&stop_srv));
+                }
             }
             if let Some(mut s2) = accept_tcp_with_stop(&listener, &stop_srv, Duration::from_secs(2))
                 && let Ok(Some(ClientRequest::RequestBackfill { .. })) =
@@ -9548,19 +9769,22 @@ mod tests {
         let frames = SimCollector::with_scenario(7, SimScenario::MlDataloader).preseed_history(6);
         let srv = thread::spawn(move || {
             let rd = Duration::from_secs(2);
-            if let Some(mut s1) = accept_tcp_with_stop(&listener, &stop_srv, rd)
-                && let Ok(Some(ClientRequest::Ping { nonce })) =
-                    read_frame_bounded::<_, ClientRequest>(&mut s1, rd, Some(&stop_srv))
-            {
-                let _ = write_frame(
-                    &mut s1,
-                    &ServerMessage::Pong {
-                        nonce,
-                        server_ts_ms: 1,
-                    },
-                );
-                let _ = read_frame_bounded::<_, ClientRequest>(&mut s1, rd, Some(&stop_srv));
-                drop(s1);
+            // Reject both WindowCompressed and Window before serving legacy RequestBackfill.
+            for _ in 0..2 {
+                if let Some(mut s) = accept_tcp_with_stop(&listener, &stop_srv, rd)
+                    && let Ok(Some(ClientRequest::Ping { nonce })) =
+                        read_frame_bounded::<_, ClientRequest>(&mut s, rd, Some(&stop_srv))
+                {
+                    let _ = write_frame(
+                        &mut s,
+                        &ServerMessage::Pong {
+                            nonce,
+                            server_ts_ms: 1,
+                        },
+                    );
+                    let _ = read_frame_bounded::<_, ClientRequest>(&mut s, rd, Some(&stop_srv));
+                    drop(s);
+                }
             }
             if let Some(mut s2) = accept_tcp_with_stop(&listener, &stop_srv, rd)
                 && let Ok(Some(ClientRequest::RequestBackfill { .. })) =

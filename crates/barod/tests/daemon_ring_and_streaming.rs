@@ -1848,9 +1848,10 @@ fn transient_pre_hello_eof_renegotiates_subscribe_session_and_session_meta() {
         spawn_tcp_dense_daemon(71, SimScenario::MlDataloader, "eof-box", 8, 0, 5)
             .expect("spawn server");
 
-    // Proxy drops connection #1 before Hello (transient EOF), forwards connection #2 (one-shot
-    // legacy fallback), then after we drop #2 forwards connection #3 with SubscribeSession intact.
-    let proxy = SwitchableTcpProxy::start_with_initial_drops(srv_addr, 1).expect("start proxy");
+    // Proxy drops connections #1 (SubscribeSessionCompressed) and #2 (SubscribeSession) before
+    // Hello (transient EOF), forwards #3 (one-shot legacy fallback), then after we drop #3
+    // forwards #4 with SubscribeSessionCompressed intact.
+    let proxy = SwitchableTcpProxy::start_with_initial_drops(srv_addr, 2).expect("start proxy");
 
     let manager = MultiHostManager::start_with_config(
         vec![PeerSpec::Remote {
@@ -1864,7 +1865,7 @@ fn transient_pre_hello_eof_renegotiates_subscribe_session_and_session_meta() {
         },
     );
 
-    // Wait for one-shot legacy fallback connection #2 to deliver ticks.
+    // Wait for one-shot legacy fallback connection #3 to deliver ticks.
     let mut got_tick = false;
     let d1 = Instant::now() + Duration::from_secs(5);
     while !got_tick && Instant::now() < d1 {
@@ -1878,7 +1879,7 @@ fn transient_pre_hello_eof_renegotiates_subscribe_session_and_session_meta() {
     assert!(got_tick, "fallback connection did not stream ticks");
     assert!(manager.peer_session_info(0).is_none());
 
-    // Drop connection #2 so the worker reconnects on #3 and renegotiates SubscribeSession.
+    // Drop connection #3 so the worker reconnects on #4 and renegotiates SessionMeta.
     proxy.retarget(srv_addr);
 
     let d2 = Instant::now() + Duration::from_secs(6);
@@ -1891,7 +1892,7 @@ fn transient_pre_hello_eof_renegotiates_subscribe_session_and_session_meta() {
         .expect("reconnect after transient pre-Hello EOF must restore SessionMeta");
     assert_eq!(info.instance_id, server.instance_id());
     assert!(info.persistent_daemon);
-    assert!(proxy.accepted_count() >= 3);
+    assert!(proxy.accepted_count() >= 4);
 
     drop(manager);
     drop(proxy);
@@ -2363,4 +2364,261 @@ fn compressed_subscribe_and_window_shrink_wire_bytes_while_legacy_stays_uncompre
 
     server.shutdown();
     let _ = accept_h.join();
+}
+
+struct Alpha11CompatServer {
+    addr: SocketAddr,
+    sub_comp_hits: Arc<AtomicUsize>,
+    sub_plain_hits: Arc<AtomicUsize>,
+    drop_sub: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    handle: JoinHandle<()>,
+}
+
+fn write_alpha11_compacted_reply(
+    stream: &mut std::net::TcpStream,
+    host_id: &HostId,
+    snap: &SystemSnapshot,
+    instance_id: u64,
+    omitted_procs: u32,
+) {
+    use baro_core::protocol::{BackfillContinuity, DaemonSessionMeta};
+    let _ = write_frame(
+        stream,
+        &ServerMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            host_id: host_id.clone(),
+            history_len: 1,
+            history_capacity: 8,
+            tick_ms: 50,
+        },
+    );
+    let _ = write_frame(
+        stream,
+        &ServerMessage::SessionMeta(DaemonSessionMeta {
+            host_id: host_id.clone(),
+            instance_id,
+            persistent_daemon: true,
+            oldest_ts_ms: Some(snap.timestamp_ms),
+            latest_ts_ms: Some(snap.timestamp_ms),
+            last_evicted_ts_ms: None,
+            backfill_continuity: BackfillContinuity::Contiguous,
+        }),
+    );
+    let _ = write_frame(
+        stream,
+        &ServerMessage::Backfill {
+            frames: vec![StreamFrame::CompactedFull {
+                snapshot: Box::new(snap.clone()),
+                compacted_omitted_procs: omitted_procs,
+            }],
+            done: true,
+        },
+    );
+}
+
+struct Alpha11State {
+    host_id: HostId,
+    snap: SystemSnapshot,
+    instance_id: u64,
+    omitted_procs: u32,
+    sc: Arc<AtomicUsize>,
+    sp: Arc<AtomicUsize>,
+    ds: Arc<AtomicBool>,
+    st: Arc<AtomicBool>,
+}
+
+fn handle_alpha11_conn(mut stream: std::net::TcpStream, state: &Alpha11State) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    while !state.st.load(Ordering::Acquire) {
+        let Ok(Some(req)) =
+            read_frame_bounded::<_, ClientRequest>(&mut stream, Duration::from_secs(2), None)
+        else {
+            break;
+        };
+        match req {
+            ClientRequest::Ping { nonce } => {
+                let _ = write_frame(
+                    &mut stream,
+                    &ServerMessage::Pong {
+                        nonce,
+                        server_ts_ms: state.snap.timestamp_ms,
+                    },
+                );
+            }
+            // Simulate v0.1.0-alpha.10/alpha.11 closing before Hello on unknown tags.
+            ClientRequest::SubscribeSessionCompressed { .. } => {
+                let _ = state.sc.fetch_add(1, Ordering::AcqRel);
+                break;
+            }
+            ClientRequest::SubscribeSession { .. } => {
+                let hit = state.sp.fetch_add(1, Ordering::AcqRel);
+                let mut aged = state.snap.clone();
+                aged.host.id = state.host_id.clone();
+                write_alpha11_compacted_reply(
+                    &mut stream,
+                    &state.host_id,
+                    &aged,
+                    state.instance_id,
+                    state.omitted_procs,
+                );
+                if hit == 0 {
+                    while !state.ds.load(Ordering::Acquire) && !state.st.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                } else {
+                    aged.timestamp_ms = aged.timestamp_ms.saturating_add(50);
+                    let _ = write_frame(
+                        &mut stream,
+                        &ServerMessage::Tick(StreamFrame::CompactedFull {
+                            snapshot: Box::new(aged),
+                            compacted_omitted_procs: state.omitted_procs,
+                        }),
+                    );
+                    while !state.st.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                break;
+            }
+            ClientRequest::RequestHistory {
+                query: HistoryQuery::Window { .. },
+                ..
+            } => {
+                let mut aged = state.snap.clone();
+                aged.host.id = state.host_id.clone();
+                write_alpha11_compacted_reply(
+                    &mut stream,
+                    &state.host_id,
+                    &aged,
+                    state.instance_id,
+                    state.omitted_procs,
+                );
+                break;
+            }
+            _ => break,
+        }
+    }
+}
+
+fn spawn_alpha11_compat_server(
+    snap: SystemSnapshot,
+    instance_id: u64,
+    omitted_procs: u32,
+) -> Result<Alpha11CompatServer, Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let addr = listener.local_addr()?;
+    let host_id = HostId::new("alpha11-box")?;
+    let sub_comp_hits = Arc::new(AtomicUsize::new(0));
+    let sub_plain_hits = Arc::new(AtomicUsize::new(0));
+    let drop_sub = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+    let state = Alpha11State {
+        host_id,
+        snap,
+        instance_id,
+        omitted_procs,
+        sc: Arc::clone(&sub_comp_hits),
+        sp: Arc::clone(&sub_plain_hits),
+        ds: Arc::clone(&drop_sub),
+        st: Arc::clone(&stop),
+    };
+
+    let handle = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !state.st.load(Ordering::Acquire) && Instant::now() < deadline {
+            let Ok((stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            handle_alpha11_conn(stream, &state);
+        }
+    });
+    Ok(Alpha11CompatServer {
+        addr,
+        sub_comp_hits,
+        sub_plain_hits,
+        drop_sub,
+        stop,
+        handle,
+    })
+}
+
+#[test]
+fn released_daemon_rejecting_compressed_tags_preserves_session_meta_and_compaction() {
+    let mut sim = SimCollector::new(29);
+    let snap = sim.preseed_history(1).remove(0);
+    let Alpha11CompatServer {
+        addr,
+        sub_comp_hits,
+        sub_plain_hits,
+        drop_sub,
+        stop,
+        handle: srv_h,
+    } = spawn_alpha11_compat_server(snap, 999, 17).expect("spawn alpha11 mock");
+
+    // 1. WindowCompressed -> Window step-down preserves SessionMeta and compacted_omitted_procs.
+    let win = fetch_backfill_window(&[tcp_ep(addr)], None, None, None).expect("window fallback");
+    let win_meta = win.session_meta.expect("window must keep SessionMeta");
+    assert_eq!(win_meta.instance_id, 999);
+    assert!(win_meta.persistent_daemon);
+    assert_eq!(win.frames.len(), 1);
+    assert_eq!(
+        win.frames.first().expect("frame").compacted_omitted_procs,
+        17
+    );
+
+    // 2. SubscribeSessionCompressed -> SubscribeSession preserves SessionMeta & compacted_omitted_procs
+    // and caches Session so the subsequent reconnect skips the wasted compressed dial.
+    let manager = MultiHostManager::start_with_config(
+        vec![PeerSpec::Remote {
+            label: HostId::new("alpha11-box").expect("id"),
+            endpoints: vec![tcp_ep(addr)],
+        }],
+        ManagerConfig {
+            handshake_timeout: Duration::from_secs(2),
+            stream_read_timeout: Duration::from_millis(100),
+            ..ManagerConfig::default()
+        },
+    );
+
+    let mut saw_omitted = None;
+    let d1 = Instant::now() + Duration::from_secs(5);
+    while (manager.peer_session_info(0).is_none() || saw_omitted.is_none()) && Instant::now() < d1 {
+        for upd in manager.drain_updates() {
+            if let PeerUpdate::Backfill { frames, .. } = upd
+                && let Some(first) = frames.first()
+            {
+                saw_omitted = Some(first.compacted_omitted_procs);
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let info = manager
+        .peer_session_info(0)
+        .expect("SubscribeSession fallback must preserve SessionMeta");
+    assert_eq!(info.instance_id, 999);
+    assert_eq!(saw_omitted, Some(17));
+    assert_eq!(sub_comp_hits.load(Ordering::Acquire), 1);
+    assert_eq!(sub_plain_hits.load(Ordering::Acquire), 1);
+
+    // Trigger reconnect #2 and verify SubscribeSession is dialed directly (no second compressed hit).
+    drop_sub.store(true, Ordering::Release);
+    let d2 = Instant::now() + Duration::from_secs(5);
+    while sub_plain_hits.load(Ordering::Acquire) < 2 && Instant::now() < d2 {
+        let _ = manager.drain_updates();
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(sub_plain_hits.load(Ordering::Acquire), 2);
+    assert_eq!(
+        sub_comp_hits.load(Ordering::Acquire),
+        1,
+        "reconnect must reuse cached SubscribeSession mode without re-probing compressed tag"
+    );
+
+    drop(manager);
+    stop.store(true, Ordering::Release);
+    let _ = srv_h.join();
 }

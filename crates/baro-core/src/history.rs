@@ -308,8 +308,20 @@ impl ProcessMetaInterner {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct RetentionKey {
+    pid: Pid,
+    ppid: u32,
+    session_id: u32,
+    cpu_pct: NonNegF32,
+    rss: Bytes,
+    vram: Bytes,
+    io_bytes_per_sec: u64,
+}
+
 #[derive(Debug, Default)]
 struct CompactScratch {
+    keys: Vec<RetentionKey>,
     by_pid: HashMap<u32, usize>,
     by_cpu: Vec<usize>,
     scratch: Vec<usize>,
@@ -861,12 +873,23 @@ impl HistoryStore {
         if orig_len <= max_aged_procs {
             return false;
         }
-        let dropped = select_kept_indices_compact(
-            &frame.rows,
-            &self.proc_meta,
-            max_aged_procs,
-            &mut self.compact_scratch,
-        );
+        self.compact_scratch.keys.clear();
+        self.compact_scratch.keys.reserve(orig_len);
+        for row in &frame.rows {
+            let Some(meta) = self.proc_meta.get(row.meta_id) else {
+                return false;
+            };
+            self.compact_scratch.keys.push(RetentionKey {
+                pid: meta.pid,
+                ppid: meta.ppid,
+                session_id: meta.session_tag_id,
+                cpu_pct: NonNegF32::new(f32::from_bits(row.cpu_pct_bits)),
+                rss: Bytes(row.rss_bytes),
+                vram: Bytes(row.vram_bytes),
+                io_bytes_per_sec: row.io_bytes_per_sec,
+            });
+        }
+        let dropped = select_kept_indices(max_aged_procs, &mut self.compact_scratch);
         if dropped == 0 {
             return false;
         }
@@ -1172,163 +1195,42 @@ impl HistoryStore {
     }
 }
 
-struct CompactProcKey<'a> {
-    pid: Pid,
-    ppid: u32,
-    session_tag: Option<&'a str>,
-    cpu_pct: NonNegF32,
-    rss: Bytes,
-    vram: Bytes,
-    io_bytes_per_sec: u64,
-}
-
-fn mark_critical_compact_rows(
-    rows: &[CompactProcessRow],
-    proc_meta: &ProcessMetaInterner,
-    sc: &mut CompactScratch,
-) -> usize {
-    let mut kept_count = 0_usize;
-    let mut has_4g_vram = false;
-    let mut has_2g_vram = false;
-    for &idx in &sc.by_cpu {
-        let Some(row) = rows.get(idx) else {
-            continue;
-        };
-        let Some(meta) = proc_meta.get(row.meta_id) else {
-            continue;
-        };
-        let mut need = false;
-        if !has_4g_vram && row.vram_bytes >= FOUR_GIB_BYTES {
-            has_4g_vram = true;
-            has_2g_vram = true;
-            need = true;
-        } else if !has_2g_vram && row.vram_bytes >= TWO_GIB_BYTES {
-            has_2g_vram = true;
-            need = true;
-        }
-        if sc.sessions.len() < 2
-            && meta.session_tag_id != NONE_STR_ID
-            && sc.sessions.insert(meta.session_tag_id)
-        {
-            need = true;
-        }
-        if need
-            && let Some(slot) = sc.keep.get_mut(idx)
-            && !*slot
-        {
-            *slot = true;
-            kept_count = kept_count.saturating_add(1);
-        }
-        if has_4g_vram && has_2g_vram && sc.sessions.len() >= 2 {
-            break;
-        }
+fn select_kept_indices(max_procs: usize, sc: &mut CompactScratch) -> usize {
+    let orig_len = sc.keys.len();
+    if orig_len <= max_procs {
+        sc.keep.clear();
+        sc.keep.resize(orig_len, true);
+        return 0;
     }
-    kept_count
-}
 
-fn retain_compact_ancestors(
-    rows: &[CompactProcessRow],
-    proc_meta: &ProcessMetaInterner,
-    sc: &mut CompactScratch,
-) {
-    for (idx, &flag) in sc.keep.iter().enumerate() {
-        if flag {
-            sc.seeds.push(idx);
-        }
-    }
-    for &start_idx in &sc.seeds {
-        let mut cur_idx = start_idx;
-        let mut hops = 0_usize;
-        while hops < 32 {
-            let Some(cur) = rows.get(cur_idx).and_then(|r| proc_meta.get(r.meta_id)) else {
-                break;
-            };
-            if cur.ppid <= 1 || cur.ppid == cur.pid.get() {
-                break;
-            }
-            let Some(&parent_idx) = sc.by_pid.get(&cur.ppid) else {
-                break;
-            };
-            if let Some(slot) = sc.keep.get_mut(parent_idx) {
-                if *slot {
-                    break;
-                }
-                *slot = true;
-            }
-            cur_idx = parent_idx;
-            hops = hops.saturating_add(1);
-        }
-    }
-}
-
-fn cmp_compact_row_cpu(
-    a: &CompactProcessRow,
-    ma: ProcessMetaKey,
-    b: &CompactProcessRow,
-    mb: ProcessMetaKey,
-) -> std::cmp::Ordering {
-    NonNegF32::new(f32::from_bits(b.cpu_pct_bits))
-        .cmp(&NonNegF32::new(f32::from_bits(a.cpu_pct_bits)))
-        .then_with(|| b.rss_bytes.cmp(&a.rss_bytes))
-        .then_with(|| b.io_bytes_per_sec.cmp(&a.io_bytes_per_sec))
-        .then_with(|| b.vram_bytes.cmp(&a.vram_bytes))
-        .then_with(|| ma.pid.cmp(&mb.pid))
-}
-
-fn select_kept_indices_compact(
-    rows: &[CompactProcessRow],
-    proc_meta: &ProcessMetaInterner,
-    max_procs: usize,
-    sc: &mut CompactScratch,
-) -> usize {
-    let orig_len = rows.len();
     sc.keep.clear();
     sc.keep.resize(orig_len, false);
     sc.by_pid.clear();
-    sc.by_pid.reserve(orig_len.saturating_sub(sc.by_pid.len()));
+    sc.by_pid.reserve(orig_len);
     sc.by_cpu.clear();
-    sc.by_cpu.reserve(orig_len.saturating_sub(sc.by_cpu.len()));
+    sc.by_cpu.reserve(orig_len);
     sc.scratch.clear();
-    sc.scratch
-        .reserve(orig_len.saturating_sub(sc.scratch.len()));
+    sc.scratch.reserve(orig_len);
     sc.sessions.clear();
     sc.seeds.clear();
 
-    let meta_of = |idx: usize| -> Option<(&CompactProcessRow, ProcessMetaKey)> {
-        let row = rows.get(idx)?;
-        let meta = proc_meta.get(row.meta_id)?;
-        Some((row, meta))
-    };
-
-    for idx in 0..orig_len {
-        let Some((_, meta)) = meta_of(idx) else {
-            return 0;
-        };
-        let _ = sc.by_pid.insert(meta.pid.get(), idx);
+    for (idx, key) in sc.keys.iter().enumerate() {
+        let _ = sc.by_pid.insert(key.pid.get(), idx);
         sc.by_cpu.push(idx);
         sc.scratch.push(idx);
     }
 
-    sc.by_cpu.sort_by(|a, b| {
-        let (Some((ra, ma)), Some((rb, mb))) = (meta_of(*a), meta_of(*b)) else {
-            return std::cmp::Ordering::Equal;
-        };
-        cmp_compact_row_cpu(ra, ma, rb, mb)
-    });
+    let keys = &sc.keys;
+    sc.by_cpu.sort_by(|&a, &b| compare_proc_by_cpu(keys, a, b));
 
-    let mut kept_count = mark_critical_compact_rows(rows, proc_meta, sc);
+    let mut kept_count =
+        mark_lens_critical_processes(keys, &sc.by_cpu, &mut sc.keep, &mut sc.sessions);
+
+    // Reserve dedicated multi-domain culprit quotas so 0%-CPU memory leaks, heavy disk I/O,
+    // and high-VRAM workloads are never evicted by CPU-active peers during aged compaction.
     let domain_quota = (max_procs / 4).max(1);
-    let cpu_of = |r: &CompactProcessRow| NonNegF32::new(f32::from_bits(r.cpu_pct_bits));
 
-    sc.scratch.sort_by(|a, b| {
-        let (Some((ra, ma)), Some((rb, mb))) = (meta_of(*a), meta_of(*b)) else {
-            return std::cmp::Ordering::Equal;
-        };
-        rb.rss_bytes
-            .cmp(&ra.rss_bytes)
-            .then_with(|| cpu_of(rb).cmp(&cpu_of(ra)))
-            .then_with(|| ma.pid.cmp(&mb.pid))
-    });
+    sc.scratch.sort_by(|&a, &b| compare_proc_by_rss(keys, a, b));
     kept_count = mark_top_candidates(
         &sc.scratch,
         domain_quota,
@@ -1338,42 +1240,25 @@ fn select_kept_indices_compact(
         |_| true,
     );
 
-    sc.scratch.sort_by(|a, b| {
-        let (Some((ra, ma)), Some((rb, mb))) = (meta_of(*a), meta_of(*b)) else {
-            return std::cmp::Ordering::Equal;
-        };
-        rb.io_bytes_per_sec
-            .cmp(&ra.io_bytes_per_sec)
-            .then_with(|| cpu_of(rb).cmp(&cpu_of(ra)))
-            .then_with(|| rb.rss_bytes.cmp(&ra.rss_bytes))
-            .then_with(|| ma.pid.cmp(&mb.pid))
-    });
+    sc.scratch.sort_by(|&a, &b| compare_proc_by_io(keys, a, b));
     kept_count = mark_top_candidates(
         &sc.scratch,
         domain_quota,
         max_procs,
         kept_count,
         &mut sc.keep,
-        |idx| rows.get(idx).is_some_and(|r| r.io_bytes_per_sec > 0),
+        |idx| keys.get(idx).is_some_and(|p| p.io_bytes_per_sec > 0),
     );
 
-    sc.scratch.sort_by(|a, b| {
-        let (Some((ra, ma)), Some((rb, mb))) = (meta_of(*a), meta_of(*b)) else {
-            return std::cmp::Ordering::Equal;
-        };
-        rb.vram_bytes
-            .cmp(&ra.vram_bytes)
-            .then_with(|| cpu_of(rb).cmp(&cpu_of(ra)))
-            .then_with(|| rb.rss_bytes.cmp(&ra.rss_bytes))
-            .then_with(|| ma.pid.cmp(&mb.pid))
-    });
+    sc.scratch
+        .sort_by(|&a, &b| compare_proc_by_vram(keys, a, b));
     kept_count = mark_top_candidates(
         &sc.scratch,
         domain_quota,
         max_procs,
         kept_count,
         &mut sc.keep,
-        |idx| rows.get(idx).is_some_and(|r| r.vram_bytes > 0),
+        |idx| keys.get(idx).is_some_and(|p| p.vram.as_u64() > 0),
     );
 
     let _ = mark_top_candidates(
@@ -1385,73 +1270,10 @@ fn select_kept_indices_compact(
         |_| true,
     );
 
-    retain_compact_ancestors(rows, proc_meta, sc);
+    retain_ancestor_chains(keys, &sc.by_pid, &mut sc.keep, &mut sc.seeds);
+
     let retained = sc.keep.iter().filter(|&&selected| selected).count();
     orig_len.saturating_sub(retained)
-}
-
-fn select_kept_indices(procs: &[CompactProcKey<'_>], max_procs: usize) -> (Vec<bool>, usize) {
-    let orig_len = procs.len();
-    if orig_len <= max_procs {
-        return (vec![true; orig_len], 0);
-    }
-
-    let by_pid: HashMap<u32, usize> = procs
-        .iter()
-        .enumerate()
-        .map(|(idx, p)| (p.pid.get(), idx))
-        .collect();
-
-    let mut by_cpu: Vec<usize> = (0..orig_len).collect();
-    by_cpu.sort_by(|&a, &b| compare_proc_by_cpu(procs, a, b));
-
-    let mut keep = vec![false; orig_len];
-    let mut kept_count = mark_lens_critical_processes(procs, &by_cpu, &mut keep);
-
-    // Reserve dedicated multi-domain culprit quotas so 0%-CPU memory leaks, heavy disk I/O,
-    // and high-VRAM workloads are never evicted by CPU-active peers during aged compaction.
-    let domain_quota = (max_procs / 4).max(1);
-    let mut scratch: Vec<usize> = (0..orig_len).collect();
-
-    scratch.sort_by(|&a, &b| compare_proc_by_rss(procs, a, b));
-    kept_count = mark_top_candidates(
-        &scratch,
-        domain_quota,
-        max_procs,
-        kept_count,
-        &mut keep,
-        |_| true,
-    );
-
-    scratch.sort_by(|&a, &b| compare_proc_by_io(procs, a, b));
-    kept_count = mark_top_candidates(
-        &scratch,
-        domain_quota,
-        max_procs,
-        kept_count,
-        &mut keep,
-        |idx| procs.get(idx).is_some_and(|p| p.io_bytes_per_sec > 0),
-    );
-
-    scratch.sort_by(|&a, &b| compare_proc_by_vram(procs, a, b));
-    kept_count = mark_top_candidates(
-        &scratch,
-        domain_quota,
-        max_procs,
-        kept_count,
-        &mut keep,
-        |idx| procs.get(idx).is_some_and(|p| p.vram.as_u64() > 0),
-    );
-
-    let _ = mark_top_candidates(&by_cpu, max_procs, max_procs, kept_count, &mut keep, |_| {
-        true
-    });
-
-    retain_ancestor_chains(procs, &by_pid, &mut keep);
-
-    let retained = keep.iter().filter(|&&selected| selected).count();
-    let dropped = orig_len.saturating_sub(retained);
-    (keep, dropped)
 }
 
 /// Compacts `snapshot.processes` to at most `max_procs` multi-domain pressure culprits
@@ -1463,20 +1285,39 @@ pub fn compact_snapshot_processes(snapshot: &mut SystemSnapshot, max_procs: usiz
         return;
     }
 
-    let keys: Vec<CompactProcKey<'_>> = snapshot
-        .processes
-        .iter()
-        .map(|p| CompactProcKey {
+    let mut session_ids: HashMap<&str, u32> = HashMap::new();
+    let mut next_session_id = 0_u32;
+    let mut sc = CompactScratch {
+        keys: Vec::with_capacity(orig_len),
+        ..CompactScratch::default()
+    };
+    for p in &snapshot.processes {
+        let session_id = match p.session_tag.as_deref() {
+            Some(tag) => {
+                if let Some(&id) = session_ids.get(tag) {
+                    id
+                } else {
+                    let id = next_session_id;
+                    if next_session_id < NONE_STR_ID - 1 {
+                        next_session_id += 1;
+                    }
+                    let _ = session_ids.insert(tag, id);
+                    id
+                }
+            }
+            None => NONE_STR_ID,
+        };
+        sc.keys.push(RetentionKey {
             pid: p.pid,
             ppid: p.ppid,
-            session_tag: p.session_tag.as_deref(),
+            session_id,
             cpu_pct: p.cpu_pct,
             rss: p.rss,
             vram: p.vram,
             io_bytes_per_sec: p.io_bytes_per_sec,
-        })
-        .collect();
-    let (keep, dropped) = select_kept_indices(&keys, max_procs);
+        });
+    }
+    let dropped = select_kept_indices(max_procs, &mut sc);
     if dropped == 0 {
         return;
     }
@@ -1484,7 +1325,7 @@ pub fn compact_snapshot_processes(snapshot: &mut SystemSnapshot, max_procs: usiz
 
     // On glibc, shrinking in place left nearly 40 MiB resident after a 900-frame backfill (#42).
     let mut compact = Vec::with_capacity(retained);
-    for (process, selected) in snapshot.processes.drain(..).zip(keep) {
+    for (process, selected) in snapshot.processes.drain(..).zip(sc.keep) {
         if selected {
             compact.push(process);
         }
@@ -1522,7 +1363,7 @@ fn mark_top_candidates(
     kept_total
 }
 
-fn compare_proc_by_cpu(procs: &[CompactProcKey<'_>], a: usize, b: usize) -> std::cmp::Ordering {
+fn compare_proc_by_cpu(procs: &[RetentionKey], a: usize, b: usize) -> std::cmp::Ordering {
     let (Some(pa), Some(pb)) = (procs.get(a), procs.get(b)) else {
         return std::cmp::Ordering::Equal;
     };
@@ -1534,7 +1375,7 @@ fn compare_proc_by_cpu(procs: &[CompactProcKey<'_>], a: usize, b: usize) -> std:
         .then_with(|| pa.pid.cmp(&pb.pid))
 }
 
-fn compare_proc_by_rss(procs: &[CompactProcKey<'_>], a: usize, b: usize) -> std::cmp::Ordering {
+fn compare_proc_by_rss(procs: &[RetentionKey], a: usize, b: usize) -> std::cmp::Ordering {
     let (Some(pa), Some(pb)) = (procs.get(a), procs.get(b)) else {
         return std::cmp::Ordering::Equal;
     };
@@ -1544,7 +1385,7 @@ fn compare_proc_by_rss(procs: &[CompactProcKey<'_>], a: usize, b: usize) -> std:
         .then_with(|| pa.pid.cmp(&pb.pid))
 }
 
-fn compare_proc_by_io(procs: &[CompactProcKey<'_>], a: usize, b: usize) -> std::cmp::Ordering {
+fn compare_proc_by_io(procs: &[RetentionKey], a: usize, b: usize) -> std::cmp::Ordering {
     let (Some(pa), Some(pb)) = (procs.get(a), procs.get(b)) else {
         return std::cmp::Ordering::Equal;
     };
@@ -1555,7 +1396,7 @@ fn compare_proc_by_io(procs: &[CompactProcKey<'_>], a: usize, b: usize) -> std::
         .then_with(|| pa.pid.cmp(&pb.pid))
 }
 
-fn compare_proc_by_vram(procs: &[CompactProcKey<'_>], a: usize, b: usize) -> std::cmp::Ordering {
+fn compare_proc_by_vram(procs: &[RetentionKey], a: usize, b: usize) -> std::cmp::Ordering {
     let (Some(pa), Some(pb)) = (procs.get(a), procs.get(b)) else {
         return std::cmp::Ordering::Equal;
     };
@@ -1567,14 +1408,14 @@ fn compare_proc_by_vram(procs: &[CompactProcKey<'_>], a: usize, b: usize) -> std
 }
 
 fn mark_lens_critical_processes(
-    procs: &[CompactProcKey<'_>],
+    procs: &[RetentionKey],
     ranked: &[usize],
     keep: &mut [bool],
+    sessions: &mut HashSet<u32>,
 ) -> usize {
     let mut kept = 0_usize;
     let mut has_4g_vram = false;
     let mut has_2g_vram = false;
-    let mut sessions: HashSet<&str> = HashSet::with_capacity(2);
 
     for &idx in ranked {
         let Some(p) = procs.get(idx) else {
@@ -1590,10 +1431,7 @@ fn mark_lens_critical_processes(
             has_2g_vram = true;
             need = true;
         }
-        if sessions.len() < 2
-            && let Some(tag) = p.session_tag
-            && sessions.insert(tag)
-        {
+        if sessions.len() < 2 && p.session_id != NONE_STR_ID && sessions.insert(p.session_id) {
             need = true;
         }
         if need
@@ -1611,16 +1449,17 @@ fn mark_lens_critical_processes(
 }
 
 fn retain_ancestor_chains(
-    procs: &[CompactProcKey<'_>],
+    procs: &[RetentionKey],
     by_pid: &HashMap<u32, usize>,
     keep: &mut [bool],
+    seeds: &mut Vec<usize>,
 ) {
-    let seeds: Vec<usize> = keep
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, &flag)| flag.then_some(idx))
-        .collect();
-    for start_idx in seeds {
+    for (idx, &flag) in keep.iter().enumerate() {
+        if flag {
+            seeds.push(idx);
+        }
+    }
+    for &start_idx in seeds.iter() {
         let mut cur_idx = start_idx;
         let mut hops = 0_usize;
         while hops < 32 {
