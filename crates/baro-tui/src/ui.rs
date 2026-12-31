@@ -1454,15 +1454,35 @@ fn render_anomaly(
     let width = usize::from(area.width);
     let title = truncate(title, width.saturating_sub(3));
     let budget = width.saturating_sub(display_width(&title) + 5);
-    let detail = [
-        detail,
-        detail.split(" · ").next().unwrap_or_default(),
-        detail.split(", ").next().unwrap_or_default(),
-        detail.split(" / ").next().unwrap_or_default(),
-    ]
-    .into_iter()
-    .find(|text| display_width(text) <= budget)
-    .unwrap_or_default();
+    let mut fitted = String::new();
+    if display_width(detail) <= budget {
+        fitted.push_str(detail);
+    } else {
+        for seg in detail.split(" · ") {
+            let next_len = if fitted.is_empty() {
+                display_width(seg)
+            } else {
+                display_width(&fitted) + 3 + display_width(seg)
+            };
+            if next_len > budget {
+                break;
+            }
+            if !fitted.is_empty() {
+                fitted.push_str(" · ");
+            }
+            fitted.push_str(seg);
+        }
+        if fitted.is_empty() {
+            let fallback = [
+                detail.split(", ").next().unwrap_or_default(),
+                detail.split(" / ").next().unwrap_or_default(),
+            ]
+            .into_iter()
+            .find(|text| display_width(text) <= budget)
+            .unwrap_or_default();
+            fitted.push_str(fallback);
+        }
+    }
     let title_style = if state == HealthState::Healthy {
         Style::default().fg(palette.text_secondary)
     } else {
@@ -1471,7 +1491,7 @@ fn render_anomaly(
     let line = Line::from(vec![
         Span::styled(" ● ", Style::default().fg(color)),
         Span::styled(format!("{title}  "), title_style),
-        Span::styled(detail, Style::default().fg(palette.text_secondary)),
+        Span::styled(fitted, Style::default().fg(palette.text_secondary)),
     ]);
     frame.render_widget(Paragraph::new(line), area);
 }

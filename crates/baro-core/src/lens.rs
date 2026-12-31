@@ -60,7 +60,7 @@ impl ExtraWorkloadColumn {
 }
 
 pub(crate) const MEMORY_WARNING: u8 = 65;
-pub(crate) const CPU_PSI_WARNING: u8 = 35;
+pub(crate) const CPU_PSI_WARNING: u8 = 20;
 
 /// Derived lens resolution, health verdict, subsystem states, and diagnostic banner.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -181,11 +181,12 @@ pub fn evaluate(snapshot: &SystemSnapshot, requested: Lens) -> EvaluatedView {
 pub(crate) fn evaluate_profile(snapshot: &SystemSnapshot, profile: &Profile) -> EvaluatedView {
     let subsystems =
         evaluate_with_thresholds(snapshot, profile.memory_warning, profile.cpu_psi_warning);
-    let (anomaly, domain) = detect_anomaly(snapshot, subsystems);
-    let verdict = crate::explain::explain_snapshot(snapshot);
-    let health = anomaly
-        .as_ref()
-        .map_or(HealthState::Healthy, |found| found.state);
+    let (anomaly, domain) = detect_anomaly(snapshot, subsystems, profile.cpu_psi_warning);
+    let verdict = crate::explain::explain_snapshot_with_thresholds(
+        snapshot,
+        f32::from(profile.cpu_psi_warning),
+    );
+    let health = crate::explain::effective_banner_state(anomaly.as_ref(), &verdict);
     let total_power_w = crate::presentation::measured_power(snapshot).map(|(_, watts)| watts);
     EvaluatedView {
         effective_lens: profile.base,
@@ -471,6 +472,7 @@ fn evaluate_with_thresholds(
 fn detect_anomaly(
     snapshot: &SystemSnapshot,
     subsystems: SubsystemStates,
+    cpu_psi_warning: u8,
 ) -> (Option<Anomaly>, PressureDomain) {
     let mut candidates: Vec<(Anomaly, PressureDomain)> = Vec::with_capacity(7);
     push_oom_anomaly(&mut candidates, snapshot);
@@ -549,7 +551,14 @@ fn detect_anomaly(
         ));
     }
 
-    push_subsystem_anomalies(&mut candidates, snapshot, subsystems, io_some, io_full);
+    push_subsystem_anomalies(
+        &mut candidates,
+        snapshot,
+        subsystems,
+        io_some,
+        io_full,
+        cpu_psi_warning,
+    );
 
     // Pick the highest-severity anomaly (`Stalled` beats `Pressured`), keeping list order on ties.
     let mut best: Option<(Anomaly, PressureDomain)> = None;
@@ -607,6 +616,7 @@ fn push_subsystem_anomalies(
     subsystems: SubsystemStates,
     io_some: f32,
     io_full: f32,
+    cpu_psi_warning: u8,
 ) {
     if subsystems.memory != HealthState::Healthy {
         let title = if snapshot
@@ -650,7 +660,7 @@ fn push_subsystem_anomalies(
         let irq_full = snapshot.cpu.irq_psi.map_or(0.0, |p| p.full_avg10.value());
         let title = if irq_full >= 10.0 {
             "Hardware IRQ contention stall"
-        } else if irq_full >= 3.0 && cpu_some < 35.0 && cpu_full < 5.0 {
+        } else if irq_full >= 3.0 && cpu_some < f32::from(cpu_psi_warning) && cpu_full < 5.0 {
             "Hardware IRQ contention"
         } else {
             "CPU run-queue saturation"

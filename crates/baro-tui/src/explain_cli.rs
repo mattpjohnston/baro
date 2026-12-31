@@ -173,7 +173,7 @@ pub fn run_explain(
             .map_err(io::Error::other)
             .and_then(|()| writeln!(out))
     } else if args.one_line {
-        writeln!(out, "{}", report.verdict.one_line)
+        writeln!(out, "{}", report.one_line)
     } else {
         out.write_all(format_explain_report_text(&report).as_bytes())
     };
@@ -216,7 +216,14 @@ fn load_report(
                 "cannot read snapshot from requested host for `baro explain`",
             )
         })?;
-        (snap, ExplainSourceKind::RemoteHost)
+        let source = if !endpoints.is_empty()
+            && endpoints.iter().all(|ep| matches!(ep, Endpoint::Unix(_)))
+        {
+            ExplainSourceKind::LiveDaemon
+        } else {
+            ExplainSourceKind::RemoteHost
+        };
+        (snap, source)
     } else {
         load_local_snapshot()?
     };

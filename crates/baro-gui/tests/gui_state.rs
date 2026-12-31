@@ -2909,7 +2909,7 @@ fn quick_glance_headline_matches_banner_verdict_across_tiers() {
     // 1. Healthy headroom.
     cases.push((base.clone(), "Healthy headroom"));
 
-    // 2. CPU PSI 24% (below lens.rs CPU_PSI_WARNING = 35%).
+    // 2. CPU PSI 24% (at >= 20% unified threshold).
     let mut cpu24 = base.clone();
     cpu24.cpu.psi = Some(PsiMetric::new(Percent::new(24.0), Percent::ZERO));
     cases.push((cpu24, "CPU saturation"));
@@ -2946,5 +2946,16 @@ fn quick_glance_headline_matches_banner_verdict_across_tiers() {
         let model = build_quick_glance_model(&state, false);
         let expected_headline = format!("{} · {}", banner.title, banner.detail);
         assert_eq!(model.headline, expected_headline);
+        assert_eq!(model.active_health, banner.state);
+        let hud = build_hud_readout(&state.active_view());
+        assert_eq!(hud.health, banner.state);
+        if banner.state == HealthState::Healthy {
+            assert!(hud.anomaly.is_none());
+        } else {
+            assert_eq!(
+                hud.anomaly.as_ref().map(|a| (a.state, a.title.as_str())),
+                Some((banner.state, banner.title))
+            );
+        }
     }
 }

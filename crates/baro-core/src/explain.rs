@@ -20,9 +20,9 @@ pub const EXPLAIN_ERROR_SCHEMA_ID: &str = "baro.explain.error.v1";
 /// Maximum sample age in milliseconds still considered fresh for live explanations.
 pub const STALE_SAMPLE_AGE_MS: u64 = 10_000;
 
+pub const DEFAULT_CPU_PSI_SOME_THRESHOLD: f32 = crate::lens::CPU_PSI_WARNING as f32;
 const MEM_PSI_FULL_STALL: f32 = 5.0;
 const IO_PSI_FULL_STALL: f32 = 5.0;
-const CPU_PSI_SOME_SAT: f32 = 20.0;
 const CPU_PSI_FULL_STALL: f32 = 5.0;
 const CGROUP_CPU_THROTTLE_PCT: f32 = 25.0;
 const CGROUP_CPU_ACTIVE_PCT: f32 = 10.0;
@@ -222,6 +222,7 @@ pub struct ExplainReport {
     pub sample_age_ms: u64,
     pub fresh: bool,
     pub health: HealthState,
+    pub one_line: String,
     pub verdict: BottleneckVerdict,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lens_anomaly: Option<Anomaly>,
@@ -236,52 +237,78 @@ pub struct BannerVerdict<'a> {
     pub detail: &'a str,
 }
 
-/// Selects the banner copy for an [`EvaluatedView`], preserving specialized gaming,
-/// cross-subsystem, IRQ, and network anomalies when their severity matches or exceeds
-/// the generic bottleneck verdict.
-#[must_use]
-pub fn banner_verdict(eval: &EvaluatedView) -> BannerVerdict<'_> {
-    if eval.verdict.kind == BottleneckKind::OomKill {
+fn banner_verdict_from_parts<'a>(
+    anomaly: Option<&'a Anomaly>,
+    verdict: &'a BottleneckVerdict,
+) -> BannerVerdict<'a> {
+    if verdict.kind == BottleneckKind::OomKill {
         return BannerVerdict {
-            state: eval.verdict.state,
-            title: eval.verdict.headline.as_str(),
-            detail: eval.verdict.detail.as_str(),
+            state: verdict.state,
+            title: verdict.headline.as_str(),
+            detail: verdict.detail.as_str(),
         };
     }
-    if let Some(anomaly) = eval.anomaly.as_ref()
-        && SPECIALIZED_BANNER_ANOMALIES.contains(&anomaly.title.as_str())
-        && anomaly.state >= eval.verdict.state
+    if let Some(a) = anomaly
+        && (a.state > verdict.state
+            || (a.state == verdict.state
+                && SPECIALIZED_BANNER_ANOMALIES.contains(&a.title.as_str())))
     {
         return BannerVerdict {
-            state: anomaly.state,
-            title: anomaly.title.as_str(),
-            detail: anomaly.detail.as_str(),
+            state: a.state,
+            title: a.title.as_str(),
+            detail: a.detail.as_str(),
         };
     }
-    if eval.verdict.is_bottleneck() {
+    if verdict.is_bottleneck() {
         return BannerVerdict {
-            state: eval.verdict.state,
-            title: eval.verdict.headline.as_str(),
-            detail: eval.verdict.detail.as_str(),
+            state: verdict.state,
+            title: verdict.headline.as_str(),
+            detail: verdict.detail.as_str(),
         };
     }
-    if let Some(anomaly) = eval.anomaly.as_ref() {
+    if let Some(a) = anomaly {
         return BannerVerdict {
-            state: anomaly.state,
-            title: anomaly.title.as_str(),
-            detail: anomaly.detail.as_str(),
+            state: a.state,
+            title: a.title.as_str(),
+            detail: a.detail.as_str(),
         };
     }
     BannerVerdict {
-        state: eval.verdict.state,
-        title: eval.verdict.headline.as_str(),
-        detail: eval.verdict.detail.as_str(),
+        state: verdict.state,
+        title: verdict.headline.as_str(),
+        detail: verdict.detail.as_str(),
     }
 }
 
-/// Evaluates the deterministic 6-tier bottleneck verdict for `snapshot`.
+/// Computes the single authoritative health state matching [`banner_verdict`].
+#[must_use]
+pub fn effective_banner_state(
+    anomaly: Option<&Anomaly>,
+    verdict: &BottleneckVerdict,
+) -> HealthState {
+    banner_verdict_from_parts(anomaly, verdict).state
+}
+
+/// Selects the banner copy for an [`EvaluatedView`], keeping `OomKill` first, allowing any
+/// strictly higher-severity lens anomaly to win, and using specialized anomaly titles to break
+/// equal-severity ties.
+#[must_use]
+pub fn banner_verdict(eval: &EvaluatedView) -> BannerVerdict<'_> {
+    banner_verdict_from_parts(eval.anomaly.as_ref(), &eval.verdict)
+}
+
+/// Evaluates the deterministic 6-tier bottleneck verdict for `snapshot` with default thresholds.
 #[must_use]
 pub fn explain_snapshot(snapshot: &SystemSnapshot) -> BottleneckVerdict {
+    explain_snapshot_with_thresholds(snapshot, DEFAULT_CPU_PSI_SOME_THRESHOLD)
+}
+
+/// Evaluates the deterministic 6-tier bottleneck verdict with an explicit CPU PSI `some` threshold.
+#[must_use]
+pub fn explain_snapshot_with_thresholds(
+    snapshot: &SystemSnapshot,
+    cpu_psi_some_threshold: f32,
+) -> BottleneckVerdict {
     let unknowns = collect_unknowns(snapshot);
     if let Some(v) = check_oom(snapshot, &unknowns) {
         return v;
@@ -292,7 +319,7 @@ pub fn explain_snapshot(snapshot: &SystemSnapshot) -> BottleneckVerdict {
     if let Some(v) = check_storage(snapshot, &unknowns) {
         return v;
     }
-    if let Some(v) = check_cpu(snapshot, &unknowns) {
+    if let Some(v) = check_cpu(snapshot, &unknowns, cpu_psi_some_threshold) {
         return v;
     }
     if let Some(v) = check_gpu(snapshot, &unknowns) {
@@ -312,6 +339,21 @@ pub fn build_explain_report(
     let fresh =
         matches!(source, ExplainSourceKind::DemoSimulation) || sample_age_ms <= STALE_SAMPLE_AGE_MS;
     let eval = evaluate(snapshot, Lens::General);
+    let banner = banner_verdict(&eval);
+    let base_line = if banner.detail.is_empty() {
+        sanitize_inline_text(banner.title)
+    } else {
+        format!(
+            "{} · {}",
+            sanitize_inline_text(banner.title),
+            sanitize_inline_text(banner.detail)
+        )
+    };
+    let one_line = if fresh {
+        base_line
+    } else {
+        format!("{base_line} (stale)")
+    };
     let mut verdict = eval.verdict;
     if !fresh {
         verdict.unknowns.push(format!(
@@ -331,6 +373,7 @@ pub fn build_explain_report(
         sample_age_ms,
         fresh,
         health: eval.health,
+        one_line,
         verdict,
         lens_anomaly: eval.anomaly,
         headroom,
@@ -341,7 +384,7 @@ pub fn build_explain_report(
 #[must_use]
 pub fn format_explain_report_text(report: &ExplainReport) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "{}", report.verdict.one_line);
+    let _ = writeln!(out, "{}", report.one_line);
     let freshness = if report.fresh { "fresh" } else { "stale" };
     let _ = writeln!(
         out,
@@ -372,17 +415,19 @@ pub fn format_explain_report_text(report: &ExplainReport) -> String {
         let _ = write!(headroom_line, " · GPU VRAM {vram:.0}%");
     }
     let _ = writeln!(out, "Headroom  {headroom_line}");
-    if let Some(anomaly) = &report.lens_anomaly
-        && (!report.verdict.is_bottleneck()
-            || SPECIALIZED_BANNER_ANOMALIES.contains(&anomaly.title.as_str()))
-    {
-        let _ = writeln!(
-            out,
-            "Note      {} ({}): {}",
-            sanitize_inline_text(&anomaly.title),
-            anomaly.state.label(),
-            sanitize_inline_text(&anomaly.detail)
-        );
+    if report.verdict.is_bottleneck() && !report.one_line.starts_with(&report.verdict.headline) {
+        let _ = writeln!(out, "Verdict   {}", report.verdict.one_line);
+    }
+    if let Some(anomaly) = &report.lens_anomaly {
+        let title = sanitize_inline_text(&anomaly.title);
+        if !report.one_line.starts_with(&title) {
+            let _ = writeln!(
+                out,
+                "Note      {title} ({}): {}",
+                anomaly.state.label(),
+                sanitize_inline_text(&anomaly.detail)
+            );
+        }
     }
     if !report.verdict.unknowns.is_empty() {
         let _ = writeln!(out, "Unknowns  {}", report.verdict.unknowns.join("; "));
@@ -467,10 +512,7 @@ fn check_memory(snapshot: &SystemSnapshot, unknowns: &[String]) -> Option<Bottle
     let swap_total = mem.swap_total.as_u64();
     let swap_used = mem.swap_used.as_u64();
     let swap_pct = ratio_pct(swap_used, swap_total);
-    let swap_out = mem
-        .swap_out_pages_per_sec
-        .or(mem.pageouts_per_sec)
-        .unwrap_or(0);
+    let swap_out = mem.swap_out_pages_per_sec.unwrap_or(0);
     let swap_thrashing = swap_total > 0
         && u128::from(swap_used) * 100 >= u128::from(swap_total) * SWAP_THRASH_PCT
         && swap_out > 0;
@@ -665,13 +707,17 @@ fn check_storage(snapshot: &SystemSnapshot, unknowns: &[String]) -> Option<Bottl
     ))
 }
 
-fn check_cpu(snapshot: &SystemSnapshot, unknowns: &[String]) -> Option<BottleneckVerdict> {
+fn check_cpu(
+    snapshot: &SystemSnapshot,
+    unknowns: &[String],
+    cpu_psi_some_threshold: f32,
+) -> Option<BottleneckVerdict> {
     let cpu = &snapshot.cpu;
     let cores = snapshot.logical_core_count();
     let psi_some = cpu.psi.map(|p| p.primary_some().value());
     let psi_full = cpu.psi.map(|p| p.full_avg10.value());
     let runq_sat = cores > 0 && cpu.run_queue_len > cores.saturating_mul(2);
-    let psi_sat = psi_some.is_some_and(|v| v >= CPU_PSI_SOME_SAT);
+    let psi_sat = psi_some.is_some_and(|v| v >= cpu_psi_some_threshold);
 
     if psi_sat || runq_sat {
         let mut rules = Vec::new();
@@ -1152,7 +1198,12 @@ pub fn sanitize_inline_text(raw: &str) -> String {
             }
             continue;
         }
-        if ch.is_control() {
+        if ch.is_control()
+            || matches!(
+                ch,
+                '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            )
+        {
             continue;
         }
         if ch == ' ' {

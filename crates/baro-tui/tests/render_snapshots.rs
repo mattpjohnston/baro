@@ -1010,7 +1010,7 @@ fn local_lens_reclassifies_the_same_sample_and_finds_only_matching_spikes() {
     );
     sample.timestamp_ms += 1000;
     sample.memory.pressure_pct = Percent::new(40.0);
-    sample.cpu.psi = Some(PsiMetric::new(Percent::new(32.0), Percent::ZERO));
+    sample.cpu.psi = Some(PsiMetric::new(Percent::new(18.0), Percent::ZERO));
     state.push_snapshot(sample);
     assert_eq!(
         state.evaluated().expect("latest").health,

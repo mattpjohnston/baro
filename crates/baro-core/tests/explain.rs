@@ -5,10 +5,11 @@ use std::sync::Arc;
 
 use baro_core::explain::{
     BottleneckKind, CulpritKind, EXPLAIN_SCHEMA_ID, ExplainReport, ExplainSourceKind, VerdictScope,
-    banner_verdict, build_explain_report, explain_snapshot, format_explain_report_text,
-    sanitize_inline_text,
+    banner_verdict, build_explain_report, explain_snapshot, explain_snapshot_with_thresholds,
+    format_explain_report_text, sanitize_inline_text,
 };
 use baro_core::lens::evaluate;
+use baro_core::profiles::{LensBook, LensConfig, Profile};
 use baro_core::sim::{SimCollector, SimScenario};
 use baro_core::types::{
     Bytes, CgroupSample, HealthState, Lens, Millis, NonNegF32, Percent, Pid, ProcessSample,
@@ -267,6 +268,10 @@ fn non_psi_fallbacks_zero_denominators_and_ansi_sanitization_hold() {
     assert!(!dv.one_line.contains('\n'));
     assert!(!dv.one_line.contains('\r'));
     assert_eq!(sanitize_inline_text("a\x1b[2J\nb\tc"), "a b c");
+    assert_eq!(
+        sanitize_inline_text("safe\u{202E}name\u{2066}!"),
+        "safename!"
+    );
 }
 
 #[test]
@@ -292,14 +297,54 @@ fn banner_verdict_and_explain_report_round_trip() {
     let oom_eval = evaluate(&oom_ml, Lens::General);
     assert_eq!(banner_verdict(&oom_eval).title, "OOM kill");
 
-    // CPU PSI 24% surfaces in banner even though lens.rs CPU_PSI_WARNING is 35%.
+    // CPU PSI 24% hits unified 20% threshold across subsystems.cpu, health, and banner_verdict.
     let mut cpu24 = healthy_linux_snapshot();
     cpu24.cpu.psi = Some(PsiMetric::new(Percent::new(24.0), Percent::ZERO));
     let cpu24_eval = evaluate(&cpu24, Lens::General);
-    assert!(cpu24_eval.anomaly.is_none());
+    assert_eq!(cpu24_eval.subsystems.cpu, HealthState::Pressured);
+    assert_eq!(cpu24_eval.health, HealthState::Pressured);
     assert_eq!(banner_verdict(&cpu24_eval).title, "CPU saturation");
 
-    // Stale ExplainReport sets fresh=false and appends stale-sample note.
+    // Custom lens CPU threshold (80%) suppresses the 24% verdict end-to-end across LensBook.
+    let quiet_custom = explain_snapshot_with_thresholds(&cpu24, 80.0);
+    assert_eq!(quiet_custom.kind, BottleneckKind::HealthyHeadroom);
+    assert_eq!(quiet_custom.state, HealthState::Healthy);
+    let mut custom = Profile::preset(Lens::General);
+    custom.name = String::from("RelaxedCPU");
+    custom.cpu_psi_warning = 80;
+    let mut cfg = LensConfig::default();
+    cfg.profiles.insert(0, custom);
+    let book = LensBook::try_from(cfg).expect("lens book");
+    let custom_eval = book.evaluate(2, &cpu24);
+    assert_eq!(custom_eval.label, "RelaxedCPU");
+    assert_eq!(custom_eval.subsystems.cpu, HealthState::Healthy);
+    assert_eq!(custom_eval.verdict.kind, BottleneckKind::HealthyHeadroom);
+    assert_eq!(custom_eval.health, HealthState::Healthy);
+
+    // Strictly higher-severity anomaly ("High memory pressure", Stalled) beats Pressured CPU saturation.
+    let mut mem_stall_cpu_press = healthy_linux_snapshot();
+    mem_stall_cpu_press.memory.total = Bytes(16 * 1_073_741_824);
+    mem_stall_cpu_press.memory.available = Bytes(1_073_741_824); // < 8%
+    mem_stall_cpu_press.memory.psi = Some(PsiMetric::new(Percent::new(6.0), Percent::new(1.0)));
+    mem_stall_cpu_press.cpu.psi = Some(PsiMetric::new(Percent::new(22.0), Percent::ZERO));
+    let ms_eval = evaluate(&mem_stall_cpu_press, Lens::General);
+    assert_eq!(ms_eval.verdict.kind, BottleneckKind::CpuSaturation);
+    assert_eq!(ms_eval.verdict.state, HealthState::Pressured);
+    assert_eq!(ms_eval.health, HealthState::Stalled);
+    assert_eq!(banner_verdict(&ms_eval).title, "High memory pressure");
+
+    // Equal-severity GPU thermal/power throttling anomaly beats CPU saturation in banner.
+    let mut gpu_tie = healthy_linux_snapshot();
+    gpu_tie.gpus[0].throttled = true;
+    gpu_tie.cpu.psi = Some(PsiMetric::new(Percent::new(50.0), Percent::new(15.0)));
+    let gt_eval = evaluate(&gpu_tie, Lens::General);
+    assert_eq!(gt_eval.verdict.state, HealthState::Stalled);
+    assert_eq!(
+        banner_verdict(&gt_eval).title,
+        "GPU thermal or power throttling"
+    );
+
+    // Stale ExplainReport sets fresh=false, appends (stale) to one_line, and records unknown.
     let stale_report = build_explain_report(
         &cpu24,
         ExplainSourceKind::LiveDaemon,
@@ -308,6 +353,8 @@ fn banner_verdict_and_explain_report_round_trip() {
     assert_eq!(stale_report.schema, EXPLAIN_SCHEMA_ID);
     assert!(stale_report.read_only);
     assert!(!stale_report.fresh);
+    assert_eq!(stale_report.health, HealthState::Pressured);
+    assert!(stale_report.one_line.ends_with(" (stale)"));
     assert!(
         stale_report
             .verdict
@@ -319,12 +366,12 @@ fn banner_verdict_and_explain_report_round_trip() {
     let back: ExplainReport = serde_json::from_str(&json).expect("deserialize");
     assert_eq!(back, stale_report);
     let text = format_explain_report_text(&stale_report);
-    assert!(text.starts_with(&stale_report.verdict.one_line));
+    assert!(text.starts_with(&stale_report.one_line));
     assert!(text.contains("stale"));
 }
 
 #[test]
-fn multi_gpu_prefers_throttled_secondary_and_text_shows_non_bottleneck_notes() {
+fn multi_gpu_macos_swap_unit_and_agents_one_line_parity() {
     let mut multi_gpu = healthy_linux_snapshot();
     multi_gpu.gpus[0].vram_used = Bytes((16_u64 * 1_073_741_824 * 95).div_ceil(100));
     multi_gpu.gpus[0].throttled = false;
@@ -343,7 +390,22 @@ fn multi_gpu_prefers_throttled_secondary_and_text_shows_non_bottleneck_notes() {
         mgv.detail
     );
 
-    // Non-bottleneck HealthyHeadroom report with lens-level warning still surfaces Note line.
+    // macOS pageouts_per_sec is bytes/sec, never pages/sec; must not trigger RAM thrashing.
+    let mut mac_swap = healthy_linux_snapshot();
+    mac_swap.host.os_name = String::from("macOS");
+    mac_swap.cpu.psi = None;
+    mac_swap.memory.psi = None;
+    mac_swap.memory.pressure_pct = Percent::new(20.0);
+    mac_swap.memory.swap_total = Bytes(16 * 1_073_741_824);
+    mac_swap.memory.swap_used = Bytes(15 * 1_073_741_824);
+    mac_swap.memory.swap_out_pages_per_sec = None;
+    mac_swap.memory.pageouts_per_sec = Some(50_331_648);
+    assert_eq!(
+        explain_snapshot(&mac_swap).kind,
+        BottleneckKind::HealthyHeadroom
+    );
+
+    // AgentsMemory peak (72/100 pressure) aligns report.one_line and health with TUI/GUI banner.
     let mut agents = SimCollector::with_scenario(7, SimScenario::AgentsMemory);
     let peak_agents = agents
         .preseed_history(120)
@@ -356,7 +418,19 @@ fn multi_gpu_prefers_throttled_secondary_and_text_shows_non_bottleneck_notes() {
         peak_agents.timestamp_ms,
     );
     assert!(!report.verdict.is_bottleneck());
-    assert!(report.lens_anomaly.is_some());
+    assert_eq!(report.health, HealthState::Pressured);
+    assert!(
+        report.one_line.starts_with("High memory pressure"),
+        "got {}",
+        report.one_line
+    );
     let rendered = format_explain_report_text(&report);
-    assert!(rendered.contains("\nNote      "), "got:\n{rendered}");
+    assert!(
+        rendered.starts_with("High memory pressure"),
+        "got:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("\nNote      "),
+        "must not duplicate line 1:\n{rendered}"
+    );
 }

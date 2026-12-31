@@ -63,7 +63,7 @@ Use `baro lenses create NAME` to start from Default. Add `--from NAME` to duplic
 | `--sort cpu`, `memory`, `vram`, `io` or `name` | Sort within each attention bucket. Numeric sorts put the largest values first, with a small tolerance for fluctuations during live updates. |
 | `--filter TEXT` | Match a case-insensitive substring in the workload label, directory, session tag or process name. Use `--filter ""` to clear it. |
 | `--memory-warning N` | Set the warning threshold for the pressure score (out of 100) from 1 to 81. The default is 65. |
-| `--cpu-psi-warning N` | Set the CPU PSI “some” warning percentage from 1 to 100 on hosts with PSI. The default is 35. |
+| `--cpu-psi-warning N` | Set the CPU PSI “some” warning percentage from 1 to 100 on hosts with PSI. The default is 20. |
 | `--when RULE` | Allow Auto to select the lens when the rule matches. Use `never` to keep it manual. |
 
 Custom lens warnings apply to the active host workspace even when the corresponding metric is hidden or a workload filter is active. Host-level ambient peer health in the host rail, tray, and TUI host switcher uses the host defaults rather than per-lens presentation thresholds, and these visual warnings remain separate from the [planned per-host alerts](https://github.com/mattpjohnston/baro/issues/36). Other pressure and stall signals remain in effect.

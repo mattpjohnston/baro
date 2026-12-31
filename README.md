@@ -123,11 +123,11 @@ Read-only diagnostics (`baro.diagnostics.v1`) inspect a local or remote `barod` 
 
 ## Explain the current bottleneck
 
-A shared deterministic 6-tier verdict (`baro.explain.v1`) checks OOM kills, RAM exhaustion/thrashing (or leaf cgroup memory pressure), storage saturation with read/write mix, CPU saturation (or leaf cgroup CPU throttling), and GPU bottlenecks before falling back to `Healthy headroom`. It stays strictly read-only and never starts `barod`.
+A shared deterministic 6-tier verdict (`baro.explain.v1`) checks OOM kills, RAM exhaustion/thrashing (or leaf cgroup memory pressure), storage saturation with read/write mix, CPU saturation (or leaf cgroup CPU throttling), and GPU bottlenecks before falling back to `Healthy headroom`. All surfaces share one effective health state and headline (`banner_verdict`: `OOM kill` first, then any higher-severity or specialized lens anomaly, then the 6-tier verdict). It stays strictly read-only and never starts `barod`.
 
-- **Desktop** — The header health banner and Quick-Glance popover render the active verdict alongside specialized frame-pacing, I/O-limited GPU, IRQ, and network alerts.
+- **Desktop** — The header health banner, Quick-Glance popover, and HUD render the active verdict alongside specialized frame-pacing, I/O-limited GPU, GPU throttling, IRQ, and network alerts.
 - **Terminal** — The fixed single-line status banner renders the same verdict across wide, compact, and narrow split panes while keeping healthy baselines quiet.
-- **Command line** — `baro explain [<host>] [--socket <path>] [--tcp <addr>] [--demo [--demo-scenario ml|agents|gaming] [--peak]] [--one-line | --json]`. Exit `0` emits a verdict, `1` indicates an unreachable daemon or collection error, and `2` indicates invalid arguments or an unknown host.
+- **Command line** — `baro explain [<host>] [--socket <path>] [--tcp <addr>] [--demo [--demo-scenario ml|agents|gaming] [--peak]] [--one-line | --json]`. `--one-line` and the first text line match the TUI/GUI banner (appending `(stale)` for samples older than 10s), and full text adds a `Verdict` line when a higher-severity or specialized anomaly leads. Exit `0` emits a verdict, `1` indicates an unreachable daemon or collection error, and `2` indicates invalid arguments or an unknown host.
 
 ## Hardware sizing and 30-day history
 

@@ -74,6 +74,48 @@ fn cli_explain_demo_outputs_valid_schema_and_redacts_errors() {
     assert!(report.fresh);
     assert!(report.verdict.is_bottleneck());
     assert_eq!(report.verdict.headline, "Storage saturation");
+    assert!(
+        report
+            .one_line
+            .starts_with("Possible I/O-limited GPU workload"),
+        "got {}",
+        report.one_line
+    );
+
+    let agents_peak = Command::new(baro_bin())
+        .args([
+            "explain",
+            "--demo",
+            "--demo-scenario",
+            "agents",
+            "--peak",
+            "--one-line",
+        ])
+        .output()
+        .expect("run agents peak one-line");
+    assert!(agents_peak.status.success());
+    let agents_line = String::from_utf8_lossy(&agents_peak.stdout);
+    assert!(
+        agents_line.starts_with("High memory pressure"),
+        "got {agents_line}"
+    );
+    assert!(!agents_line.contains("Healthy headroom"));
+
+    let ml_peak_text = Command::new(baro_bin())
+        .args(["explain", "--demo", "--demo-scenario", "ml", "--peak"])
+        .output()
+        .expect("run ml peak text");
+    assert!(ml_peak_text.status.success());
+    let ml_text = String::from_utf8_lossy(&ml_peak_text.stdout);
+    assert!(
+        ml_text.contains("Possible I/O-limited GPU workload"),
+        "got {ml_text}"
+    );
+    assert!(
+        ml_text.contains("Verdict   Storage saturation"),
+        "got {ml_text}"
+    );
+    assert!(ml_text.contains("read-heavy"), "got {ml_text}");
 
     let text_out = Command::new(baro_bin())
         .args(["explain", "--demo", "--demo-scenario", "gaming", "--peak"])
@@ -83,7 +125,10 @@ fn cli_explain_demo_outputs_valid_schema_and_redacts_errors() {
     let text = String::from_utf8_lossy(&text_out.stdout);
     assert_no_box_corners(&text);
     assert!(text.contains("Frame pacing spike"), "got {text}");
+}
 
+#[test]
+fn cli_explain_redacts_errors_and_exit_codes() {
     let bad_uri = Command::new(baro_bin())
         .args(["explain", "ftp://secret-host.invalid", "--json"])
         .output()
@@ -229,6 +274,31 @@ fn tui_header_banner_shows_healthy_headroom_and_bottlenecks_without_shift() {
     let full = render_to_string(&cg_state, 110, 32);
     let healthy_full = render_to_string(&healthy_state, 110, 32);
     assert!(full.contains("Cgroup memory pressure"), "got:\n{full}");
+    assert!(
+        full.contains("● Stalled"),
+        "header must match banner state:\n{full}"
+    );
+    assert!(
+        !full.contains("● Healthy"),
+        "header must not say Healthy beside bottleneck:\n{full}"
+    );
     assert_eq!(full.lines().count(), healthy_full.lines().count());
     assert_no_box_corners(&full);
+
+    for (w, h) in [(58_u16, 24_u16), (45, 20)] {
+        let narrow = render_to_string(&cg_state, w, h);
+        assert_no_box_corners(&narrow);
+        assert!(
+            narrow.contains("Cgroup memory pressure"),
+            "missing at {w}x{h}:\n{narrow}"
+        );
+        assert!(
+            narrow.contains("● Stalled"),
+            "header mismatch at {w}x{h}:\n{narrow}"
+        );
+        assert!(
+            narrow.contains("[q] Quit"),
+            "clipped quit at {w}x{h}:\n{narrow}"
+        );
+    }
 }
