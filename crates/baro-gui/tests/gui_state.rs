@@ -9,8 +9,8 @@ use baro_core::profiles::{Grouping, LensBook, LensConfig, Metric, Profile, SortB
 use baro_core::sim::{SimCollector, SimScenario};
 use baro_core::theme::{BaroThemeTokens, Rgb, parse_ghostty_theme_tokens};
 use baro_core::types::{
-    AttentionBucket, Bytes, FrameMetrics, HealthState, HostId, Lens, Millis, NonNegF32, Percent,
-    Pid, ProcessSample,
+    AttentionBucket, Bytes, CgroupSample, FrameMetrics, HealthState, HostId, Lens, Millis,
+    NonNegF32, Percent, Pid, ProcessSample, PsiMetric,
 };
 use baro_gui::actions::{GuiAction, WorkspaceKeyOutcome, map_workspace_key};
 use baro_gui::hud::{
@@ -2894,4 +2894,57 @@ fn gui_pin_then_return_to_live_syncs_held_auto_lens_before_opening_inspector() {
     // Opening inspector before the next tick must hold Compute, not stale Default.
     state.select_workload(String::from("inspect-target"), true);
     assert_eq!(state.lens_label(), "Auto (Compute)");
+}
+
+#[test]
+fn quick_glance_headline_matches_banner_verdict_across_tiers() {
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let mut base = sim.preseed_history(120).pop().expect("healthy tick 119");
+    base.cpu.psi = Some(PsiMetric::new(Percent::new(0.5), Percent::ZERO));
+    base.memory.psi = Some(PsiMetric::new(Percent::new(0.5), Percent::ZERO));
+    base.memory.oom_kills_delta = Some(0);
+    base.cgroups.clear();
+
+    let mut cases = Vec::new();
+    // 1. Healthy headroom.
+    cases.push((base.clone(), "Healthy headroom"));
+
+    // 2. CPU PSI 24% (below lens.rs CPU_PSI_WARNING = 35%).
+    let mut cpu24 = base.clone();
+    cpu24.cpu.psi = Some(PsiMetric::new(Percent::new(24.0), Percent::ZERO));
+    cases.push((cpu24, "CPU saturation"));
+
+    // 3. Leaf cgroup memory pressure on healthy host.
+    let mut cg_mem = base.clone();
+    cg_mem.cgroups = vec![CgroupSample {
+        path: Arc::from("/user.slice/cargo-check.scope"),
+        cpu_pct: NonNegF32::new(10.0),
+        cpu_throttled_pct: None,
+        memory_current: Bytes(3 * 1_073_741_824),
+        memory_peak: Some(Bytes(4 * 1_073_741_824)),
+        memory_psi: Some(PsiMetric::new(Percent::new(12.0), Percent::new(6.0))),
+        io_read_bytes_per_sec: 0,
+        io_write_bytes_per_sec: 0,
+        oom_kills_delta: 0,
+        memory_high_events_delta: 2,
+        memory_max_events_delta: 0,
+        is_leaf: true,
+    }];
+    cases.push((cg_mem, "Cgroup memory pressure"));
+
+    // 4. OOM kill beats everything.
+    let mut oom = base;
+    oom.memory.oom_kills_delta = Some(1);
+    cases.push((oom, "OOM kill"));
+
+    for (snap, expected_title) in cases {
+        let mut state = GuiState::new(GuiThemeMode::Dark, Density::Comfortable);
+        state.push_local_snapshot(snap.clone());
+        let eval = evaluate(&snap, Lens::General);
+        let banner = baro_core::explain::banner_verdict(&eval);
+        assert_eq!(banner.title, expected_title);
+        let model = build_quick_glance_model(&state, false);
+        let expected_headline = format!("{} · {}", banner.title, banner.detail);
+        assert_eq!(model.headline, expected_headline);
+    }
 }

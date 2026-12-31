@@ -82,6 +82,8 @@ pub struct EvaluatedView {
     pub pressure_context: PressureContext,
     pub extra_col: ExtraWorkloadColumn,
     pub anomaly: Option<Anomaly>,
+    #[serde(default = "crate::explain::BottleneckVerdict::healthy_default")]
+    pub verdict: crate::explain::BottleneckVerdict,
     pub total_power_w: Option<Watts>,
 }
 
@@ -180,6 +182,7 @@ pub(crate) fn evaluate_profile(snapshot: &SystemSnapshot, profile: &Profile) -> 
     let subsystems =
         evaluate_with_thresholds(snapshot, profile.memory_warning, profile.cpu_psi_warning);
     let (anomaly, domain) = detect_anomaly(snapshot, subsystems);
+    let verdict = crate::explain::explain_snapshot(snapshot);
     let health = anomaly
         .as_ref()
         .map_or(HealthState::Healthy, |found| found.state);
@@ -204,6 +207,7 @@ pub(crate) fn evaluate_profile(snapshot: &SystemSnapshot, profile: &Profile) -> 
         },
         extra_col: profile.column,
         anomaly,
+        verdict,
         total_power_w,
     }
 }

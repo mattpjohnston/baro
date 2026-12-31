@@ -4646,9 +4646,10 @@ impl BaroGuiView {
         } else if let Some(err) = view.last_poll_error {
             view.evaluated
                 .as_ref()
-                .and_then(|ev| ev.anomaly.as_ref())
+                .map(baro_core::explain::banner_verdict)
+                .filter(|b| b.state != HealthState::Healthy)
                 .map_or((HealthState::Notice, "Peer status", err), |last| {
-                    (last.state, last.title.as_str(), err)
+                    (last.state, last.title, err)
                 })
         } else if view.peer_status.is_waiting() {
             (
@@ -4657,16 +4658,8 @@ impl BaroGuiView {
                 "Waiting for a fresh sample.",
             )
         } else if let Some(ev) = &view.evaluated {
-            ev.anomaly.as_ref().map_or(
-                (ev.health, "", "No resource constraints detected"),
-                |anomaly| {
-                    (
-                        anomaly.state,
-                        anomaly.title.as_str(),
-                        anomaly.detail.as_str(),
-                    )
-                },
-            )
+            let banner = baro_core::explain::banner_verdict(ev);
+            (banner.state, banner.title, banner.detail)
         } else {
             (HealthState::Healthy, "Waiting", "Collecting telemetry")
         }
@@ -4959,7 +4952,7 @@ impl BaroGuiView {
         let status_label = state.label();
         let title = if title.is_empty() {
             status_label.to_string()
-        } else if title == "Waiting" {
+        } else if title == "Waiting" || title.starts_with(status_label) {
             title.to_string()
         } else {
             format!("{status_label} · {title}")

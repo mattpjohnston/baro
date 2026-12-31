@@ -121,6 +121,14 @@ Read-only diagnostics (`baro.diagnostics.v1`) inspect a local or remote `barod` 
 - **Terminal** — Press `d` in the host switcher (`h`) or inspector (`i`). Scroll with `j`/`k` or arrows, press `/` to filter logs, `r` to refresh, and Escape to close.
 - **Command line** — `baro diagnose [<host>] [--json] [--socket <path>] [--tcp <addr>] [--demo] [--demo-scenario <scenario>]`. Exit `0` means healthy, `3` means degraded/stale/missing/partial, `1` means unreachable or denied, and `2` means usage error.
 
+## Explain the current bottleneck
+
+A shared deterministic 6-tier verdict (`baro.explain.v1`) checks OOM kills, RAM exhaustion/thrashing (or leaf cgroup memory pressure), storage saturation with read/write mix, CPU saturation (or leaf cgroup CPU throttling), and GPU bottlenecks before falling back to `Healthy headroom`. It stays strictly read-only and never starts `barod`.
+
+- **Desktop** — The header health banner and Quick-Glance popover render the active verdict alongside specialized frame-pacing, I/O-limited GPU, IRQ, and network alerts.
+- **Terminal** — The fixed single-line status banner renders the same verdict across wide, compact, and narrow split panes while keeping healthy baselines quiet.
+- **Command line** — `baro explain [<host>] [--socket <path>] [--tcp <addr>] [--demo [--demo-scenario ml|agents|gaming] [--peak]] [--one-line | --json]`. Exit `0` emits a verdict, `1` indicates an unreachable daemon or collection error, and `2` indicates invalid arguments or an unknown host.
+
 ## Hardware sizing and 30-day history
 
 When running as the default local daemon (or when passed `--rollup-db <path>`), `barod` persists bounded 30-day rollups (`10s` for 48h, `1m` for 7d, `5m` for 30d, top leaf cgroups, and pressure/OOM events) in a local SQLite WAL database (`0o600`, 32 MiB cap). Pass `--no-rollup-db` to disable persistence. All three interfaces render the same `baro.sizing.v1` report:

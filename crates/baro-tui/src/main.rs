@@ -47,6 +47,10 @@ use baro_tui::diagnostics_cli::{
     sanitize_clap_diagnose_error, write_diagnose_json_error,
 };
 use baro_tui::diagnostics_ui::DiagnosticsWorker;
+use baro_tui::explain_cli::{
+    EXPLAIN_AFTER_HELP, ExplainArgs, ExplainCliError, run_explain, sanitize_clap_explain_error,
+    write_explain_json_error,
+};
 use baro_tui::fleet_cli::{FleetArgs, FleetCliError, run_fleet_action};
 use baro_tui::handoff_cli::{
     HandoffRouteError, OpenArgs, TuiSessionGuard, apply_handoff_to_tui_state,
@@ -309,6 +313,9 @@ enum Command {
     /// Diagnose a local or remote daemon and missing metrics (read-only).
     #[command(after_help = baro_tui::diagnostics_cli::DIAGNOSE_AFTER_HELP)]
     Diagnose(DiagnoseArgs),
+    /// Explain the current workload bottleneck as one deterministic verdict (read-only).
+    #[command(after_help = EXPLAIN_AFTER_HELP)]
+    Explain(ExplainArgs),
     /// Compare health, pressure, and connection state across local and saved hosts.
     #[command(after_help = baro_tui::fleet_cli::FLEET_AFTER_HELP)]
     Fleet(FleetArgs),
@@ -671,6 +678,9 @@ fn main() -> ExitCode {
             if let Some(diag_err) = err.downcast_ref::<DiagnoseCliError>() {
                 return ExitCode::from(diag_err.exit_code);
             }
+            if let Some(explain_err) = err.downcast_ref::<ExplainCliError>() {
+                return ExitCode::from(explain_err.exit_code);
+            }
             if let Some(fleet_err) = err.downcast_ref::<FleetCliError>() {
                 return ExitCode::from(fleet_err.exit_code);
             }
@@ -761,10 +771,10 @@ fn normalize_positional_handoff_args(args: Vec<std::ffi::OsString>) -> Vec<std::
     rewritten
 }
 
-/// Returns `Some(json_requested)` when the invocation targets the `diagnose` subcommand,
-/// or `None` for any other subcommand or root invocation (including `--host diagnose`).
-fn detect_diagnose_invocation(raw_args: &[std::ffi::OsString]) -> Option<bool> {
-    let mut saw_diagnose = false;
+/// Returns `Some(json_requested)` when the invocation targets `subcommand`,
+/// or `None` for any other subcommand or root invocation (including `--host <subcommand>`).
+fn detect_subcommand_json_flag(raw_args: &[std::ffi::OsString], subcommand: &str) -> Option<bool> {
+    let mut matched = false;
     let mut saw_json = false;
     let mut expects_root_value = false;
     for arg in raw_args.iter().skip(1) {
@@ -772,7 +782,7 @@ fn detect_diagnose_invocation(raw_args: &[std::ffi::OsString]) -> Option<bool> {
             expects_root_value = false;
             continue;
         };
-        if !saw_diagnose {
+        if !matched {
             if expects_root_value {
                 expects_root_value = false;
                 continue;
@@ -784,8 +794,8 @@ fn detect_diagnose_invocation(raw_args: &[std::ffi::OsString]) -> Option<bool> {
                 expects_root_value = true;
                 continue;
             }
-            if text == "diagnose" {
-                saw_diagnose = true;
+            if text == subcommand {
+                matched = true;
             } else if !text.starts_with('-') {
                 return None;
             }
@@ -793,12 +803,13 @@ fn detect_diagnose_invocation(raw_args: &[std::ffi::OsString]) -> Option<bool> {
             saw_json = true;
         }
     }
-    saw_diagnose.then_some(saw_json)
+    matched.then_some(saw_json)
 }
 
 fn parse_cli() -> Result<(Cli, bool), Box<dyn std::error::Error>> {
     let raw_args = normalize_positional_handoff_args(std::env::args_os().collect());
-    let diagnose_invocation = detect_diagnose_invocation(&raw_args);
+    let diagnose_invocation = detect_subcommand_json_flag(&raw_args, "diagnose");
+    let explain_invocation = detect_subcommand_json_flag(&raw_args, "explain");
     let matches = match Cli::command().try_get_matches_from(&raw_args) {
         Ok(matches) => matches,
         Err(err) => {
@@ -819,6 +830,24 @@ fn parse_cli() -> Result<(Cli, bool), Box<dyn std::error::Error>> {
                 }
                 return Err(Box::new(DiagnoseCliError {
                     exit_code: EXIT_USAGE,
+                    message,
+                }));
+            }
+            if let Some(json_requested) = explain_invocation
+                && err.use_stderr()
+            {
+                let message = sanitize_clap_explain_error(&err);
+                if json_requested {
+                    let mut out = io::stdout().lock();
+                    let _ = write_explain_json_error(
+                        &mut out,
+                        baro_tui::explain_cli::EXIT_USAGE,
+                        "usage",
+                        &message,
+                    );
+                }
+                return Err(Box::new(ExplainCliError {
+                    exit_code: baro_tui::explain_cli::EXIT_USAGE,
                     message,
                 }));
             }
@@ -1021,6 +1050,49 @@ fn run_demo_single_cli(
     )
 }
 
+fn handle_diagnose_cmd(args: &DiagnoseArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let mut out = io::stdout().lock();
+    let registry = if args.demo {
+        HostRegistry::default()
+    } else {
+        load_host_registry_sanitized(&default_hosts_registry_path()).map_err(|msg| {
+            if args.json {
+                let _ = write_diagnose_json_error(&mut out, EXIT_UNREACHABLE, "config", &msg);
+            }
+            Box::new(DiagnoseCliError {
+                exit_code: EXIT_UNREACHABLE,
+                message: msg,
+            })
+        })?
+    };
+    Ok(run_diagnose(args, &registry, &mut out)?)
+}
+
+fn handle_explain_cmd(args: &ExplainArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let mut out = io::stdout().lock();
+    let needs_registry =
+        !(args.demo || args.socket.is_some() || args.tcp.is_some() || args.host.is_none());
+    let registry = if needs_registry {
+        load_host_registry_sanitized(&default_hosts_registry_path()).map_err(|msg| {
+            if args.json {
+                let _ = write_explain_json_error(
+                    &mut out,
+                    baro_tui::explain_cli::EXIT_RUNTIME,
+                    "config",
+                    &msg,
+                );
+            }
+            Box::new(ExplainCliError {
+                exit_code: baro_tui::explain_cli::EXIT_RUNTIME,
+                message: msg,
+            })
+        })?
+    } else {
+        HostRegistry::default()
+    };
+    Ok(run_explain(args, &registry, &mut out)?)
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (mut cli, cli_theme_override) = parse_cli()?;
 
@@ -1046,31 +1118,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let mut out = io::stdout().lock();
                 return Ok(run_backup_action(&action, &mut out)?);
             }
-            Command::Diagnose(args) => {
-                let mut out = io::stdout().lock();
-                let registry = if args.demo {
-                    HostRegistry::default()
-                } else {
-                    match load_host_registry_sanitized(&default_hosts_registry_path()) {
-                        Ok(reg) => reg,
-                        Err(msg) => {
-                            if args.json {
-                                let _ = write_diagnose_json_error(
-                                    &mut out,
-                                    EXIT_UNREACHABLE,
-                                    "config",
-                                    &msg,
-                                );
-                            }
-                            return Err(Box::new(DiagnoseCliError {
-                                exit_code: EXIT_UNREACHABLE,
-                                message: msg,
-                            }));
-                        }
-                    }
-                };
-                return Ok(run_diagnose(&args, &registry, &mut out)?);
-            }
+            Command::Diagnose(args) => return handle_diagnose_cmd(&args),
+            Command::Explain(args) => return handle_explain_cmd(&args),
             Command::Fleet(args) => {
                 let mut out = io::stdout().lock();
                 return Ok(run_fleet_action(&args, &mut out)?);
