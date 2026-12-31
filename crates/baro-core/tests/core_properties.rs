@@ -762,7 +762,7 @@ fn protocol_delta_shrinks_idle_snapshots_guards_framing_and_orders_backfill() {
         read_frame::<_, ServerMessage>(&mut bad_cur),
         Err(ProtocolError::FrameTooLarge(_))
     ));
-    assert_eq!(PROTOCOL_VERSION, 3);
+    assert_eq!(PROTOCOL_VERSION, 4);
 
     // HistoryStore backfill returns strictly newer chronological frames.
     let mut store = HistoryStore::default_fifteen_minutes();
@@ -2155,4 +2155,151 @@ fn history_store_and_compact_snapshot_retain_identical_pids() {
     // Verify 32-hop ancestor walk from PID 139 reaches PID 107 (139 - 32) and stops before 106.
     assert!(stored_pids.contains(&107));
     assert!(!stored_pids.contains(&106));
+}
+
+#[test]
+fn vmstat_queue_depth_cgroups_roundtrip_intern_and_evaluate_anomalies() {
+    use baro_core::types::{CgroupSample, MemoryMetrics, StorageMetrics, SystemSnapshot};
+
+    let mut sim = SimCollector::new(31);
+    let mut base = sim.collect().expect("base");
+    base.memory.swap_in_pages_per_sec = Some(12);
+    base.memory.swap_out_pages_per_sec = Some(48);
+    base.memory.major_faults_per_sec = Some(17);
+    base.memory.oom_kills_delta = Some(0);
+    base.storage.queue_depth = Some(NonNegF32::new(10.5));
+    base.cgroups = vec![
+        CgroupSample {
+            path: Arc::from("/user.slice/user-1000.slice/job-a.scope"),
+            cpu_pct: NonNegF32::new(125.0),
+            cpu_throttled_pct: Some(NonNegF32::new(4.0)),
+            memory_current: Bytes(8 * 1_073_741_824),
+            memory_peak: Some(Bytes(10 * 1_073_741_824)),
+            memory_psi: Some(PsiMetric::new(Percent::new(2.0), Percent::ZERO)),
+            io_read_bytes_per_sec: 50 * 1_048_576,
+            io_write_bytes_per_sec: 10 * 1_048_576,
+            oom_kills_delta: 0,
+            memory_high_events_delta: 0,
+            memory_max_events_delta: 0,
+            is_leaf: true,
+        },
+        CgroupSample {
+            path: Arc::from("/user.slice/user-1000.slice"),
+            cpu_pct: NonNegF32::new(140.0),
+            cpu_throttled_pct: None,
+            memory_current: Bytes(12 * 1_073_741_824),
+            memory_peak: None,
+            memory_psi: None,
+            io_read_bytes_per_sec: 60 * 1_048_576,
+            io_write_bytes_per_sec: 12 * 1_048_576,
+            oom_kills_delta: 0,
+            memory_high_events_delta: 0,
+            memory_max_events_delta: 0,
+            is_leaf: false,
+        },
+    ];
+
+    // DeltaEncoder -> DeltaDecoder preserves vmstat, queue_depth, and cgroups.
+    let mut enc = DeltaEncoder::new();
+    let mut dec = DeltaDecoder::new();
+    let first = dec.decode(enc.encode(&base)).expect("decode full");
+    assert_eq!(first.cgroups, base.cgroups);
+    let mut next = base.clone();
+    next.timestamp_ms += 1_000;
+    next.memory.oom_kills_delta = Some(2);
+    if let Some(leaf) = next.cgroups.first_mut() {
+        leaf.oom_kills_delta = 2;
+    }
+    let second = dec.decode(enc.encode(&next)).expect("decode delta");
+    assert_eq!(second.memory.oom_kills_delta, Some(2));
+    assert_eq!(second.storage.queue_depth, Some(NonNegF32::new(10.5)));
+    assert_eq!(second.cgroups, next.cgroups);
+
+    // HistoryStore interns cgroup paths and drops count to 0 when evicted.
+    let mut store = HistoryStore::new(NonZeroUsize::new(2).expect("cap"));
+    store.push(base.clone());
+    assert_eq!(store.interned_cgroup_path_count(), 2);
+    store.push(next.clone());
+    assert_eq!(store.interned_cgroup_path_count(), 2);
+    let mut empty_cg = base.clone();
+    empty_cg.timestamp_ms += 5_000;
+    empty_cg.cgroups.clear();
+    store.push(empty_cg.clone());
+    empty_cg.timestamp_ms += 1_000;
+    store.push(empty_cg);
+    assert_eq!(store.interned_cgroup_path_count(), 0);
+
+    // Legacy v3 JSON omitting new fields deserializes with None / empty Vec.
+    let legacy_mem: MemoryMetrics = serde_json::from_str(
+        r#"{"total":1024,"available":512,"used_pct":50.0,"active_anon":256,"cache":128,"swap_total":0,"swap_used":0,"compressed":null,"pageouts_per_sec":null,"pressure_pct":0.0,"psi":null}"#,
+    )
+    .expect("legacy memory json");
+    assert!(legacy_mem.swap_in_pages_per_sec.is_none());
+    assert!(legacy_mem.oom_kills_delta.is_none());
+    let legacy_st: StorageMetrics = serde_json::from_str(
+        r#"{"read_bytes_per_sec":0,"write_bytes_per_sec":0,"busy_pct":0.0,"await_ms":0.0,"psi":null}"#,
+    )
+    .expect("legacy storage json");
+    assert!(legacy_st.queue_depth.is_none());
+    let mut snap_val = serde_json::to_value(&base).expect("snap value");
+    if let Some(obj) = snap_val.as_object_mut() {
+        let _ = obj.remove("cgroups");
+    }
+    let legacy_snap: SystemSnapshot = serde_json::from_value(snap_val).expect("legacy snap");
+    assert_eq!(legacy_snap.cgroups, []);
+}
+
+#[test]
+fn vmstat_queue_depth_and_cgroup_oom_trigger_expected_anomalies() {
+    use baro_core::types::CgroupSample;
+
+    let mut sim = SimCollector::new(31);
+    let mut next = sim.collect().expect("base");
+    next.memory.oom_kills_delta = Some(2);
+    next.cgroups = vec![CgroupSample {
+        path: Arc::from("/user.slice/user-1000.slice/job-a.scope"),
+        cpu_pct: NonNegF32::new(125.0),
+        cpu_throttled_pct: Some(NonNegF32::new(4.0)),
+        memory_current: Bytes(8 * 1_073_741_824),
+        memory_peak: Some(Bytes(10 * 1_073_741_824)),
+        memory_psi: Some(PsiMetric::new(Percent::new(2.0), Percent::ZERO)),
+        io_read_bytes_per_sec: 50 * 1_048_576,
+        io_write_bytes_per_sec: 10 * 1_048_576,
+        oom_kills_delta: 2,
+        memory_high_events_delta: 0,
+        memory_max_events_delta: 0,
+        is_leaf: true,
+    }];
+
+    let oom_eval = evaluate(&next, Lens::General);
+    assert_eq!(oom_eval.subsystems.memory, HealthState::Stalled);
+    let oom_alert = oom_eval.anomaly.expect("oom anomaly");
+    assert_eq!(oom_alert.title, "OOM killer triggered");
+    assert!(oom_alert.detail.contains("job-a.scope"));
+
+    let mut qd_snap = sim.collect().expect("qd base");
+    qd_snap.storage.busy_pct = Percent::new(95.0);
+    qd_snap.storage.queue_depth = Some(NonNegF32::new(12.0));
+    qd_snap.storage.await_ms = Millis::new(8.0);
+    let qd_eval = evaluate(&qd_snap, Lens::General);
+    assert!(qd_eval.subsystems.storage >= HealthState::Pressured);
+    assert!(
+        qd_eval
+            .anomaly
+            .expect("qd anomaly")
+            .detail
+            .contains("qdepth 12.0")
+    );
+
+    // Swap >= 90% full with active swap-out pages raises memory to Pressured.
+    let mut swap_snap = sim.collect().expect("swap base");
+    swap_snap.memory.psi = None;
+    swap_snap.memory.pressure_pct = Percent::new(10.0);
+    swap_snap.memory.swap_total = Bytes(1000);
+    swap_snap.memory.swap_used = Bytes(950);
+    swap_snap.memory.swap_out_pages_per_sec = Some(5);
+    assert_eq!(
+        evaluate(&swap_snap, Lens::General).subsystems.memory,
+        HealthState::Pressured
+    );
 }

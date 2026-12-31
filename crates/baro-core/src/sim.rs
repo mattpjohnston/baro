@@ -2,9 +2,9 @@ use std::sync::{Arc, OnceLock};
 
 use crate::collector::{CollectError, Collector};
 use crate::types::{
-    Bytes, Celsius, CpuMetrics, FrameMetrics, GpuMetrics, HostId, HostInfo, MemoryMetrics, Millis,
-    NetworkMetrics, NonNegF32, Percent, Pid, ProcessSample, PsiMetric, StorageMetrics,
-    SystemSnapshot, Watts,
+    Bytes, Celsius, CgroupSample, CpuMetrics, FrameMetrics, GpuMetrics, HostId, HostInfo,
+    MemoryMetrics, Millis, NetworkMetrics, NonNegF32, Percent, Pid, ProcessSample, PsiMetric,
+    StorageMetrics, SystemSnapshot, Watts,
 };
 
 /// Deterministic tick interval in milliseconds emitted by [`SimCollector`].
@@ -154,13 +154,17 @@ impl SimCollector {
                 swap_total: Bytes(8 * 1024 * 1024 * 1024),
                 swap_used: Bytes(256 * 1024 * 1024),
                 compressed: None,
-                pageouts_per_sec: None,
+                pageouts_per_sec: Some(0),
                 // Keep healthy memory pressure separate from occupancy (~8% when healthy).
                 pressure_pct: Percent::new(8.0 + stall_weight * 6.0),
                 psi: Some(PsiMetric::new(
                     Percent::new(stall_weight * 8.0),
                     Percent::ZERO,
                 )),
+                swap_in_pages_per_sec: Some(0),
+                swap_out_pages_per_sec: Some(0),
+                major_faults_per_sec: Some((stall_weight * 6.0) as u64),
+                oom_kills_delta: Some(0),
             },
             gpus: vec![GpuMetrics {
                 index: 0,
@@ -180,6 +184,7 @@ impl SimCollector {
                 busy_pct: io_busy,
                 await_ms: Millis::new(0.3 + stall_weight * 4.4),
                 psi: Some(PsiMetric::new(io_some, io_full)),
+                queue_depth: Some(NonNegF32::new(0.4 + stall_weight * 11.6)),
             },
             network: NetworkMetrics {
                 recv_bytes_per_sec: 12_400_000,
@@ -192,6 +197,7 @@ impl SimCollector {
             processes: ml_processes(stall_weight),
             collector_duration_us: 420,
             compacted_omitted_procs: 0,
+            cgroups: ml_cgroups(cpu_total, stall_weight),
         }
     }
 
@@ -232,6 +238,10 @@ impl SimCollector {
                 pageouts_per_sec: Some((press_weight * 48.0 * 1024.0 * 1024.0) as u64),
                 pressure_pct: mem_press,
                 psi: None,
+                swap_in_pages_per_sec: None,
+                swap_out_pages_per_sec: None,
+                major_faults_per_sec: None,
+                oom_kills_delta: None,
             },
             gpus: vec![GpuMetrics {
                 index: 0,
@@ -251,6 +261,7 @@ impl SimCollector {
                 busy_pct: Percent::new(8.0 + press_weight * 34.0),
                 await_ms: Millis::new(0.2 + press_weight * 1.7),
                 psi: None,
+                queue_depth: None,
             },
             network: NetworkMetrics {
                 recv_bytes_per_sec: 1_050_000,
@@ -263,6 +274,7 @@ impl SimCollector {
             processes: agent_processes(press_weight),
             collector_duration_us: 380,
             compacted_omitted_procs: 0,
+            cgroups: Vec::new(),
         }
     }
 
@@ -304,6 +316,10 @@ impl SimCollector {
                 pageouts_per_sec: None,
                 pressure_pct: Percent::new(12.0),
                 psi: None,
+                swap_in_pages_per_sec: None,
+                swap_out_pages_per_sec: None,
+                major_faults_per_sec: None,
+                oom_kills_delta: None,
             },
             gpus: vec![GpuMetrics {
                 index: 0,
@@ -323,6 +339,7 @@ impl SimCollector {
                 busy_pct: Percent::new(9.0 + stutter_weight * 28.0),
                 await_ms: Millis::new(0.1 + stutter_weight * 1.1),
                 psi: None,
+                queue_depth: None,
             },
             network: NetworkMetrics {
                 recv_bytes_per_sec: 450_000,
@@ -351,6 +368,7 @@ impl SimCollector {
             }],
             collector_duration_us: 390,
             compacted_omitted_procs: 0,
+            cgroups: Vec::new(),
         }
     }
 }
@@ -361,6 +379,47 @@ impl Collector for SimCollector {
         self.tick = self.tick.saturating_add(1);
         Ok(snap)
     }
+}
+
+fn ml_cgroups(cpu_total: Percent, stall_weight: f32) -> Vec<CgroupSample> {
+    vec![
+        CgroupSample {
+            path: Arc::from(
+                "/user.slice/user-1000.slice/user@1000.service/compute.slice/ml-train.scope",
+            ),
+            cpu_pct: NonNegF32::new(cpu_total.value() * 8.0),
+            cpu_throttled_pct: Some(NonNegF32::ZERO),
+            memory_current: Bytes(32 * 1_073_741_824),
+            memory_peak: Some(Bytes(36 * 1_073_741_824)),
+            memory_psi: Some(PsiMetric::new(
+                Percent::new(stall_weight * 6.0),
+                Percent::ZERO,
+            )),
+            io_read_bytes_per_sec: (600.0 + stall_weight * 2_000.0) as u64 * 1_048_576,
+            io_write_bytes_per_sec: 80 * 1_048_576,
+            oom_kills_delta: 0,
+            memory_high_events_delta: 0,
+            memory_max_events_delta: 0,
+            is_leaf: true,
+        },
+        CgroupSample {
+            path: Arc::from("/user.slice/user-1000.slice/user@1000.service/compute.slice"),
+            cpu_pct: NonNegF32::new(cpu_total.value() * 9.0),
+            cpu_throttled_pct: Some(NonNegF32::ZERO),
+            memory_current: Bytes(34 * 1_073_741_824),
+            memory_peak: Some(Bytes(38 * 1_073_741_824)),
+            memory_psi: Some(PsiMetric::new(
+                Percent::new(stall_weight * 6.0),
+                Percent::ZERO,
+            )),
+            io_read_bytes_per_sec: (620.0 + stall_weight * 2_050.0) as u64 * 1_048_576,
+            io_write_bytes_per_sec: 84 * 1_048_576,
+            oom_kills_delta: 0,
+            memory_high_events_delta: 0,
+            memory_max_events_delta: 0,
+            is_leaf: false,
+        },
+    ]
 }
 
 fn per_core_series(count: usize, avg: Percent) -> Vec<Percent> {

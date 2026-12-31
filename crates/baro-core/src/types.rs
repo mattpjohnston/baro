@@ -547,6 +547,14 @@ pub struct MemoryMetrics {
     pub pageouts_per_sec: Option<u64>,
     pub pressure_pct: Percent,
     pub psi: Option<PsiMetric>,
+    #[serde(default)]
+    pub swap_in_pages_per_sec: Option<u64>,
+    #[serde(default)]
+    pub swap_out_pages_per_sec: Option<u64>,
+    #[serde(default)]
+    pub major_faults_per_sec: Option<u64>,
+    #[serde(default)]
+    pub oom_kills_delta: Option<u64>,
 }
 
 /// GPU / accelerator telemetry.
@@ -564,7 +572,7 @@ pub struct GpuMetrics {
     pub throttled: bool,
 }
 
-/// Block storage utilization, throughput, latency, and PSI.
+/// Block storage utilization, throughput, latency, queue depth, and PSI.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StorageMetrics {
     pub read_bytes_per_sec: u64,
@@ -572,6 +580,36 @@ pub struct StorageMetrics {
     pub busy_pct: Percent,
     pub await_ms: Millis,
     pub psi: Option<PsiMetric>,
+    #[serde(default)]
+    pub queue_depth: Option<NonNegF32>,
+}
+
+/// Cumulative/rate cgroup v2 workload telemetry capturing short-lived child processes accurately.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CgroupSample {
+    pub path: Arc<str>,
+    pub cpu_pct: NonNegF32,
+    pub cpu_throttled_pct: Option<NonNegF32>,
+    pub memory_current: Bytes,
+    pub memory_peak: Option<Bytes>,
+    pub memory_psi: Option<PsiMetric>,
+    pub io_read_bytes_per_sec: u64,
+    pub io_write_bytes_per_sec: u64,
+    pub oom_kills_delta: u64,
+    pub memory_high_events_delta: u64,
+    pub memory_max_events_delta: u64,
+    pub is_leaf: bool,
+}
+
+impl CgroupSample {
+    /// Returns the last non-empty `/`-delimited cgroup name segment for compact display.
+    #[must_use]
+    pub fn short_name(&self) -> &str {
+        self.path
+            .rsplit('/')
+            .find(|seg| !seg.is_empty())
+            .unwrap_or(self.path.as_ref())
+    }
 }
 
 /// Interval-delta network throughput, drops, and errors across physical NICs.
@@ -632,6 +670,9 @@ pub struct SystemSnapshot {
     /// Number of low-priority processes omitted after client-side aged history compaction (not serialized on wire).
     #[serde(skip)]
     pub compacted_omitted_procs: u32,
+    /// Active cgroup v2 workload counters (empty when unavailable or on non-Linux hosts).
+    #[serde(default)]
+    pub cgroups: Vec<CgroupSample>,
 }
 
 impl SystemSnapshot {

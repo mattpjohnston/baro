@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use crate::lens::{SubsystemStates, evaluate_subsystems};
 use crate::types::{
-    Bytes, CpuMetrics, FrameMetrics, GpuMetrics, HealthState, HostId, HostInfo, MemoryMetrics,
-    NetworkMetrics, NonNegF32, Pid, ProcessSample, StorageMetrics, SystemSnapshot,
+    Bytes, CgroupSample, CpuMetrics, FrameMetrics, GpuMetrics, HealthState, HostId, HostInfo,
+    MemoryMetrics, NetworkMetrics, NonNegF32, Pid, ProcessSample, PsiMetric, StorageMetrics,
+    SystemSnapshot,
 };
 
 /// Number of newest frames kept with full uncompacted process lists for fine-grained scrubbing.
@@ -420,6 +421,22 @@ impl HostMetaInterner {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CompactCgroupRow {
+    path_id: u32,
+    cpu_pct_bits: u32,
+    cpu_throttled_pct_bits: u32,
+    memory_current: u64,
+    memory_peak: Option<u64>,
+    memory_psi: Option<PsiMetric>,
+    io_read_bytes_per_sec: u64,
+    io_write_bytes_per_sec: u64,
+    oom_kills_delta: u64,
+    memory_high_events_delta: u64,
+    memory_max_events_delta: u64,
+    is_leaf: bool,
+}
+
 #[derive(Debug, Clone)]
 struct CompactFrame {
     timestamp_ms: u64,
@@ -432,6 +449,7 @@ struct CompactFrame {
     network: NetworkMetrics,
     frame: Option<FrameMetrics>,
     rows: Vec<CompactProcessRow>,
+    cgroups: Vec<CompactCgroupRow>,
     collector_duration_us: u64,
     compacted_omitted_procs: u32,
     default_subsystems: SubsystemStates,
@@ -444,6 +462,7 @@ pub struct HistoryFrameRef<'a> {
     frame: &'a CompactFrame,
     host: &'a HostMetaKey,
     proc_meta: &'a ProcessMetaInterner,
+    cgroup_paths: &'a StringInterner,
 }
 
 impl<'a> HistoryFrameRef<'a> {
@@ -547,6 +566,11 @@ impl<'a> HistoryFrameRef<'a> {
         &self.frame.rows
     }
 
+    #[must_use]
+    pub fn has_cgroup_oom(self) -> bool {
+        self.frame.cgroups.iter().any(|cg| cg.oom_kills_delta > 0)
+    }
+
     /// Materializes a full [`SystemSnapshot`] sharing interned process metadata `Arc<str>` handles.
     #[must_use]
     pub fn to_snapshot(self) -> SystemSnapshot {
@@ -578,6 +602,28 @@ impl<'a> HistoryFrameRef<'a> {
                 io_bytes_per_sec: row.io_bytes_per_sec,
             });
         }
+        let mut cgroups = Vec::with_capacity(self.frame.cgroups.len());
+        for row in &self.frame.cgroups {
+            let Some(path) = self.cgroup_paths.get(row.path_id) else {
+                continue;
+            };
+            let cpu_throttled_pct = (row.cpu_throttled_pct_bits != NONE_STR_ID)
+                .then(|| NonNegF32::new(f32::from_bits(row.cpu_throttled_pct_bits)));
+            cgroups.push(CgroupSample {
+                path: Arc::clone(path),
+                cpu_pct: NonNegF32::new(f32::from_bits(row.cpu_pct_bits)),
+                cpu_throttled_pct,
+                memory_current: Bytes(row.memory_current),
+                memory_peak: row.memory_peak.map(Bytes),
+                memory_psi: row.memory_psi,
+                io_read_bytes_per_sec: row.io_read_bytes_per_sec,
+                io_write_bytes_per_sec: row.io_write_bytes_per_sec,
+                oom_kills_delta: row.oom_kills_delta,
+                memory_high_events_delta: row.memory_high_events_delta,
+                memory_max_events_delta: row.memory_max_events_delta,
+                is_leaf: row.is_leaf,
+            });
+        }
         SystemSnapshot {
             timestamp_ms: self.frame.timestamp_ms,
             host: HostInfo {
@@ -596,6 +642,7 @@ impl<'a> HistoryFrameRef<'a> {
             processes,
             collector_duration_us: self.frame.collector_duration_us,
             compacted_omitted_procs: self.frame.compacted_omitted_procs,
+            cgroups,
         }
     }
 }
@@ -606,6 +653,7 @@ pub struct HistoryStore {
     frames: VecDeque<CompactFrame>,
     proc_meta: ProcessMetaInterner,
     host_meta: HostMetaInterner,
+    cgroup_paths: StringInterner,
     full_row_pool: Vec<Vec<CompactProcessRow>>,
     compact_scratch: CompactScratch,
     latest_snapshot: Option<Arc<SystemSnapshot>>,
@@ -623,6 +671,7 @@ impl HistoryStore {
             frames: VecDeque::with_capacity(capacity.get().min(INITIAL_RING_RESERVE)),
             proc_meta: ProcessMetaInterner::default(),
             host_meta: HostMetaInterner::default(),
+            cgroup_paths: StringInterner::default(),
             full_row_pool: Vec::new(),
             compact_scratch: CompactScratch::default(),
             latest_snapshot: None,
@@ -640,6 +689,7 @@ impl HistoryStore {
             frames: VecDeque::new(),
             proc_meta: ProcessMetaInterner::default(),
             host_meta: HostMetaInterner::default(),
+            cgroup_paths: StringInterner::default(),
             full_row_pool: Vec::new(),
             compact_scratch: CompactScratch::default(),
             latest_snapshot: None,
@@ -786,6 +836,27 @@ impl HistoryStore {
                 cpu_pct_bits: proc_sample.cpu_pct.value().to_bits(),
             });
         }
+        let mut cgroups = Vec::with_capacity(snapshot.cgroups.len());
+        for cg in &mut snapshot.cgroups {
+            let (path_id, canonical) = self.cgroup_paths.intern(&cg.path);
+            cg.path = canonical;
+            cgroups.push(CompactCgroupRow {
+                path_id,
+                cpu_pct_bits: cg.cpu_pct.value().to_bits(),
+                cpu_throttled_pct_bits: cg
+                    .cpu_throttled_pct
+                    .map_or(NONE_STR_ID, |p| p.value().to_bits()),
+                memory_current: cg.memory_current.as_u64(),
+                memory_peak: cg.memory_peak.map(Bytes::as_u64),
+                memory_psi: cg.memory_psi,
+                io_read_bytes_per_sec: cg.io_read_bytes_per_sec,
+                io_write_bytes_per_sec: cg.io_write_bytes_per_sec,
+                oom_kills_delta: cg.oom_kills_delta,
+                memory_high_events_delta: cg.memory_high_events_delta,
+                memory_max_events_delta: cg.memory_max_events_delta,
+                is_leaf: cg.is_leaf,
+            });
+        }
         let default_subsystems = evaluate_subsystems(snapshot);
         let pressure_score = snapshot_pressure_score(snapshot);
         CompactFrame {
@@ -799,6 +870,7 @@ impl HistoryStore {
             network: snapshot.network.clone(),
             frame: snapshot.frame.clone(),
             rows,
+            cgroups,
             collector_duration_us: snapshot.collector_duration_us,
             compacted_omitted_procs: snapshot.compacted_omitted_procs,
             default_subsystems,
@@ -808,6 +880,9 @@ impl HistoryStore {
 
     fn release_frame(&mut self, frame: CompactFrame) {
         self.proc_meta.release_rows(&frame.rows);
+        for cg in &frame.cgroups {
+            self.cgroup_paths.release(cg.path_id);
+        }
         self.host_meta.release(frame.host_meta_id);
         self.recycle_row_buffer(frame.rows);
     }
@@ -978,6 +1053,7 @@ impl HistoryStore {
             frame,
             host,
             proc_meta: &self.proc_meta,
+            cgroup_paths: &self.cgroup_paths,
         })
     }
 
@@ -1006,6 +1082,12 @@ impl HistoryStore {
     #[must_use]
     pub const fn interned_string_count(&self) -> usize {
         self.proc_meta.live_string_count()
+    }
+
+    /// Number of live deduplicated cgroup paths held across retained frames.
+    #[must_use]
+    pub const fn interned_cgroup_path_count(&self) -> usize {
+        self.cgroup_paths.live_count()
     }
 
     /// Number of live deduplicated host metadata entries held across retained frames.

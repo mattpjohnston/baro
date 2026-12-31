@@ -1705,6 +1705,9 @@ fn format_memory_context_fields(
         format!("Swap {}", mem.swap_used.format_compact()),
         3,
     ));
+    if let Some(note) = baro_core::presentation::memory_vmstat_note(mem) {
+        fields.push(ContextField::new(note, 3));
+    }
     fields
 }
 
@@ -3067,6 +3070,16 @@ fn render_inspector(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette
         .map_or(&[][..], |snap| snap.processes.as_slice());
     let session = attribute_workload(&wl.group, processes).summary();
     push_inspector_metadata(&mut lines, wl, &session, meta_budget, max_cols, palette);
+    if lines.len() + 3 < height
+        && let Some(cg_summary) = active_snap
+            .as_deref()
+            .and_then(|snap| baro_core::presentation::top_active_cgroup_summary(&snap.cgroups))
+    {
+        lines.push(Line::from(Span::styled(
+            truncate(&format!(" Cgroup: {cg_summary}"), max_cols),
+            Style::default().fg(palette.text_secondary),
+        )));
+    }
     if lines.len() < height {
         let mut header_spans = vec![Span::styled(
             " Process tree",

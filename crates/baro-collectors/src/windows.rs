@@ -760,6 +760,10 @@ impl Collector for WindowsCollector {
             pageouts_per_sec,
             pressure_pct: mem_b.pressure_pct,
             psi: None,
+            swap_in_pages_per_sec: None,
+            swap_out_pages_per_sec: None,
+            major_faults_per_sec: None,
+            oom_kills_delta: None,
         };
 
         let cpu = CpuMetrics {
@@ -779,6 +783,7 @@ impl Collector for WindowsCollector {
             busy_pct: pdh.disk_busy_pct,
             await_ms: Millis::new(pdh.disk_await_ms),
             psi: None,
+            queue_depth: None,
         };
 
         // 5. Network metrics keyed by stable `NET_LUID` with baseline preservation across failures.
@@ -834,6 +839,7 @@ impl Collector for WindowsCollector {
             processes,
             compacted_omitted_procs: 0,
             collector_duration_us,
+            cgroups: Vec::new(),
         })
     }
 }

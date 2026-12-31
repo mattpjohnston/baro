@@ -181,10 +181,10 @@ fn network_evidence_round_trips_and_is_used_for_deterministic_replay() {
         );
     }
     assert!(matches!(
-        check_protocol_version(2),
+        check_protocol_version(3),
         Err(ProtocolError::VersionMismatch {
-            server: 3,
-            client: 2
+            server: 4,
+            client: 3
         })
     ));
     let metrics: NetworkMetrics = serde_json::from_str(

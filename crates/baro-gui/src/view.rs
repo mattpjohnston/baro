@@ -5773,11 +5773,34 @@ impl BaroGuiView {
                     cx,
                 ))
                 .child(Self::render_inspector_summary(selected, pal))
+                .when_some(
+                    Self::render_inspector_cgroup_summary(view.snapshot.as_deref(), pal),
+                    gpui::ParentElement::child,
+                )
                 .child(section_heading("Process tree", pal))
                 .child(Self::render_inspector_process_tree(
                     &selected.group.members,
                     pal,
                 )),
+        )
+    }
+
+    fn render_inspector_cgroup_summary(
+        snap: Option<&SystemSnapshot>,
+        pal: &GuiPalette,
+    ) -> Option<Stateful<Div>> {
+        let summary = baro_core::presentation::top_active_cgroup_summary(&snap?.cgroups)?;
+        let label = format!("Cgroup: {summary}");
+        Some(
+            div()
+                .id("inspector-cgroup-summary")
+                .role(gpui::Role::Label)
+                .aria_label(label.clone())
+                .aria_value(label.clone())
+                .text_xs()
+                .text_color(pal.text_secondary)
+                .truncate()
+                .child(label),
         )
     }
 
@@ -6661,25 +6684,30 @@ pub fn build_subsystem_rows(snap: &SystemSnapshot, ev: &EvaluatedView) -> Vec<Su
     }
 
     rows.push(build_cpu_subsystem_row(snap, ev.subsystems.cpu));
+    let mut mem_context = format!(
+        "Avail {} / {}  {}",
+        snap.memory.available.format_compact(),
+        snap.memory.total.format_compact(),
+        snap.memory.psi.map_or_else(
+            || format!("Pressure score {:.0}/100", snap.memory.pressure_pct.value()),
+            |p| format!(
+                "{:.1}% wait · {:.1}% all stalled",
+                p.primary_some().value(),
+                p.full_avg10.value()
+            ),
+        )
+    );
+    if let Some(note) = baro_core::presentation::memory_vmstat_note(&snap.memory) {
+        mem_context.push_str("  ");
+        mem_context.push_str(&note);
+    }
     rows.push(SubsystemRowView {
         metric: Metric::Memory,
         label: String::from("Memory"),
         primary: format!("{:.0}%", snap.memory.used_pct.value()),
         pct: snap.memory.used_pct.value(),
         state: ev.subsystems.memory,
-        context: format!(
-            "Avail {} / {}  {}",
-            snap.memory.available.format_compact(),
-            snap.memory.total.format_compact(),
-            snap.memory.psi.map_or_else(
-                || format!("Pressure score {:.0}/100", snap.memory.pressure_pct.value()),
-                |p| format!(
-                    "{:.1}% wait · {:.1}% all stalled",
-                    p.primary_some().value(),
-                    p.full_avg10.value()
-                ),
-            )
-        ),
+        context: mem_context,
     });
 
     if snap.gpus.is_empty() {

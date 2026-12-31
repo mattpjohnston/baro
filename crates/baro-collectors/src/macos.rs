@@ -322,6 +322,10 @@ impl MacosCollector {
             pageouts_per_sec: Some(pageouts_rate),
             pressure_pct,
             psi: None,
+            swap_in_pages_per_sec: None,
+            swap_out_pages_per_sec: None,
+            major_faults_per_sec: None,
+            oom_kills_delta: None,
         })
     }
 
@@ -541,6 +545,7 @@ impl Collector for MacosCollector {
             processes,
             collector_duration_us: elapsed_us,
             compacted_omitted_procs: 0,
+            cgroups: Vec::new(),
         })
     }
 }
@@ -670,6 +675,7 @@ fn compute_disk_deltas(
                 busy_pct: Percent::ZERO,
                 await_ms: Millis::ZERO,
                 psi: None,
+                queue_depth: None,
             },
             next_map,
         );
@@ -684,6 +690,7 @@ fn compute_disk_deltas(
                 busy_pct: Percent::ZERO,
                 await_ms: Millis::ZERO,
                 psi: None,
+                queue_depth: None,
             },
             next_map,
         );
@@ -730,6 +737,7 @@ fn compute_disk_deltas(
             busy_pct: max_busy,
             await_ms,
             psi: None,
+            queue_depth: None,
         },
         next_map,
     )
