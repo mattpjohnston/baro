@@ -704,6 +704,7 @@ class TestLinuxBundles(unittest.TestCase):
                 "usr/bin/baro",
                 "usr/bin/barod",
                 "usr/bin/baro-gui",
+                "usr/bin/baro-tray",
                 "usr/libexec/baro-net-pair",
             ):
                 stub = appdir / rel
@@ -718,6 +719,7 @@ class TestLinuxBundles(unittest.TestCase):
             for argv0, expected in (
                 ("/tmp/baro", "usr/bin/baro:--version"),
                 ("/tmp/barod", "usr/bin/barod:--version"),
+                ("/tmp/baro-tray", "usr/bin/baro-tray:--version"),
                 ("/tmp/baro-net-pair", "usr/libexec/baro-net-pair:--version"),
                 ("/tmp/Baro.AppImage", "usr/bin/baro-gui:--version"),
             ):
@@ -758,7 +760,7 @@ class TestLinuxBundles(unittest.TestCase):
             stage = Path(tmp) / "stage"
             fhs = Path(tmp) / "fhs"
             stage.mkdir()
-            for name in ("baro", "barod", "baro-gui", "baro-net-pair"):
+            for name in ("baro", "barod", "baro-gui", "baro-tray", "baro-net-pair"):
                 (stage / name).write_bytes(b"bin")
             for name in (
                 "baro.desktop",
@@ -777,6 +779,28 @@ class TestLinuxBundles(unittest.TestCase):
             self.assertTrue(unit.is_file())
             spec = self.pkg.render_rpm_spec("0.1.0-alpha.11", fhs)
             self.assertIn('"/usr/lib/systemd/user/barod.service"\n', spec)
+
+    def test_check_linux_tray_dependencies_rejects_gpu_and_display_libs(self) -> None:
+        clean = (
+            "\tlinux-vdso.so.1\n"
+            "\tlibglib-2.0.so.0 => /lib64/libglib-2.0.so.0\n"
+            "\tlibc.so.6 => /lib64/libc.so.6\n"
+            "\tlibgcc_s.so.1 => /lib64/libgcc_s.so.1\n"
+        )
+        self.pkg.check_linux_tray_dependencies(clean)
+        for bad_line in (
+            "\tlibvulkan.so.1 => /lib64/libvulkan.so.1",
+            "\tlibLLVM.so.22.1 => /lib64/libLLVM.so.22.1",
+            "\tlibwayland-client.so.0 => /lib64/libwayland-client.so.0",
+            "\tlibxcb.so.1 => /lib64/libxcb.so.1",
+            "\tlibX11.so.6 => /lib64/libX11.so.6",
+            "\tlibfontconfig.so.1 => /lib64/libfontconfig.so.1",
+            "\tlibEGL_mesa.so.0 => /lib64/libEGL_mesa.so.0",
+            "\tlibGL.so.1 => /lib64/libGL.so.1",
+        ):
+            with self.subTest(bad_line=bad_line):
+                with self.assertRaises(SystemExit):
+                    self.pkg.check_linux_tray_dependencies(clean + bad_line + "\n")
 
 
 if __name__ == "__main__":

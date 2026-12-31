@@ -4,6 +4,7 @@ members = [
   "crates/baro-collectors",
   "crates/baro-tui",
   "crates/baro-gui",
+  "crates/baro-tray",
   "crates/barod",
 ]
 exclude = ["vendor/gpui_platform_linux"]
@@ -21,6 +22,7 @@ repository = "https://github.com/mattpjohnston/baro"
 [workspace.dependencies]
 baro-core = { path = "crates/baro-core" }
 baro-collectors = { path = "crates/baro-collectors" }
+baro-tray = { path = "crates/baro-tray" }
 barod = { path = "crates/barod" }
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.29"

@@ -129,6 +129,7 @@ def render_cask_ruby(version: str, tag: str, checksums: dict[str, str]) -> str:
   app "Baro.app"
   binary "#{{appdir}}/Baro.app/Contents/MacOS/baro"
   binary "#{{appdir}}/Baro.app/Contents/MacOS/barod"
+  binary "#{{appdir}}/Baro.app/Contents/MacOS/baro-tray"
 
   uninstall quit: "com.github.mattpjohnston.baro",
             launchctl: "com.github.mattpjohnston.barod"
@@ -166,7 +167,7 @@ def render_formula_ruby(version: str, tag: str, checksums: dict[str, str]) -> st
   depends_on arch: :x86_64
 
   def install
-    bin.install "baro", "barod", "baro-gui"
+    bin.install "baro", "barod", "baro-gui", "baro-tray"
     libexec.install "baro-net-pair"
     pkgshare.install "barod.service"
   end

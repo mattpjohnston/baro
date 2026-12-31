@@ -2622,3 +2622,80 @@ fn released_daemon_rejecting_compressed_tags_preserves_session_meta_and_compacti
     stop.store(true, Ordering::Release);
     let _ = srv_h.join();
 }
+
+#[test]
+fn latest_only_backfill_delivers_single_newest_frame_and_streams_live_deltas() {
+    let mut collector = DenseHostCollector::new(19, SimScenario::MlDataloader, "latest-box", 12);
+    let preseed = collector.preseed(10);
+    let expected_latest_preseed_ts = preseed
+        .last()
+        .expect("preseed must contain frames")
+        .timestamp_ms;
+    let server = DaemonServer::spawn(
+        collector,
+        DaemonConfig {
+            tick_ms: 50,
+            history_capacity: NonZeroUsize::MIN.saturating_add(199),
+            preseed,
+            ..DaemonConfig::default()
+        },
+    )
+    .expect("spawn server");
+    let (srv_addr, accept_h) = server.serve_tcp("127.0.0.1:0").expect("serve tcp");
+
+    let manager = MultiHostManager::start_with_config(
+        vec![PeerSpec::Remote {
+            label: HostId::new("latest-box").expect("id"),
+            endpoints: vec![tcp_ep(srv_addr)],
+        }],
+        ManagerConfig {
+            handshake_timeout: Duration::from_secs(2),
+            stream_read_timeout: Duration::from_millis(50),
+            latest_only: true,
+            ..ManagerConfig::default()
+        },
+    );
+
+    let mut backfill_len = None;
+    let mut backfill_ts = None;
+    let mut live_ticks = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while live_ticks.len() < 2 && Instant::now() < deadline {
+        for upd in manager.drain_updates() {
+            match upd {
+                PeerUpdate::Backfill { frames, .. } => {
+                    backfill_len = Some(frames.len());
+                    backfill_ts = frames.first().map(|s| s.timestamp_ms);
+                }
+                PeerUpdate::Tick { snapshot, .. } => {
+                    live_ticks.push(snapshot.timestamp_ms);
+                }
+                _ => {}
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    assert_eq!(
+        backfill_len,
+        Some(1),
+        "latest_only must retain 1 backfill frame"
+    );
+    let bf_ts = backfill_ts.expect("backfill timestamp");
+    assert!(
+        bf_ts >= expected_latest_preseed_ts,
+        "latest_only backfill frame ({bf_ts}) must be at least newest preseed ({expected_latest_preseed_ts})"
+    );
+    assert!(
+        live_ticks.len() >= 2 && live_ticks.iter().all(|&ts| ts > bf_ts),
+        "subsequent live delta ticks must advance cleanly past backfill ts ({bf_ts}): {live_ticks:?}"
+    );
+    assert!(
+        live_ticks.windows(2).all(|w| matches!(w, [a, b] if b > a)),
+        "live delta ticks must strictly increase: {live_ticks:?}"
+    );
+
+    drop(manager);
+    drop(server);
+    let _ = accept_h.join();
+}

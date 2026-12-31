@@ -4742,6 +4742,8 @@ pub struct ManagerConfig {
     pub gap_threshold_ms: u64,
     /// Whether peers remain connected without an active local consumer (`false` = laptop-friendly quiet sleep).
     pub always_on: bool,
+    /// When `true`, decode backfill frames to preserve delta continuity while retaining only the latest snapshot.
+    pub latest_only: bool,
 }
 
 impl Default for ManagerConfig {
@@ -4752,6 +4754,7 @@ impl Default for ManagerConfig {
             upgrade_probe_interval: Duration::from_secs(15),
             gap_threshold_ms: 3_000,
             always_on: false,
+            latest_only: false,
         }
     }
 }
@@ -5634,6 +5637,7 @@ struct StreamCtx<'a> {
     handshake_timeout: Duration,
     stream_read_timeout: Duration,
     upgrade_probe_interval: Duration,
+    latest_only: bool,
 }
 
 const SLEEP_JUMP_THRESHOLD: Duration = Duration::from_secs(10);
@@ -6133,6 +6137,7 @@ fn run_remote_worker(
         handshake_timeout,
         stream_read_timeout,
         upgrade_probe_interval: config.upgrade_probe_interval,
+        latest_only: config.latest_only,
     };
 
     while !shutdown.load(Ordering::Acquire) {
@@ -6433,6 +6438,7 @@ fn stream_endpoint(
         retry_deadline,
         &mut decoder,
         continuity.last_seen_ts,
+        ctx.latest_only,
     ) {
         Ok(result) => result,
         Err(err) => return StreamOutcome::HandshakeFailed(err),
@@ -6697,11 +6703,13 @@ fn read_backfill_batch(
     retry_deadline: Option<Instant>,
     decoder: &mut DeltaDecoder,
     initial_last_ts: Option<u64>,
+    latest_only: bool,
 ) -> Result<BackfillReadResult, CollectError> {
     let mut batch = Vec::new();
     let mut batch_last_ts = initial_last_ts;
     let mut session_meta = None;
     let mut retained_bytes = 0_usize;
+    let mut decoded_frames = 0_usize;
     loop {
         let bf_deadline = retry_deadline.or_else(|| Instant::now().checked_add(MID_FRAME_TIMEOUT));
         let Some(raw_msg) = read_msg_with_deadline(stream, shutdown, bf_deadline)? else {
@@ -6715,7 +6723,7 @@ fn read_backfill_batch(
             }
             BackfillMsg::Batch { frames, done } => {
                 for frame in frames {
-                    if batch.len() >= MAX_CLIENT_BACKFILL_FRAMES {
+                    if decoded_frames >= MAX_CLIENT_BACKFILL_FRAMES {
                         return Err(CollectError::Parse(format!(
                             "backfill frame count exceeds client limit ({MAX_CLIENT_BACKFILL_FRAMES})"
                         )));
@@ -6723,24 +6731,37 @@ fn read_backfill_batch(
                     let snap = decoder
                         .decode(frame)
                         .map_err(|err| CollectError::Parse(err.to_string()))?;
+                    decoded_frames = decoded_frames.saturating_add(1);
                     batch_last_ts = Some(snap.timestamp_ms);
-                    retained_bytes = retained_bytes.saturating_add(estimate_snapshot_bytes(&snap));
-                    batch.push(snap);
-                    // Compact frames aging past the recent scrub window immediately so
-                    // 900-frame backfill from legacy daemons never spikes client heap.
-                    if let Some(age_idx) = batch.len().checked_sub(AGED_FULL_RECENT_FRAMES + 1)
-                        && let Some(aged) = batch.get_mut(age_idx)
-                    {
-                        let before_bytes = estimate_snapshot_bytes(aged);
-                        compact_snapshot_processes(aged, AGED_COMPACT_MAX_PROCESSES);
-                        let after_bytes = estimate_snapshot_bytes(aged);
+                    if latest_only {
+                        let snap_bytes = estimate_snapshot_bytes(&snap);
+                        if snap_bytes > MAX_CLIENT_BACKFILL_ESTIMATED_BYTES {
+                            return Err(CollectError::Parse(String::from(
+                                "backfill decoded payload exceeds client memory limit",
+                            )));
+                        }
+                        batch.clear();
+                        batch.push(snap);
+                    } else {
                         retained_bytes =
-                            retained_bytes.saturating_sub(before_bytes.saturating_sub(after_bytes));
-                    }
-                    if retained_bytes > MAX_CLIENT_BACKFILL_ESTIMATED_BYTES {
-                        return Err(CollectError::Parse(String::from(
-                            "backfill decoded payload exceeds client memory limit",
-                        )));
+                            retained_bytes.saturating_add(estimate_snapshot_bytes(&snap));
+                        batch.push(snap);
+                        // Compact frames aging past the recent scrub window immediately so
+                        // 900-frame backfill from legacy daemons never spikes client heap.
+                        if let Some(age_idx) = batch.len().checked_sub(AGED_FULL_RECENT_FRAMES + 1)
+                            && let Some(aged) = batch.get_mut(age_idx)
+                        {
+                            let before_bytes = estimate_snapshot_bytes(aged);
+                            compact_snapshot_processes(aged, AGED_COMPACT_MAX_PROCESSES);
+                            let after_bytes = estimate_snapshot_bytes(aged);
+                            retained_bytes = retained_bytes
+                                .saturating_sub(before_bytes.saturating_sub(after_bytes));
+                        }
+                        if retained_bytes > MAX_CLIENT_BACKFILL_ESTIMATED_BYTES {
+                            return Err(CollectError::Parse(String::from(
+                                "backfill decoded payload exceeds client memory limit",
+                            )));
+                        }
                     }
                 }
                 if done {

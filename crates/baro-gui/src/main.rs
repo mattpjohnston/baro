@@ -596,12 +596,17 @@ fn quit_app_with_flush(
     finish_app_exit(has_fatal_error, cx);
 }
 
-fn startup_overlay_flags(cli: &Cli) -> (bool, bool) {
+fn startup_overlay_flags_with(cli: &Cli, tray_helper_running: bool) -> (bool, bool) {
     let is_offline = cli.open_report.is_some();
     (
         cli.hud && !is_offline && !cli.debug_state,
-        cli.no_tray || is_offline || cli.debug_state,
+        cli.no_tray || is_offline || cli.debug_state || tray_helper_running,
     )
+}
+
+#[cfg(test)]
+fn startup_overlay_flags(cli: &Cli) -> (bool, bool) {
+    startup_overlay_flags_with(cli, false)
 }
 
 fn debug_state_config_for_cli(
@@ -1358,7 +1363,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         not(target_env = "ohos")
     ))]
     ensure_graphical_display()?;
-    let (open_hud, no_tray) = startup_overlay_flags(&cli);
+    let (open_hud, no_tray) = startup_overlay_flags_with(&cli, baro_tray::is_tray_helper_running());
     let mut plan_opt = Some(launch_plan);
     let startup_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let startup_err_handle = Arc::clone(&startup_error);
@@ -1654,6 +1659,10 @@ mod tests {
         assert_eq!(power_cli.tray_readout, TrayReadoutMode::PowerWatts);
         let power_plan = build_launch_plan(&power_cli, &registry, None).expect("power tray plan");
         assert_eq!(power_plan.state.tray_readout, TrayReadoutMode::PowerWatts);
+
+        let hud_cli = Cli::try_parse_from(["baro-gui", "--demo", "--hud"]).expect("hud cli");
+        assert_eq!(startup_overlay_flags_with(&hud_cli, false), (true, false));
+        assert_eq!(startup_overlay_flags_with(&hud_cli, true), (true, true));
     }
 
     #[test]

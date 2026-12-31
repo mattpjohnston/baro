@@ -80,7 +80,7 @@ test -f /usr/lib/systemd/user/barod.service
 test -f /usr/share/applications/baro.desktop
 test -f /usr/share/icons/hicolor/scalable/apps/baro.svg
 test -x /usr/libexec/baro-net-pair
-for b in baro barod baro-gui; do
+for b in baro barod baro-gui baro-tray; do
   ver="$("$b" --version)"
   assert_starts_with "$ver" "${b} " "${PKG_KIND} ${b} --version"
   echo "${PKG_KIND} ${b}: ${ver}"
@@ -110,7 +110,7 @@ if [ "$PKG_KIND" = "deb" ]; then
 else
   dnf remove -y -q baro
 fi
-for p in /usr/bin/baro /usr/bin/barod /usr/bin/baro-gui /usr/libexec/baro-net-pair \
+for p in /usr/bin/baro /usr/bin/barod /usr/bin/baro-gui /usr/bin/baro-tray /usr/libexec/baro-net-pair \
   /usr/lib/systemd/user/barod.service \
   /usr/share/applications/baro.desktop /usr/share/icons/hicolor/scalable/apps/baro.svg \
   /usr/share/doc/baro; do
@@ -135,12 +135,15 @@ assert_starts_with "$ai_gui_ver" "baro-gui " "${PKG_KIND} appimage gui --version
 echo "${PKG_KIND} appimage gui: ${ai_gui_ver}"
 ln -s "$AI" "$WORK/baro"
 ln -s "$AI" "$WORK/barod"
+ln -s "$AI" "$WORK/baro-tray"
 ln -s "$AI" "$WORK/baro-net-pair"
 ai_cli_ver="$("$WORK/baro" --version)"
 assert_starts_with "$ai_cli_ver" "baro " "${PKG_KIND} appimage baro --version"
 echo "${PKG_KIND} appimage cli: ${ai_cli_ver}"
 ai_barod_ver="$("$WORK/barod" --version)"
 assert_starts_with "$ai_barod_ver" "barod " "${PKG_KIND} appimage barod --version"
+ai_tray_ver="$("$WORK/baro-tray" --version)"
+assert_starts_with "$ai_tray_ver" "baro-tray " "${PKG_KIND} appimage baro-tray --version"
 ai_helper_ver="$("$WORK/baro-net-pair" --version)"
 assert_starts_with "$ai_helper_ver" "pair-net-helper " "${PKG_KIND} appimage baro-net-pair --version"
 ai_pair="$(PATH=/usr/bin:/bin "$WORK/baro" pair status --json)"

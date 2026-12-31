@@ -5,6 +5,7 @@
 | Interface | Start here | Current capabilities |
 | --- | --- | --- |
 | Desktop GUI | `baro-gui` | Inspect workloads, scrub history, manage hosts and lenses, open Quick-Glance and the HUD |
+| Tray helper | `baro-tray` | Ambient non-GPU system tray / menu bar indicator launching `baro-gui --no-tray` on demand |
 | Interactive TUI | `baro` | Monitor from a terminal, filter workloads, inspect history and edit hosts and lenses with the keyboard |
 | Scriptable CLI | `baro --once --json` | Capture a snapshot without a display, manage hosts and lenses, and control the local daemon |
 
@@ -233,7 +234,7 @@ The check builds all three executables under `target/release`. To run a local Li
 
 ```bash
 install -d "$HOME/.local/bin"
-install -m 755 target/release/{baro,barod,baro-gui} "$HOME/.local/bin/"
+install -m 755 target/release/{baro,barod,baro-gui,baro-tray} "$HOME/.local/bin/"
 ```
 
 Try the desktop, interactive terminal and CLI with simulated telemetry without installing them.

@@ -10,7 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 CORE = "crates/baro-core/src/lib.rs"
 FFI = "crates/baro-gui/src/overlay_sys.rs"
-MEMBERS = ("baro-core", "baro-collectors", "baro-tui", "baro-gui", "barod")
+MEMBERS = ("baro-core", "baro-collectors", "baro-tui", "baro-gui", "baro-tray", "barod")
 SOURCE = r"""#![forbid(unsafe_code)]
 /* outer /* nested */ #[allow(dead_code)] unsafe {} */
 const QUOTE: u8 = b'"';
@@ -46,7 +46,7 @@ class ArchitectureGate(unittest.TestCase):
                 f'[package]\nname = "{name}"\nversion = "0.1.0"\n[lints]\nworkspace = true\n'
             )
             (crate / "src/lib.rs").write_text("#![forbid(unsafe_code)]\n")
-            if name in ("baro-tui", "baro-gui", "barod"):
+            if name in ("baro-tui", "baro-gui", "baro-tray", "barod"):
                 (crate / "src/main.rs").write_text(
                     "#![forbid(unsafe_code)]\nfn main() {}\n"
                 )
@@ -116,6 +116,12 @@ class ArchitectureGate(unittest.TestCase):
             )
         self.lock()
         self.check_gate("forbidden direct dependency ['baro-collectors'] in 'baro-gui'")
+
+    def test_tray_rejects_gui_and_wayland_dependencies(self):
+        with (self.root / "crates/baro-tray/Cargo.toml").open("a") as manifest:
+            manifest.write('\n[dependencies]\nbaro-gui = { path = "../baro-gui" }\n')
+        self.lock()
+        self.check_gate("forbidden transitive dependency ['baro-gui'] in 'baro-tray'")
 
     def test_process_exit_allowed_only_in_baro_gui_main(self):
         self.lock()
