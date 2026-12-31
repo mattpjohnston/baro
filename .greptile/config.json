@@ -1,0 +1,9 @@
+{
+  "strictness": 2,
+  "commentTypes": ["logic", "syntax"],
+  "autoReview": ["open"],
+  "triggerOnDrafts": false,
+  "statusCheck": true,
+  "excludeAuthors": ["dependabot[bot]", "renovate[bot]"],
+  "ignorePatterns": "dist/**\nbuild/**\n.next/**\nnode_modules/**\npnpm-lock.yaml\npackage-lock.json\nuv.lock\nCargo.lock\ngo.sum\n*.generated.*\n.cursor/skills/**\n.cursor/pstack-fallback/**\ndocs/evidence/**\ntarget/**"
+}
