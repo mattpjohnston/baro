@@ -152,7 +152,7 @@ fn macos_collector_satisfies_contract_and_latency_budget_on_real_host() {
     assert!(third.memory.major_faults_per_sec.is_none());
     assert!(third.memory.oom_kills_delta.is_none());
     assert!(third.storage.queue_depth.is_none());
-    assert!(third.cgroups.is_empty());
+    assert_eq!(third.cgroups, [] as [baro_core::types::CgroupSample; 0]);
 }
 
 #[cfg(target_os = "windows")]
@@ -365,7 +365,7 @@ fn windows_collector_satisfies_contract_and_reads_remote_child_peb_on_real_host(
     assert!(third.memory.major_faults_per_sec.is_none());
     assert!(third.memory.oom_kills_delta.is_none());
     assert!(third.storage.queue_depth.is_none());
-    assert!(third.cgroups.is_empty());
+    assert_eq!(third.cgroups, [] as [baro_core::types::CgroupSample; 0]);
 }
 
 #[test]

@@ -361,8 +361,8 @@ impl CgroupV2Collector {
                 continue;
             };
             let meta_key = (meta.nlink(), meta.mtime(), meta.mtime_nsec());
-            let children = if depth >= MAX_CGROUP_DEPTH {
-                Vec::new()
+            let children_opt = if depth >= MAX_CGROUP_DEPTH {
+                Some(Vec::new())
             } else {
                 self.read_children_cached(
                     &dir,
@@ -373,10 +373,14 @@ impl CgroupV2Collector {
                     now,
                 )
             };
-            let is_leaf = children.is_empty();
+            let is_leaf = children_opt.as_ref().is_some_and(Vec::is_empty);
             if depth > 0 {
-                if is_leaf {
-                    let _ = self.known_leaves.insert(dir.clone());
+                if let Some(ref children) = children_opt {
+                    if children.is_empty() {
+                        let _ = self.known_leaves.insert(dir.clone());
+                    } else {
+                        let _ = self.known_leaves.remove(&dir);
+                    }
                 } else {
                     let _ = self.known_leaves.remove(&dir);
                 }
@@ -387,7 +391,9 @@ impl CgroupV2Collector {
                     fresh_dt_secs: dir_fresh_dt,
                 });
             }
-            if depth < MAX_CGROUP_DEPTH {
+            if depth < MAX_CGROUP_DEPTH
+                && let Some(children) = children_opt
+            {
                 for (child, child_fresh_dt) in children.into_iter().rev() {
                     queue.push((child, depth + 1, child_fresh_dt));
                 }
@@ -405,13 +411,13 @@ impl CgroupV2Collector {
         can_mark_fresh: bool,
         full_rescan: bool,
         now: Instant,
-    ) -> Vec<(PathBuf, Option<f64>)> {
+    ) -> Option<Vec<(PathBuf, Option<f64>)>> {
         let (nlink, mtime, mtime_nsec) = meta_key;
         // On POSIX/kernfs, `nlink == 2` guarantees zero subdirectories; `nlink == 1` (e.g. btrfs)
         // never carries subdirectory counts so we fall through and scan safely.
         if nlink == 2 {
             let _ = self.dir_cache.remove(dir);
-            return Vec::new();
+            return Some(Vec::new());
         }
         let metadata_unchanged = nlink > 2
             && self.dir_cache.get(dir).is_some_and(|cached| {
@@ -422,24 +428,30 @@ impl CgroupV2Collector {
             && let Some(cached) = self.dir_cache.get_mut(dir)
         {
             cached.last_verified_at = now;
-            return cached
-                .children
-                .iter()
-                .map(|child| (child.clone(), None))
-                .collect();
+            return Some(
+                cached
+                    .children
+                    .iter()
+                    .map(|child| (child.clone(), None))
+                    .collect(),
+            );
         }
 
+        let Ok(read_dir) = fs::read_dir(dir) else {
+            // Never cache a failed listing (e.g. EMFILE) as empty; drop it so recovery starts
+            // baseline-only instead of marking every existing child fresh.
+            let _ = self.dir_cache.remove(dir);
+            return None;
+        };
         let mut children = Vec::new();
-        if let Ok(read_dir) = fs::read_dir(dir) {
-            for entry in read_dir.flatten() {
-                if entry.file_name().as_bytes().ends_with(b".mount") {
-                    continue;
-                }
-                if let Ok(ft) = entry.file_type()
-                    && ft.is_dir()
-                {
-                    children.push(entry.path());
-                }
+        for entry in read_dir.flatten() {
+            if entry.file_name().as_bytes().ends_with(b".mount") {
+                continue;
+            }
+            if let Ok(ft) = entry.file_type()
+                && ft.is_dir()
+            {
+                children.push(entry.path());
             }
         }
         children.sort();
@@ -477,7 +489,7 @@ impl CgroupV2Collector {
                 last_verified_at: now,
             },
         );
-        result
+        Some(result)
     }
 
     fn poll_cpu_pass(

@@ -984,6 +984,17 @@ impl LinuxCollector {
     }
 }
 
+fn collect_allowed_io_devs(
+    disk_devices: &[DiskDeviceRaw],
+    prev_disks: Option<&(HashMap<String, DiskDeviceRaw>, Instant)>,
+) -> Vec<(u32, u32)> {
+    if disk_devices.is_empty() {
+        prev_disks.map_or_default(|(map, _)| map.values().map(|d| (d.major, d.minor)).collect())
+    } else {
+        disk_devices.iter().map(|d| (d.major, d.minor)).collect()
+    }
+}
+
 impl Collector for LinuxCollector {
     fn collect(&mut self) -> Result<SystemSnapshot, CollectError> {
         let start = Instant::now();
@@ -1050,8 +1061,7 @@ impl Collector for LinuxCollector {
             self.last_shed_epoch = self.fd_cache.shed_epoch;
             self.cgroup_collector.shed_fds(self.fd_cache.budget.cgroup);
         }
-        let allowed_io_devs: Vec<(u32, u32)> =
-            disk_devices.iter().map(|d| (d.major, d.minor)).collect();
+        let allowed_io_devs = collect_allowed_io_devs(&disk_devices, self.prev_disks.as_ref());
         let cgroups = self.cgroup_collector.collect(
             self.tick_counter,
             vmstat_rates.oom_kills_delta.unwrap_or(0),
