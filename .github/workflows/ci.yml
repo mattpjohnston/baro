@@ -5,6 +5,7 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 permissions:
@@ -22,6 +23,7 @@ concurrency:
 jobs:
   hygiene:
     name: Hygiene (secrets)
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-slim
     timeout-minutes: 10
     steps:
@@ -38,6 +40,7 @@ jobs:
 
   verify:
     name: Full gate (Linux)
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -68,7 +71,7 @@ jobs:
 
   changes:
     name: Detect platform-sensitive changes
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
     runs-on: ubuntu-slim
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
@@ -166,8 +169,10 @@ jobs:
     if: >-
       !cancelled() && (
         github.event_name != 'pull_request' ||
-        needs.changes.result != 'success' ||
-        needs.changes.outputs.rust == 'true'
+        (!github.event.pull_request.draft && (
+          needs.changes.result != 'success' ||
+          needs.changes.outputs.rust == 'true'
+        ))
       )
     strategy:
       fail-fast: false
@@ -217,8 +222,10 @@ jobs:
     if: >-
       !cancelled() && (
         github.event_name != 'pull_request' ||
-        needs.changes.result != 'success' ||
-        needs.changes.outputs.package == 'true'
+        (!github.event.pull_request.draft && (
+          needs.changes.result != 'success' ||
+          needs.changes.outputs.package == 'true'
+        ))
       )
     strategy:
       fail-fast: false
