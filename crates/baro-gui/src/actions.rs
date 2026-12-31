@@ -50,6 +50,7 @@ pub enum GuiAction {
     OpenSettingsBackup,
     DiagnoseHost,
     ToggleFleetOverview,
+    ToggleSizing,
     OpenReportPreview,
     CloseReportPreview,
     CopyReportJson,
@@ -106,6 +107,7 @@ pub fn map_workspace_key(
         "i" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::ToggleShowAllIdle),
         "r" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::OpenReportPreview),
         "f" | "F" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::ToggleFleetOverview),
+        "s" | "S" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::ToggleSizing),
         "h" if !is_held => WorkspaceKeyOutcome::CycleHost,
         "escape" if !is_held => WorkspaceKeyOutcome::Escape,
         _ => WorkspaceKeyOutcome::Ignore,
@@ -211,6 +213,12 @@ pub fn build_palette_commands(
         ),
         ("Host", "Manage hosts", "", GuiAction::OpenManageHosts),
         ("Host", "Diagnose host", "", GuiAction::DiagnoseHost),
+        (
+            "Host",
+            "Hardware sizing report",
+            "S",
+            GuiAction::ToggleSizing,
+        ),
         ("Help", "Getting started", "?", GuiAction::Guide),
         ("Help", "About Baro", "", GuiAction::About),
     ] {

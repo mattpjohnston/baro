@@ -2408,6 +2408,7 @@ impl GuiState {
             | GuiAction::OpenSettingsBackup
             | GuiAction::DiagnoseHost
             | GuiAction::ToggleFleetOverview
+            | GuiAction::ToggleSizing
             | GuiAction::CopyReportJson
             | GuiAction::CopyReportSummary => {}
             GuiAction::CycleHudCorner => self.hud_corner = self.hud_corner.cycle(),

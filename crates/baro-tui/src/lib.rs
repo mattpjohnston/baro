@@ -16,6 +16,8 @@ pub mod pair_cli;
 pub mod prefs_cli;
 pub mod report_cli;
 pub mod settings;
+pub mod sizing_cli;
+pub mod sizing_ui;
 pub mod theme;
 pub mod ui;
 mod ui_manage;

@@ -15,6 +15,7 @@ baro-collectors.workspace = true
 baro-core.workspace = true
 clap.workspace = true
 getrandom.workspace = true
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 subtle.workspace = true

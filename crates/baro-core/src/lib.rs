@@ -22,6 +22,7 @@ pub mod report;
 mod report_redact;
 pub mod settings;
 pub mod sim;
+pub mod sizing;
 pub mod theme;
 pub mod types;
 pub mod workloads;

@@ -121,6 +121,14 @@ Read-only diagnostics (`baro.diagnostics.v1`) inspect a local or remote `barod` 
 - **Terminal** — Press `d` in the host switcher (`h`) or inspector (`i`). Scroll with `j`/`k` or arrows, press `/` to filter logs, `r` to refresh, and Escape to close.
 - **Command line** — `baro diagnose [<host>] [--json] [--socket <path>] [--tcp <addr>] [--demo] [--demo-scenario <scenario>]`. Exit `0` means healthy, `3` means degraded/stale/missing/partial, `1` means unreachable or denied, and `2` means usage error.
 
+## Hardware sizing and 30-day history
+
+When running as the default local daemon (or when passed `--rollup-db <path>`), `barod` persists bounded 30-day rollups (`10s` for 48h, `1m` for 7d, `5m` for 30d, top leaf cgroups, and pressure/OOM events) in a local SQLite WAL database (`0o600`, 32 MiB cap). Pass `--no-rollup-db` to disable persistence. All three interfaces render the same `baro.sizing.v1` report:
+
+- **Desktop** — Click **Sizing** in the toolbar, press `S`, or choose **Hardware sizing report** from the command palette. Switch between `48h`, `7d`, and `30d` or refresh without leaving the workspace.
+- **Terminal** — Press `S` to open Hardware sizing (`2` `48h`, `7` `7d`, `3` `30d`, `j`/`k` scroll, `r` refresh, `Esc`/`S` close).
+- **Command line** — `baro sizing [--window 48h|7d|30d | --from <MS> --to <MS>] [--cgroup <PATTERN>] [--db <PATH>] [--demo] [--demo-scenario ml|agents|gaming] [--json]`. Use `--from`, `--to`, and `--cgroup` (exact path, substring, or `*` glob) to correlate a workload or run against host pressure.
+
 ## Back up and move settings
 
 A versioned backup (`baro.settings_backup.v1`) carries client preferences, lenses, per-host lens choices and the saved hosts you pick. It never carries daemon settings, pairing keys or `pair://` trust, access grants, device policy, tokens, `unix://` socket paths or telemetry. Importing writes local files only and marks newly restored hosts inactive until you enable them (`baro hosts enable <label>`, `c` in TUI Manage hosts, or **Connect** in GUI Manage hosts). Editing, renaming or pairing over an imported route keeps the host inactive. Importing never runs remote operations or imports device trust. Pair again on the new machine for `pair://` routes.
