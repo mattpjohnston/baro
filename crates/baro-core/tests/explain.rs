@@ -473,6 +473,7 @@ fn cgroup_only_stall_flows_through_fleet_comparison_and_redacted_report() {
     assert_eq!(row.health, Some(HealthState::Stalled));
     assert_eq!(row.pressure.domain, FleetPressureDomain::Memory);
     assert_eq!(row.pressure.title, "Cgroup memory pressure");
+    assert_eq!(row.pressure.compact, "Cgroup memory pressure");
 
     let cmp = compare(&before, &after).expect("comparison");
     assert_eq!(cmp.before_health, HealthState::Healthy);
@@ -506,4 +507,90 @@ fn cgroup_only_stall_flows_through_fleet_comparison_and_redacted_report() {
         !detail.contains("secret123"),
         "private token must be redacted in report detail: {detail}"
     );
+}
+
+#[test]
+fn fleet_domain_and_compact_match_winning_banner_in_mixed_states() {
+    use baro_core::fleet::{
+        FleetConnection, FleetConnectionKind, FleetHostRow, FleetPressureDomain, FleetRowInput,
+    };
+    use baro_core::network::{Direction, InterfaceInterval, InterfaceKind, NetworkEvidence};
+    use baro_core::types::HostId;
+
+    let observe = |snap: &SystemSnapshot| {
+        FleetHostRow::from_observation(FleetRowInput {
+            origin_key: String::from("local"),
+            label: HostId::new("linux-ml").expect("host id"),
+            endpoint_fingerprint: None,
+            connection: FleetConnection {
+                kind: FleetConnectionKind::Local,
+                transport: None,
+                rtt_ms: None,
+                detail: None,
+            },
+            snapshot: Some(snap),
+            sample_age_ms: Some(0),
+            stale_after_ms: 10_000,
+            history_frames: Some(2),
+            openable: true,
+        })
+    };
+
+    let pressured_net = || NetworkEvidence {
+        interval: InterfaceInterval {
+            interface: String::from("eth0"),
+            kind: InterfaceKind::Ethernet,
+            direction: Direction::Receive,
+            packets: 1_000,
+            drops: 50,
+            errors: 0,
+        },
+        interval_ms: 1_000,
+        age_ms: 0,
+        sustained_ms: 3_000,
+        health: HealthState::Pressured,
+        recovering: false,
+    };
+
+    // 1. Network pressured + leaf cgroup CPU throttled -> Network wins, not Cpu.
+    let mut net_plus_cg_cpu = healthy_linux_snapshot();
+    net_plus_cg_cpu.network.drops_per_sec = 50;
+    net_plus_cg_cpu.network.evidence = Some(pressured_net());
+    let mut throttled_cg = leaf_cgroup("/user.slice/worker.scope");
+    throttled_cg.cpu_pct = NonNegF32::new(20.0);
+    throttled_cg.cpu_throttled_pct = Some(NonNegF32::new(40.0));
+    net_plus_cg_cpu.cgroups.push(throttled_cg);
+    let r1 = observe(&net_plus_cg_cpu);
+    assert_eq!(r1.pressure.domain, FleetPressureDomain::Network);
+    assert_eq!(r1.pressure.title, "Network pressure");
+
+    // 2. Network pressured + GPU VRAM 96% -> Network wins, not Gpu / "GPU I/O wait".
+    let mut net_plus_vram = healthy_linux_snapshot();
+    net_plus_vram.network.drops_per_sec = 50;
+    net_plus_vram.network.evidence = Some(pressured_net());
+    net_plus_vram.gpus[0].vram_used = Bytes((16_u64 * 1_073_741_824 * 96).div_ceil(100));
+    net_plus_vram.gpus[0].throttled = false;
+    let r2 = observe(&net_plus_vram);
+    assert_eq!(r2.pressure.domain, FleetPressureDomain::Network);
+    assert_eq!(r2.pressure.title, "Network pressure");
+
+    // 3. Host CPU PSI 25% + leaf cgroup memory stall -> Memory verdict wins cleanly.
+    let mut cpu_plus_cg_mem = healthy_linux_snapshot();
+    cpu_plus_cg_mem.cpu.psi = Some(PsiMetric::new(Percent::new(25.0), Percent::ZERO));
+    let mut mem_cg = leaf_cgroup("/user.slice/oom-risk.scope");
+    mem_cg.memory_psi = Some(PsiMetric::new(Percent::new(12.0), Percent::new(6.0)));
+    mem_cg.memory_max_events_delta = 1;
+    cpu_plus_cg_mem.cgroups.push(mem_cg);
+    let r3 = observe(&cpu_plus_cg_mem);
+    assert_eq!(r3.pressure.domain, FleetPressureDomain::Memory);
+    assert_eq!(r3.pressure.title, "Cgroup memory pressure");
+    assert_eq!(r3.pressure.compact, "Cgroup memory pressure");
+
+    // 4. GPU VRAM 96% without throttling -> GPU verdict shows VRAM%, never "GPU I/O wait".
+    let mut vram_only = healthy_linux_snapshot();
+    vram_only.gpus[0].vram_used = Bytes((16_u64 * 1_073_741_824 * 96).div_ceil(100));
+    vram_only.gpus[0].throttled = false;
+    let r4 = observe(&vram_only);
+    assert_eq!(r4.pressure.domain, FleetPressureDomain::Gpu);
+    assert_eq!(r4.pressure.compact, "GPU VRAM 96%");
 }

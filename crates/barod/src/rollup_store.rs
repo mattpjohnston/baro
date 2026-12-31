@@ -599,7 +599,7 @@ impl RollupAggregator {
             } else {
                 String::from("Host entered Stalled state")
             };
-            let cgroup_path = (banner.title == eval.verdict.headline
+            let cgroup_path = (banner.from_verdict
                 && eval.verdict.scope == baro_core::explain::VerdictScope::Cgroup)
                 .then(|| {
                     eval.verdict

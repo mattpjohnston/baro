@@ -235,6 +235,8 @@ pub struct BannerVerdict<'a> {
     pub state: HealthState,
     pub title: &'a str,
     pub detail: &'a str,
+    /// `true` when `ev.verdict` won the banner, `false` when `ev.anomaly` won.
+    pub from_verdict: bool,
 }
 
 fn banner_verdict_from_parts<'a>(
@@ -246,6 +248,7 @@ fn banner_verdict_from_parts<'a>(
             state: verdict.state,
             title: verdict.headline.as_str(),
             detail: verdict.detail.as_str(),
+            from_verdict: true,
         };
     }
     if let Some(a) = anomaly
@@ -257,6 +260,7 @@ fn banner_verdict_from_parts<'a>(
             state: a.state,
             title: a.title.as_str(),
             detail: a.detail.as_str(),
+            from_verdict: false,
         };
     }
     if verdict.is_bottleneck() {
@@ -264,6 +268,7 @@ fn banner_verdict_from_parts<'a>(
             state: verdict.state,
             title: verdict.headline.as_str(),
             detail: verdict.detail.as_str(),
+            from_verdict: true,
         };
     }
     if let Some(a) = anomaly {
@@ -271,12 +276,14 @@ fn banner_verdict_from_parts<'a>(
             state: a.state,
             title: a.title.as_str(),
             detail: a.detail.as_str(),
+            from_verdict: false,
         };
     }
     BannerVerdict {
         state: verdict.state,
         title: verdict.headline.as_str(),
         detail: verdict.detail.as_str(),
+        from_verdict: true,
     }
 }
 
@@ -1089,14 +1096,14 @@ fn rw_mix_label(read_bps: u64, write_bps: u64) -> &'static str {
     }
 }
 
-fn ratio_pct(num: u64, den: u64) -> Option<f32> {
+pub(crate) fn ratio_pct(num: u64, den: u64) -> Option<f32> {
     if den == 0 {
         return None;
     }
     Some(((u128::from(num) as f64 / u128::from(den) as f64) * 100.0).clamp(0.0, 100.0) as f32)
 }
 
-fn max_gpu_vram_pct(snapshot: &SystemSnapshot) -> Option<f32> {
+pub(crate) fn max_gpu_vram_pct(snapshot: &SystemSnapshot) -> Option<f32> {
     snapshot
         .gpus
         .iter()
