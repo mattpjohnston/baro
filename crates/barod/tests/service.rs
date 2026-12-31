@@ -3,15 +3,22 @@
 
 use std::fs;
 use std::path::Path;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use std::time::{Duration, Instant};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
 use baro_core::sizing::SizingWindow;
+#[cfg(unix)]
 use barod::rollup_store::query_sizing_report;
+#[cfg(unix)]
+use barod::service::reject_if_symlink;
 use barod::service::{
-    LAUNCHD_LABEL, WINDOWS_TASK_NAME, escape_systemd_exec_arg, escape_xml, reject_if_symlink,
-    render_launchd_plist, render_systemd_unit, render_windows_task_xml,
-    stabilize_service_exec_path, write_text_atomic_checked,
+    LAUNCHD_LABEL, WINDOWS_TASK_NAME, escape_systemd_exec_arg, escape_xml, render_launchd_plist,
+    render_systemd_unit, render_windows_task_xml, stabilize_service_exec_path,
+    write_text_atomic_checked,
 };
 
 fn unique_tmp_dir(tag: &str) -> std::path::PathBuf {
