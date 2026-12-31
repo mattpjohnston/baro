@@ -741,6 +741,43 @@ class TestLinuxBundles(unittest.TestCase):
         self.assertEqual(url_types[0]["CFBundleURLSchemes"], ["baro"])
         self.assertEqual(url_types[0]["CFBundleTypeRole"], "Viewer")
 
+    def test_service_assets_stage_and_parse(self) -> None:
+        import tempfile
+        import xml.etree.ElementTree as ET
+
+        plist_path = ROOT / "packaging" / "com.github.mattpjohnston.barod.plist"
+        decoded = plistlib.loads(plist_path.read_bytes())
+        self.assertEqual(decoded["Label"], "com.github.mattpjohnston.barod")
+        self.assertTrue(decoded["RunAtLoad"])
+
+        xml_path = ROOT / "packaging" / "barod-windows-task.xml"
+        tree = ET.fromstring(xml_path.read_text(encoding="utf-8"))
+        self.assertTrue(tree.tag.endswith("Task"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp) / "stage"
+            fhs = Path(tmp) / "fhs"
+            stage.mkdir()
+            for name in ("baro", "barod", "baro-gui", "baro-net-pair"):
+                (stage / name).write_bytes(b"bin")
+            for name in (
+                "baro.desktop",
+                "baro.svg",
+                "barod.service",
+                "README.txt",
+                "RELEASE.md",
+                "build.txt",
+                "LICENSE-MIT",
+                "LICENSE-APACHE",
+                "THIRD-PARTY-NOTICES.txt",
+            ):
+                (stage / name).write_text("ok\n", encoding="utf-8")
+            self.pkg.stage_linux_fhs(stage, fhs)
+            unit = fhs / "usr" / "lib" / "systemd" / "user" / "barod.service"
+            self.assertTrue(unit.is_file())
+            spec = self.pkg.render_rpm_spec("0.1.0-alpha.11", fhs)
+            self.assertIn('"/usr/lib/systemd/user/barod.service"\n', spec)
+
 
 if __name__ == "__main__":
     unittest.main()

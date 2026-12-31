@@ -11,4 +11,5 @@ pub mod preferences;
 pub mod remote_config;
 pub mod rollup_store;
 pub mod server;
+pub mod service;
 pub mod settings;

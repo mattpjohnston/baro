@@ -180,6 +180,19 @@ pub struct DaemonServer {
     collector_thread: Option<JoinHandle<()>>,
 }
 
+/// Thread-safe handle allowing OS signal handlers to trigger graceful daemon shutdown.
+#[derive(Clone, Debug)]
+pub struct ShutdownHandle {
+    shared: Arc<DaemonShared>,
+}
+
+impl ShutdownHandle {
+    /// Signals the daemon collector loop, accept loops, and rollup writer to flush and stop.
+    pub fn request_shutdown(&self) {
+        request_shutdown(&self.shared);
+    }
+}
+
 /// Authorization privilege bound to the transport listener serving a `barod` client stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClientPrivilege {
@@ -367,6 +380,14 @@ impl DaemonServer {
     /// Requests graceful shutdown and notifies blocked subscribers.
     pub fn shutdown(&self) {
         request_shutdown(&self.shared);
+    }
+
+    /// Returns a cloneable handle that can trigger graceful shutdown from signal threads.
+    #[must_use]
+    pub fn shutdown_handle(&self) -> ShutdownHandle {
+        ShutdownHandle {
+            shared: Arc::clone(&self.shared),
+        }
     }
 
     /// Records a redacted warning about persistent rollup storage in daemon diagnostics.
@@ -965,10 +986,8 @@ fn collector_loop<C: Collector>(collector: &mut C, shared: &Arc<DaemonShared>) {
         Err(p) => p.into_inner().take(),
     };
     if let Some(mut rt) = runtime {
-        if let Some(batch) = rt.aggregator.flush_all() {
-            rt.writer.enqueue(batch);
-        }
-        rt.writer.shutdown();
+        let final_batch = rt.aggregator.flush_all();
+        rt.writer.flush_and_shutdown(final_batch);
     }
 }
 

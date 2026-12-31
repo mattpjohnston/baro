@@ -38,11 +38,11 @@ Linux x86-64 and macOS Apple Silicon (verifies SHA-256 and installs `baro`, `bar
 curl -fsSL https://raw.githubusercontent.com/mattpjohnston/baro/main/install.sh | sh
 ```
 
-Pass `--no-desktop` on Linux to skip installing the `.desktop` launcher and icon.
+Pass `--no-desktop` on Linux to skip installing the `.desktop` launcher and icon, or `--install-service` to enable and start the per-user background `barod` service immediately.
 
 Starting after `0.1.0-alpha.8`, Linux x86-64 releases also ship native `.deb`, `.rpm`, and `.AppImage` bundles on [GitHub Releases](https://github.com/mattpjohnston/baro/releases) (each with `baro`, `barod`, `baro-gui`, `baro-net-pair`, `baro.desktop`, and `baro.svg`, verified in `SHA256SUMS.txt`).
 
-Windows 11 x64 (verifies SHA-256, installs `baro.exe`, `barod.exe`, `baro-gui.exe`, and `baro-net-pair.exe` to `%LOCALAPPDATA%\Programs\Baro`, adds User `PATH`, and creates a Start Menu shortcut):
+Windows 11 x64 (verifies SHA-256, installs `baro.exe`, `barod.exe`, `baro-gui.exe`, and `baro-net-pair.exe` to `%LOCALAPPDATA%\Programs\Baro`, adds User `PATH`, and creates a Start Menu shortcut; set `$env:BARO_INSTALL_SERVICE="1"` to register the per-user logon task):
 
 ```powershell
 irm https://raw.githubusercontent.com/mattpjohnston/baro/main/install.ps1 | iex
@@ -68,7 +68,7 @@ Baro checks the system contrast and motion preferences at launch and when the ma
 
 If Baro cannot connect at launch, it can sample locally. If the daemon stops, the last readings can stay on screen while Baro reconnects. Open local daemon settings with Ctrl+, (Cmd+, on macOS) on the desktop or `,` in the TUI. In either interface, press `s` to start, `x` to review a stop, or `r` to review a restart. Enter confirms and Escape cancels. Stopping or restarting clears the local daemon’s buffered history, including when you are looking at another host.
 
-In a script, use `baro server start`, `baro server status`, `baro server stop` and `baro server restart`. Restart requires a running daemon.
+In a script, use `baro server start`, `baro server status`, `baro server stop`, `baro server restart`, `baro server install` (`--print` or `--json`), and `baro server uninstall` (`--json`). Restart requires a running daemon. `baro server install` configures a per-user `systemd --user` unit on Linux, a `launchd` LaunchAgent on macOS, or a non-elevated Task Scheduler logon task (`\Baro\barod` launching `baro-gui.exe --ensure-daemon`) on Windows; TUI Settings (`,`, `i`/`u`) and GUI Daemon settings (`Ctrl+,`/`Cmd+,`, **Enable at login** / **Disable service**) manage the same service.
 
 In a terminal, `NO_COLOR=1 baro` keeps a marker beside the selected workload. For scripts and pipes use `baro --once` or `baro --once --json`. Diagnostics go to stderr.
 

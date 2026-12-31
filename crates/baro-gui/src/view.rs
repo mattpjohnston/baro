@@ -8136,6 +8136,26 @@ impl BaroGuiView {
         }
     }
 
+    fn install_settings_service(&mut self, cx: &mut Context<Self>) {
+        if self.settings.begin_install_service() {
+            self.run_lifecycle(
+                cx,
+                SettingsBackend::install_service,
+                SettingsEditor::finish_install_service,
+            );
+        }
+    }
+
+    fn confirm_settings_uninstall_service(&mut self, cx: &mut Context<Self>) {
+        if self.settings.confirm_uninstall_service() {
+            self.run_lifecycle(
+                cx,
+                SettingsBackend::uninstall_service,
+                SettingsEditor::finish_uninstall_service,
+            );
+        }
+    }
+
     fn confirm_settings_restart(&mut self, cx: &mut Context<Self>) {
         if let Some(expected) = self.settings.confirm_restart() {
             let backend = self.active_settings_backend.clone();
@@ -8203,6 +8223,9 @@ impl BaroGuiView {
             "enter" => match self.settings.confirm {
                 Some(SettingsConfirm::Restart) => self.confirm_settings_restart(cx),
                 Some(SettingsConfirm::Stop) => self.confirm_settings_stop(cx),
+                Some(SettingsConfirm::UninstallService) => {
+                    self.confirm_settings_uninstall_service(cx);
+                }
                 None => self.save_settings(cx),
             },
             "backspace" => {
@@ -8214,6 +8237,10 @@ impl BaroGuiView {
             }
             "r" if plain => {
                 self.settings.request_restart();
+            }
+            "i" if plain => self.install_settings_service(cx),
+            "u" if plain => {
+                self.settings.request_uninstall_service();
             }
             "d" if plain => self.settings.reset_to_defaults(),
             "g" if plain && self.settings.begin_reload() => {
@@ -8350,6 +8377,8 @@ impl BaroGuiView {
             SettingsBusy::Starting => ("Starting...", pal.text_muted),
             SettingsBusy::Stopping => ("Stopping...", pal.text_muted),
             SettingsBusy::Restarting => ("Restarting...", pal.text_muted),
+            SettingsBusy::InstallingService => ("Enabling service...", pal.text_muted),
+            SettingsBusy::UninstallingService => ("Removing service...", pal.text_muted),
             SettingsBusy::Idle | SettingsBusy::Saving => match &ed.active {
                 Some(Ok(_)) => ("Running", pal.text_secondary),
                 Some(Err(_)) => ("Unavailable", pal.text_secondary),
@@ -8438,6 +8467,66 @@ impl BaroGuiView {
             .child(btns)
     }
 
+    fn render_service_controls(
+        &self,
+        pal: &GuiPalette,
+        radius: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let ed = &self.settings;
+        let (label, installed) = ed
+            .service
+            .as_ref()
+            .map_or((String::from("checking..."), false), |svc| {
+                (svc.short_label(), svc.is_installed())
+            });
+        let status_text = format!("Background service · {label}");
+        let btn = if installed {
+            toolbar_btn(
+                "settings-service-uninstall-btn",
+                "Disable service  U",
+                false,
+                pal,
+                radius,
+                cx.listener(|this, _, _, cx| {
+                    this.settings.request_uninstall_service();
+                    cx.notify();
+                }),
+            )
+        } else {
+            toolbar_btn(
+                "settings-service-install-btn",
+                "Enable at login  I",
+                false,
+                pal,
+                radius,
+                cx.listener(|this, _, _, cx| {
+                    this.install_settings_service(cx);
+                    cx.notify();
+                }),
+            )
+        };
+        div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .id("settings-service-status")
+                    .role(gpui::Role::Status)
+                    .aria_label(status_text.clone())
+                    .aria_value(status_text.clone())
+                    .whitespace_nowrap()
+                    .text_xs()
+                    .text_color(pal.text_secondary)
+                    .child(status_text),
+            )
+            .child(btn)
+    }
+
     fn render_settings_actions(
         &self,
         pal: &GuiPalette,
@@ -8459,6 +8548,9 @@ impl BaroGuiView {
                 .flex_col()
                 .gap_2()
                 .child(self.render_daemon_controls(pal, radius, cx))
+                .when(!ed.is_remote, |this| {
+                    this.child(self.render_service_controls(pal, radius, cx))
+                })
                 .child(
                     div()
                         .pt_2()
@@ -8512,14 +8604,18 @@ impl BaroGuiView {
         }
     }
 
-    fn render_settings_confirm(
+    fn settings_confirm_copy(
         confirm: SettingsConfirm,
         ed: &SettingsEditor,
-        pal: &GuiPalette,
-        radius: f32,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let (warning_id, selector, aria_label, warning, confirm_id, confirm_label) = match confirm {
+    ) -> (
+        &'static str,
+        &'static str,
+        String,
+        String,
+        &'static str,
+        &'static str,
+    ) {
+        match confirm {
             SettingsConfirm::Stop => (
                 "stop-warning",
                 "baro-settings-stop-warning",
@@ -8530,37 +8626,55 @@ impl BaroGuiView {
                 "settings-confirm-stop-btn",
                 "Stop and clear history  Enter",
             ),
-            SettingsConfirm::Restart => {
-                if ed.is_remote {
-                    let hid = ed
-                        .verified_host_id
-                        .as_ref()
-                        .map_or("unverified", baro_core::types::HostId::as_str);
-                    (
-                        "restart-warning",
-                        "baro-settings-restart-warning",
-                        format!("Restart {}?", ed.target_label),
-                        format!(
-                            "Restarting {} ({hid}) clears its in-memory history while keeping the pairing endpoint live.",
-                            ed.target_label
-                        ),
-                        "settings-confirm-restart-btn",
-                        "Restart and clear history  Enter",
-                    )
-                } else {
-                    (
-                        "restart-warning",
-                        "baro-settings-restart-warning",
-                        String::from("Restart local daemon?"),
-                        String::from(
-                            "Restarting clears the local daemon's in-memory history. Peer connections are not affected.",
-                        ),
-                        "settings-confirm-restart-btn",
-                        "Restart and clear history  Enter",
-                    )
-                }
+            SettingsConfirm::UninstallService => (
+                "uninstall-service-warning",
+                "baro-settings-uninstall-service-warning",
+                String::from("Disable background service?"),
+                String::from(
+                    "Removing the login service disables autostart and stops the local daemon (clearing in-memory history; SQLite rollups are kept).",
+                ),
+                "settings-confirm-uninstall-service-btn",
+                "Disable and stop  Enter",
+            ),
+            SettingsConfirm::Restart if ed.is_remote => {
+                let hid = ed
+                    .verified_host_id
+                    .as_ref()
+                    .map_or("unverified", baro_core::types::HostId::as_str);
+                (
+                    "restart-warning",
+                    "baro-settings-restart-warning",
+                    format!("Restart {}?", ed.target_label),
+                    format!(
+                        "Restarting {} ({hid}) clears its in-memory history while keeping the pairing endpoint live.",
+                        ed.target_label
+                    ),
+                    "settings-confirm-restart-btn",
+                    "Restart and clear history  Enter",
+                )
             }
-        };
+            SettingsConfirm::Restart => (
+                "restart-warning",
+                "baro-settings-restart-warning",
+                String::from("Restart local daemon?"),
+                String::from(
+                    "Restarting clears the local daemon's in-memory history. Peer connections are not affected.",
+                ),
+                "settings-confirm-restart-btn",
+                "Restart and clear history  Enter",
+            ),
+        }
+    }
+
+    fn render_settings_confirm(
+        confirm: SettingsConfirm,
+        ed: &SettingsEditor,
+        pal: &GuiPalette,
+        radius: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let (warning_id, selector, aria_label, warning, confirm_id, confirm_label) =
+            Self::settings_confirm_copy(confirm, ed);
         div()
             .flex()
             .flex_col()
@@ -8604,6 +8718,9 @@ impl BaroGuiView {
                             match confirm {
                                 SettingsConfirm::Stop => this.confirm_settings_stop(cx),
                                 SettingsConfirm::Restart => this.confirm_settings_restart(cx),
+                                SettingsConfirm::UninstallService => {
+                                    this.confirm_settings_uninstall_service(cx);
+                                }
                             }
                             cx.notify();
                         }),
@@ -8668,6 +8785,16 @@ impl BaroGuiView {
                 } else {
                     String::from("Restarting the local daemon...")
                 },
+                pal.text_muted,
+                false,
+            )),
+            SettingsBusy::InstallingService => Some((
+                String::from("Enabling background service..."),
+                pal.text_muted,
+                false,
+            )),
+            SettingsBusy::UninstallingService => Some((
+                String::from("Removing background service..."),
                 pal.text_muted,
                 false,
             )),

@@ -117,6 +117,11 @@ class RenderTapTests(unittest.TestCase):
             self.assertIn('version "0.1.0-alpha.5"', cask)
             self.assertIn(f'sha256 "{"a" * 64}"', cask)
             self.assertIn('binary "#{appdir}/Baro.app/Contents/MacOS/barod"', cask)
+            self.assertIn('launchctl: "com.github.mattpjohnston.barod"', cask)
+            self.assertIn(
+                '"~/Library/LaunchAgents/com.github.mattpjohnston.barod.plist"', cask
+            )
+            self.assertIn("baro server install", cask)
 
             formula = (tap_out / "Formula" / "baro.rb").read_text(encoding="utf-8")
             self.assertIn(
@@ -126,6 +131,8 @@ class RenderTapTests(unittest.TestCase):
             self.assertIn(f'sha256 "{"c" * 64}"', formula)
             self.assertIn('bin.install "baro", "barod", "baro-gui"', formula)
             self.assertIn('libexec.install "baro-net-pair"', formula)
+            self.assertIn('pkgshare.install "barod.service"', formula)
+            self.assertIn("service do", formula)
             self.assertIn(
                 'assert_predicate libexec/"baro-net-pair", :executable?', formula
             )

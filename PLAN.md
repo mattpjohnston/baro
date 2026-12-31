@@ -93,7 +93,7 @@ baro
 baro-gui
 baro -S linux-ml
 baro hosts list|add|remove|check
-baro server start|stop|status
+baro server start|stop|status|install|uninstall
 baro lenses --help
 baro history [--explain-auto | --peak | --from MS --to MS] [--json]
 baro sizing [--window 48h|7d|30d | --from MS --to MS] [--cgroup PATTERN] [--db PATH] [--demo] [--json]
@@ -316,7 +316,7 @@ Baro records machine and workload evidence. A workload can stand alone. Optional
 
 All native projects share one distribution contract. Tagged releases run `publish-release` in CI after all platform checks pass, emit sorted `SHA256SUMS.txt` and `release-manifest.json`, and update `mattpjohnston/homebrew-tap` automatically when `HOMEBREW_TAP_TOKEN` is configured. Linux release builds target `ubuntu-24.04` (`GLIBC_2.39` ceiling) instead of `ubuntu-latest` so binaries run on Ubuntu 24.04+, Debian 13+, Fedora 40+, and Arch without relying on the deprecated `ubuntu-22.04` runner.
 
-`install.sh` (Linux and macOS) and `install.ps1` (Windows) verify SHA-256 digests before installing. The macOS DMG includes an `/Applications` drag-and-drop symlink. For Beta 1, add native Linux desktop bundles (AppImage, DEB, RPM), Apple Developer ID signing and notarization for `Baro.app` and the DMG, and Microsoft Trusted Signing plus an MSI installer and WinGet manifest on Windows. Test service integration with systemd, launchd, and Windows services, including local and SSH daemon installation and updates from the GUI, TUI, and CLI.
+`install.sh` (`--install-service` opt-in, Linux and macOS) and `install.ps1` (`BARO_INSTALL_SERVICE=1` opt-in, Windows) verify SHA-256 digests before installing. The macOS DMG includes an `/Applications` drag-and-drop symlink. Per-user background service management (`baro server install|uninstall`, TUI `,` `i`/`u`, GUI Daemon settings **Enable at login** / **Disable service**) and reference definitions ship for Linux `systemd --user` (`/usr/lib/systemd/user/barod.service` in `.deb`/`.rpm` and Homebrew Formula `service do`), macOS `launchd` LaunchAgent (`com.github.mattpjohnston.barod.plist` + Cask `uninstall launchctl:`), and Windows non-elevated Task Scheduler logon task (`\Baro\barod` launching `baro-gui.exe --ensure-daemon`), backed by graceful OS signal shutdown and final SQLite rollup flush. Remaining distribution work covers Apple Developer ID signing/notarization, Microsoft Trusted Signing/MSI/WinGet, and remote SSH daemon install/update flows.
 
 For stable distribution, verify Ed25519 manifests and SHA-256 artifact digests before installation. Evaluate Sparkle on macOS and atomic replacement on Linux and Windows. Recheck remote permissions and supported operations after reconnecting to a different daemon version. Test compatible `Hello` protocol ranges, private history checkpoints (0600 on Unix) and a rolling upgrade with an older daemon. Exercise the snapshot → preview → stable path in staging from the GUI, TUI and CLI. Include a remote daemon update, interrupted transfer and rollback. Confirm the administering machine and unrelated peers stay unchanged.
 

@@ -154,6 +154,10 @@ struct Cli {
     /// Optional file path for `--debug-state` JSON introspection (written atomically).
     #[arg(long, value_name = "PATH")]
     debug_state_out: Option<PathBuf>,
+
+    /// Internal flag used by the Windows logon task to start `barod` without opening a window.
+    #[arg(long, hide = true)]
+    ensure_daemon: bool,
 }
 
 fn load_custom_tokens(cli: &Cli) -> Result<Option<BaroThemeTokens>, Box<dyn std::error::Error>> {
@@ -1334,6 +1338,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         error.exit()
     });
     let cli = Cli::from_arg_matches(&matches)?;
+    if cli.ensure_daemon {
+        barod::client::ensure_local_daemon(&barod::server::default_socket_path(), true)?;
+        return Ok(());
+    }
     let startup_prefs = build_startup_preferences(&matches, &cli);
     let custom_tokens = load_custom_tokens(&cli)?;
     let is_offline_report = cli.open_report.is_some();

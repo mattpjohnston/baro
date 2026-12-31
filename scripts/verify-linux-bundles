@@ -76,6 +76,7 @@ else
   dnf install -y -q "/pkgs/${PKG_NAME}"
 fi
 
+test -f /usr/lib/systemd/user/barod.service
 test -f /usr/share/applications/baro.desktop
 test -f /usr/share/icons/hicolor/scalable/apps/baro.svg
 test -x /usr/libexec/baro-net-pair
@@ -110,6 +111,7 @@ else
   dnf remove -y -q baro
 fi
 for p in /usr/bin/baro /usr/bin/barod /usr/bin/baro-gui /usr/libexec/baro-net-pair \
+  /usr/lib/systemd/user/barod.service \
   /usr/share/applications/baro.desktop /usr/share/icons/hicolor/scalable/apps/baro.svg \
   /usr/share/doc/baro; do
   test ! -e "$p"

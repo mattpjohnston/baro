@@ -1342,7 +1342,7 @@ fn parse_nonzero_u32(val: u32) -> io::Result<NonZeroU32> {
     NonZeroU32::new(val).ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "pid 0 is invalid"))
 }
 
-fn resolve_barod_binary() -> PathBuf {
+pub(crate) fn resolve_barod_binary() -> PathBuf {
     let exe_name = if cfg!(windows) { "barod.exe" } else { "barod" };
     if let Ok(cur) = std::env::current_exe() {
         if let Some(dir) = cur.parent() {

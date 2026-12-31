@@ -4529,6 +4529,8 @@ fn render_settings_header(
             PendingSettingsOp::Starting => "  starting…",
             PendingSettingsOp::Stopping => "  stopping…",
             PendingSettingsOp::Restarting => "  restarting…",
+            PendingSettingsOp::InstallingService => "  enabling service…",
+            PendingSettingsOp::UninstallingService => "  removing service…",
         };
         spans.push(Span::styled(label, Style::default().fg(palette.accent)));
     }
@@ -4757,6 +4759,15 @@ fn push_settings_status_lines(
     )));
 
     if editor.target.is_local()
+        && let Some(ref service) = editor.service
+    {
+        lines.push(Line::from(Span::styled(
+            truncate(&format!(" Service: {}", service.short_label()), width),
+            Style::default().fg(palette.text_secondary),
+        )));
+    }
+
+    if editor.target.is_local()
         && let Some(local_frames) = state.local_buffer_frames()
         && local_frames > 0
     {
@@ -4822,6 +4833,38 @@ fn format_settings_draft_line(
     }
 }
 
+fn push_settings_confirm_block(
+    lines: &mut Vec<Line<'_>>,
+    body_height: u16,
+    width: usize,
+    palette: &ThemePalette,
+    heading: &str,
+    summary: &str,
+    warning: &str,
+) {
+    if body_height >= 12 {
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::from(Span::styled(
+        truncate(heading, width),
+        Style::default()
+            .fg(palette.pressure)
+            .add_modifier(Modifier::BOLD),
+    )));
+    for wrapped in wrap_lines(" ", summary, width) {
+        lines.push(Line::from(Span::styled(
+            wrapped,
+            Style::default().fg(palette.text_primary),
+        )));
+    }
+    for wrapped in wrap_lines(" Warning: ", warning, width) {
+        lines.push(Line::from(Span::styled(
+            wrapped,
+            Style::default().fg(palette.pressure),
+        )));
+    }
+}
+
 fn push_settings_notice_lines(
     lines: &mut Vec<Line<'_>>,
     state: &AppState,
@@ -4832,75 +4875,54 @@ fn push_settings_notice_lines(
     let editor = &state.settings;
     match editor.confirm_action {
         Some(ConfirmDaemonAction::Restart) => {
-            if body_height >= 12 {
-                lines.push(Line::from(""));
-            }
             let heading = if editor.target.is_remote() {
                 format!(" Confirm restart of {}", editor.target.label())
             } else {
                 String::from(" Confirm local daemon restart")
             };
-            lines.push(Line::from(Span::styled(
-                truncate(&heading, width),
-                Style::default()
-                    .fg(palette.pressure)
-                    .add_modifier(Modifier::BOLD),
-            )));
-            if let Some(saved) = editor.saved {
+            let summary = editor.saved.map_or_else(String::new, |saved| {
                 let target_desc = match editor.target.verified_host_id() {
                     Some(hid) => format!("on {} ({})", editor.target.label(), hid.as_str()),
                     None => String::from("on this machine"),
                 };
-                let summary = format!(
+                format!(
                     "Applies {} ms interval and {} frames (est. {}) {target_desc}.",
                     saved.tick_ms(),
                     saved.history_frames(),
                     saved.retention_label()
-                );
-                for wrapped in wrap_lines(" ", &summary, width) {
-                    lines.push(Line::from(Span::styled(
-                        wrapped,
-                        Style::default().fg(palette.text_primary),
-                    )));
-                }
-            }
-            for wrapped in wrap_lines(
-                " Warning: ",
-                "restarting clears buffered in-memory history.",
+                )
+            });
+            push_settings_confirm_block(
+                lines,
+                body_height,
                 width,
-            ) {
-                lines.push(Line::from(Span::styled(
-                    wrapped,
-                    Style::default().fg(palette.pressure),
-                )));
-            }
+                palette,
+                &heading,
+                &summary,
+                "restarting clears buffered in-memory history.",
+            );
         }
         Some(ConfirmDaemonAction::Stop) => {
-            if body_height >= 12 {
-                lines.push(Line::from(""));
-            }
-            lines.push(Line::from(Span::styled(
-                truncate(" Confirm local daemon stop", width),
-                Style::default()
-                    .fg(palette.pressure)
-                    .add_modifier(Modifier::BOLD),
-            )));
-            for wrapped in wrap_lines(" ", "Stops the local barod daemon on this machine.", width) {
-                lines.push(Line::from(Span::styled(
-                    wrapped,
-                    Style::default().fg(palette.text_primary),
-                )));
-            }
-            for wrapped in wrap_lines(
-                " Warning: ",
-                "stopping clears buffered in-memory history.",
+            push_settings_confirm_block(
+                lines,
+                body_height,
                 width,
-            ) {
-                lines.push(Line::from(Span::styled(
-                    wrapped,
-                    Style::default().fg(palette.pressure),
-                )));
-            }
+                palette,
+                " Confirm local daemon stop",
+                "Stops the local barod daemon on this machine.",
+                "stopping clears buffered in-memory history.",
+            );
+        }
+        Some(ConfirmDaemonAction::UninstallService) => {
+            push_settings_confirm_block(
+                lines,
+                body_height,
+                width,
+                palette,
+                " Confirm background service removal",
+                "Disables login autostart and stops the local barod daemon.",
+                "stopping clears buffered in-memory history (SQLite rollups are kept).",
+            );
         }
         None => {
             if let Some(banner) = &editor.banner {
@@ -4934,6 +4956,7 @@ fn render_settings_footer(
     let hint = match editor.confirm_action {
         Some(ConfirmDaemonAction::Restart) => " [y/Enter] Confirm restart  [n/Esc] Cancel",
         Some(ConfirmDaemonAction::Stop) => " [y/Enter] Confirm stop  [n/Esc] Cancel",
+        Some(ConfirmDaemonAction::UninstallService) => " [y/Enter] Remove service  [n/Esc] Cancel",
         None if editor.demo_mode && editor.target.is_local() => {
             " Demo mode (read-only)  [p] Prefs  [Esc] Close"
         }
@@ -4951,15 +4974,15 @@ fn render_settings_footer(
             " [Enter]Save [d]Reset [r]Restart [g]Reload [p]Prefs [Esc]"
         }
         None if width >= 116 => {
-            " [0-9] Edit  [Tab/j/k] Field  [Enter] Save  [d] Defaults  [s] Start  [x] Stop  [r] Restart  [g] Reload  [p] Prefs  [Esc] Close"
+            " [0-9] Edit  [Tab/j/k] Field  [Enter] Save  [d] Def  [s] Start  [x] Stop  [r] Rest  [i] Svc  [u] Uninst  [g] Reload  [p] Prefs  [Esc]"
         }
         None if width >= 96 => {
-            " [0-9] Edit  [Enter] Save  [d] Reset  [s] Start  [x] Stop  [r] Restart  [g] Reload  [p] Prefs  [Esc] Close"
+            " [Enter]Save [d]Def [s]Start [x]Stop [r]Rest [i]Svc [u]Uninst [g]Reload [p]Prefs [Esc]"
         }
         None if width >= 70 => {
-            " [Enter]Save [d]Reset [s]Start [x]Stop [r]Restart [g]Reload [p]Prefs [Esc]"
+            " [Enter]Save [d]Def [s]Start [x]Stop [r]Rest [i]Svc [u]Rm [p]Prefs [Esc]"
         }
-        None => " [0-9]Edit [Enter]Save [d]Reset [p]Prefs [Esc]Back",
+        None => " [0-9]Edit [Enter]Save [i]Svc [u]Rm [p]Prefs [Esc]Back",
     };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
