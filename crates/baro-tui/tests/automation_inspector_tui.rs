@@ -57,3 +57,25 @@ fn session_row_does_not_shift_process_tree_between_tagged_and_standalone() -> Te
     assert_eq!(tree_row("train_eval.py")?, tree_row("claude")?);
     Ok(())
 }
+
+#[test]
+fn top_host_cgroup_appears_in_host_readings_not_inspector() -> TestResult {
+    let state = ml_demo_inspecting("claude")?;
+    let rendered = render_to_string(&state, 120, 34);
+    let cg_row = row_index(&rendered, "Top host cgroup")?;
+    let insp_row = row_index(&rendered, "Inspector:")?;
+    assert!(
+        cg_row < insp_row,
+        "expected Top host cgroup (row {cg_row}) in host readings above Inspector (row {insp_row}):\n{rendered}"
+    );
+    let inspector_section: String = rendered
+        .lines()
+        .skip(insp_row)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !inspector_section.contains("Cgroup:") && !inspector_section.contains("Top host cgroup"),
+        "Inspector must not attribute unrelated host-top cgroup to selected workload:\n{inspector_section}"
+    );
+    Ok(())
+}

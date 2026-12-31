@@ -2811,7 +2811,7 @@ fn emit_once(snapshot: &SystemSnapshot, json: bool) -> Result<(), Box<dyn std::e
             write!(out, "  {power}")?;
         }
         if let Some(cg) = baro_core::presentation::top_active_cgroup_summary(&snapshot.cgroups) {
-            write!(out, "  Cgroup {cg}")?;
+            write!(out, "  Top host cgroup {cg}")?;
         }
         if let Some(alert) = view.anomaly {
             write!(out, "  {}  {}", alert.title, alert.detail)?;

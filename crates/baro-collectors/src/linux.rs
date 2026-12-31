@@ -1050,9 +1050,12 @@ impl Collector for LinuxCollector {
             self.last_shed_epoch = self.fd_cache.shed_epoch;
             self.cgroup_collector.shed_fds(self.fd_cache.budget.cgroup);
         }
+        let allowed_io_devs: Vec<(u32, u32)> =
+            disk_devices.iter().map(|d| (d.major, d.minor)).collect();
         let cgroups = self.cgroup_collector.collect(
             self.tick_counter,
             vmstat_rates.oom_kills_delta.unwrap_or(0),
+            (!allowed_io_devs.is_empty()).then_some(allowed_io_devs.as_slice()),
             start,
             &mut self.scratch,
         );

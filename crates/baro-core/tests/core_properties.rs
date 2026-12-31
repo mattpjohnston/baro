@@ -2277,6 +2277,18 @@ fn vmstat_queue_depth_and_cgroup_oom_trigger_expected_anomalies() {
     assert_eq!(oom_alert.title, "OOM killer triggered");
     assert!(oom_alert.detail.contains("job-a.scope"));
 
+    // Multi-cgroup OOM kills must not attribute all host kills to one leaf cgroup.
+    if let Some(first_cg) = next.cgroups.first_mut() {
+        first_cg.oom_kills_delta = 1;
+    }
+    let partial_oom_alert = evaluate(&next, Lens::General)
+        .anomaly
+        .expect("partial oom anomaly");
+    assert_eq!(
+        partial_oom_alert.detail,
+        "2 OOM kill(s) (1 in cgroup job-a.scope)"
+    );
+
     let mut qd_snap = sim.collect().expect("qd base");
     qd_snap.storage.busy_pct = Percent::new(95.0);
     qd_snap.storage.queue_depth = Some(NonNegF32::new(12.0));

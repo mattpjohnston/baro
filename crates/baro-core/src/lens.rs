@@ -568,10 +568,23 @@ fn push_oom_anomaly(candidates: &mut Vec<(Anomaly, PressureDomain)>, snapshot: &
         .filter(|cg| cg.oom_kills_delta > 0)
         .max_by_key(|cg| (cg.is_leaf, cg.oom_kills_delta));
     if host_oom > 0 || oom_cgroup.is_some() {
-        let kills = oom_cgroup.map_or(host_oom, |cg| host_oom.max(cg.oom_kills_delta));
         let detail = oom_cgroup.map_or_else(
-            || format!("{kills} process(es) killed by OOM killer"),
-            |cg| format!("{kills} kill(s) in cgroup {}", cg.short_name()),
+            || format!("{host_oom} process(es) killed by OOM killer"),
+            |cg| {
+                if host_oom > cg.oom_kills_delta {
+                    format!(
+                        "{host_oom} OOM kill(s) ({} in cgroup {})",
+                        cg.oom_kills_delta,
+                        cg.short_name()
+                    )
+                } else {
+                    format!(
+                        "{} kill(s) in cgroup {}",
+                        cg.oom_kills_delta,
+                        cg.short_name()
+                    )
+                }
+            },
         );
         candidates.push((
             Anomaly {

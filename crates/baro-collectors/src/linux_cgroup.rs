@@ -7,14 +7,16 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
+#[cfg(test)]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use baro_core::types::{Bytes, CgroupSample, NonNegF32, PsiMetric};
 
 use crate::linux::{ScratchBuffers, is_fd_exhausted};
 use crate::parsers::{
     CgroupCpuStatRaw, CgroupIoStatRaw, CgroupMemEventsRaw, parse_cgroup_cpu_stat,
-    parse_cgroup_io_stat, parse_cgroup_memory_events, parse_cgroup_u64, parse_psi,
+    parse_cgroup_io_stat_filtered, parse_cgroup_memory_events, parse_cgroup_u64, parse_psi,
 };
 
 const MAX_CGROUP_DEPTH: usize = 6;
@@ -22,6 +24,7 @@ const MAX_CGROUP_DIRS: usize = 512;
 const MAX_SNAPSHOT_CGROUPS: usize = 32;
 const MAX_LEAF_SNAPSHOT_CGROUPS: usize = 20;
 const CGROUP_TREE_FULL_RESCAN_TICKS: u64 = 30;
+const CGROUP_FRESH_MAX_WINDOW_SECS: f64 = 10.0;
 const DORMANT_LEAF_CPU_TICKS: u64 = 5;
 const DORMANT_IDLE_STREAK_THRESHOLD: u64 = 5;
 const HOT_SECONDARY_CGROUPS: usize = 16;
@@ -43,6 +46,7 @@ struct CachedDir {
     mtime: i64,
     mtime_nsec: i64,
     children: Vec<PathBuf>,
+    last_verified_at: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -110,14 +114,14 @@ impl CgroupState {
 struct DiscoveredCgroup {
     dir: PathBuf,
     is_leaf: bool,
-    ctime_sec: i64,
+    fresh_dt_secs: Option<f64>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 enum CgroupEntryKind {
     Existing,
     New,
-    FreshScope,
+    FreshScope { dt_secs: f64 },
 }
 
 impl CgroupEntryKind {
@@ -125,8 +129,11 @@ impl CgroupEntryKind {
         !matches!(self, Self::Existing)
     }
 
-    const fn is_fresh_scope(self) -> bool {
-        matches!(self, Self::FreshScope)
+    const fn fresh_dt_secs(self) -> Option<f64> {
+        match self {
+            Self::FreshScope { dt_secs } => Some(dt_secs),
+            Self::Existing | Self::New => None,
+        }
     }
 }
 
@@ -150,8 +157,8 @@ pub(crate) struct CgroupV2Collector {
     mount_available: bool,
     last_mount_check_tick: u64,
     last_full_scan_tick: u64,
-    prev_tick_unix_secs: Option<i64>,
-    prev_tick_at: Option<Instant>,
+    last_internal_shed_tick: u64,
+    prev_tree_truncated: bool,
     dir_cache: HashMap<PathBuf, CachedDir>,
     known_leaves: HashSet<PathBuf>,
     missing_cpu_stat_until: HashMap<PathBuf, u64>,
@@ -202,8 +209,8 @@ impl CgroupV2Collector {
             mount_available,
             last_mount_check_tick: 0,
             last_full_scan_tick: 0,
-            prev_tick_unix_secs: None,
-            prev_tick_at: None,
+            last_internal_shed_tick: 0,
+            prev_tree_truncated: false,
             dir_cache: HashMap::new(),
             known_leaves: HashSet::new(),
             missing_cpu_stat_until: HashMap::new(),
@@ -216,7 +223,18 @@ impl CgroupV2Collector {
     pub(crate) fn shed_fds(&mut self, new_fd_cap: usize) {
         self.cpu_fds.clear();
         self.secondary_fds.clear();
-        (self.cpu_fd_cap, self.hot_fd_cap) = split_cgroup_fd_caps(new_fd_cap);
+        let current_total = self.cpu_fd_cap.saturating_add(self.hot_fd_cap);
+        (self.cpu_fd_cap, self.hot_fd_cap) = split_cgroup_fd_caps(new_fd_cap.min(current_total));
+    }
+
+    fn shed_fds_internal(&mut self, tick: u64) {
+        self.cpu_fds.clear();
+        self.secondary_fds.clear();
+        if self.last_internal_shed_tick != tick {
+            self.last_internal_shed_tick = tick;
+            let current_total = self.cpu_fd_cap.saturating_add(self.hot_fd_cap);
+            (self.cpu_fd_cap, self.hot_fd_cap) = split_cgroup_fd_caps(current_total / 2);
+        }
     }
 
     #[cfg(test)]
@@ -238,20 +256,10 @@ impl CgroupV2Collector {
         &mut self,
         tick: u64,
         host_oom_delta: u64,
+        allowed_io_devs: Option<&[(u32, u32)]>,
         now: Instant,
         scratch: &mut ScratchBuffers,
     ) -> Vec<CgroupSample> {
-        let now_unix_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-        let prev_unix = self.prev_tick_unix_secs.replace(now_unix_secs);
-        let tick_dt_secs = self
-            .prev_tick_at
-            .replace(now)
-            .map(|prev_at| now.duration_since(prev_at).as_secs_f64())
-            .filter(|&dt| dt > 0.001)
-            .unwrap_or(1.0);
-
         if !self.check_mount(tick) {
             return Vec::new();
         }
@@ -260,7 +268,7 @@ impl CgroupV2Collector {
         if full_rescan {
             self.last_full_scan_tick = tick;
         }
-        let discovered = self.discover_tree(full_rescan);
+        let discovered = self.discover_tree(tick, full_rescan, now);
         let live_set: HashSet<PathBuf> = discovered.iter().map(|d| d.dir.clone()).collect();
         self.states.retain(|p, _| live_set.contains(p));
         self.cpu_fds.retain(|p, _| live_set.contains(p));
@@ -274,9 +282,7 @@ impl CgroupV2Collector {
         // Pass 1: poll `cpu.stat` (1 Hz for parents/new/active leaves; every 5 ticks for dormant leaves).
         let mut pass_one = Vec::with_capacity(discovered.len());
         for entry in discovered {
-            if let Some(item) =
-                self.poll_cpu_pass(&entry, tick, prev_unix, tick_dt_secs, now, scratch)
-            {
+            if let Some(item) = self.poll_cpu_pass(&entry, tick, now, scratch) {
                 pass_one.push(item);
             }
         }
@@ -299,7 +305,7 @@ impl CgroupV2Collector {
                 is_hot,
                 tick,
                 host_oom_delta,
-                tick_dt_secs,
+                allowed_io_devs,
                 now,
                 scratch,
             ) {
@@ -320,14 +326,22 @@ impl CgroupV2Collector {
         self.mount_available
     }
 
-    fn discover_tree(&mut self, full_rescan: bool) -> Vec<DiscoveredCgroup> {
+    fn discover_tree(
+        &mut self,
+        tick: u64,
+        full_rescan: bool,
+        now: Instant,
+    ) -> Vec<DiscoveredCgroup> {
+        let can_mark_fresh = !self.prev_tree_truncated && tick > 1;
         let mut out = Vec::new();
         let mut queue = Vec::with_capacity(64);
-        queue.push((self.root.clone(), 0_usize));
+        queue.push((self.root.clone(), 0_usize, None::<f64>));
         let mut visited = 0_usize;
+        let mut truncated = false;
 
-        while let Some((dir, depth)) = queue.pop() {
+        while let Some((dir, depth, dir_fresh_dt)) = queue.pop() {
             if visited >= MAX_CGROUP_DIRS {
+                truncated = true;
                 break;
             }
             // Skip per-tick statx on known leaves between full rescans; leaf removal updates the
@@ -337,7 +351,7 @@ impl CgroupV2Collector {
                 out.push(DiscoveredCgroup {
                     dir,
                     is_leaf: true,
-                    ctime_sec: 0,
+                    fresh_dt_secs: None,
                 });
                 continue;
             }
@@ -346,14 +360,18 @@ impl CgroupV2Collector {
                 let _ = self.known_leaves.remove(&dir);
                 continue;
             };
-            let nlink = meta.nlink();
-            let mtime = meta.mtime();
-            let mtime_nsec = meta.mtime_nsec();
-            let ctime_sec = meta.ctime();
+            let meta_key = (meta.nlink(), meta.mtime(), meta.mtime_nsec());
             let children = if depth >= MAX_CGROUP_DEPTH {
                 Vec::new()
             } else {
-                self.read_children_cached(&dir, nlink, mtime, mtime_nsec, full_rescan)
+                self.read_children_cached(
+                    &dir,
+                    meta_key,
+                    dir_fresh_dt,
+                    can_mark_fresh,
+                    full_rescan,
+                    now,
+                )
             };
             let is_leaf = children.is_empty();
             if depth > 0 {
@@ -366,41 +384,51 @@ impl CgroupV2Collector {
                 out.push(DiscoveredCgroup {
                     dir,
                     is_leaf,
-                    ctime_sec,
+                    fresh_dt_secs: dir_fresh_dt,
                 });
             }
             if depth < MAX_CGROUP_DEPTH {
-                for child in children.into_iter().rev() {
-                    queue.push((child, depth + 1));
+                for (child, child_fresh_dt) in children.into_iter().rev() {
+                    queue.push((child, depth + 1, child_fresh_dt));
                 }
             }
         }
+        self.prev_tree_truncated = truncated;
         out
     }
 
     fn read_children_cached(
         &mut self,
         dir: &Path,
-        nlink: u64,
-        mtime: i64,
-        mtime_nsec: i64,
+        meta_key: (u64, i64, i64),
+        dir_fresh_dt: Option<f64>,
+        can_mark_fresh: bool,
         full_rescan: bool,
-    ) -> Vec<PathBuf> {
+        now: Instant,
+    ) -> Vec<(PathBuf, Option<f64>)> {
+        let (nlink, mtime, mtime_nsec) = meta_key;
         // On POSIX/kernfs, `nlink == 2` guarantees zero subdirectories; `nlink == 1` (e.g. btrfs)
         // never carries subdirectory counts so we fall through and scan safely.
         if nlink == 2 {
             let _ = self.dir_cache.remove(dir);
             return Vec::new();
         }
+        let metadata_unchanged = nlink > 2
+            && self.dir_cache.get(dir).is_some_and(|cached| {
+                cached.nlink == nlink && cached.mtime == mtime && cached.mtime_nsec == mtime_nsec
+            });
         if !full_rescan
-            && nlink > 2
-            && let Some(cached) = self.dir_cache.get(dir)
-            && cached.nlink == nlink
-            && cached.mtime == mtime
-            && cached.mtime_nsec == mtime_nsec
+            && metadata_unchanged
+            && let Some(cached) = self.dir_cache.get_mut(dir)
         {
-            return cached.children.clone();
+            cached.last_verified_at = now;
+            return cached
+                .children
+                .iter()
+                .map(|child| (child.clone(), None))
+                .collect();
         }
+
         let mut children = Vec::new();
         if let Ok(read_dir) = fs::read_dir(dir) {
             for entry in read_dir.flatten() {
@@ -415,24 +443,47 @@ impl CgroupV2Collector {
             }
         }
         children.sort();
+        // Freshness comes solely from observed absence in the parent's previous listing (never
+        // kernfs `ctime`, which reflects first inode lookup rather than cgroup creation time).
+        let prev_entry = self.dir_cache.get(dir);
+        let result = children
+            .iter()
+            .map(|child| {
+                let fresh_dt = if !can_mark_fresh {
+                    None
+                } else if dir_fresh_dt.is_some() {
+                    dir_fresh_dt
+                } else if !metadata_unchanged
+                    && let Some(prev) = prev_entry
+                    && prev.children.binary_search(child).is_err()
+                {
+                    let dt = now.duration_since(prev.last_verified_at).as_secs_f64();
+                    (0.001..=CGROUP_FRESH_MAX_WINDOW_SECS)
+                        .contains(&dt)
+                        .then_some(dt)
+                } else {
+                    None
+                };
+                (child.clone(), fresh_dt)
+            })
+            .collect();
         let _ = self.dir_cache.insert(
             dir.to_path_buf(),
             CachedDir {
                 nlink,
                 mtime,
                 mtime_nsec,
-                children: children.clone(),
+                children,
+                last_verified_at: now,
             },
         );
-        children
+        result
     }
 
     fn poll_cpu_pass(
         &mut self,
         entry: &DiscoveredCgroup,
         tick: u64,
-        prev_unix: Option<i64>,
-        tick_dt_secs: f64,
         now: Instant,
         scratch: &mut ScratchBuffers,
     ) -> Option<PassOneEntry> {
@@ -462,13 +513,10 @@ impl CgroupV2Collector {
         }
 
         let cpu_raw = self.read_cpu_stat(&entry.dir, tick, scratch)?;
-        let fresh_scope = is_new
-            && tick > 1
-            && prev_unix.is_some_and(|prev| entry.ctime_sec >= prev.saturating_sub(1));
-        let kind = if fresh_scope {
-            CgroupEntryKind::FreshScope
-        } else if is_new {
-            CgroupEntryKind::New
+        let kind = if is_new {
+            entry.fresh_dt_secs.map_or(CgroupEntryKind::New, |dt_secs| {
+                CgroupEntryKind::FreshScope { dt_secs }
+            })
         } else {
             CgroupEntryKind::Existing
         };
@@ -481,7 +529,7 @@ impl CgroupV2Collector {
         state.is_leaf = entry.is_leaf;
 
         let (cpu_delta_usec, cpu_pct, cpu_throttled_pct) =
-            compute_cpu_rate(state.prev_cpu, cpu_raw, fresh_scope, tick_dt_secs, now);
+            compute_cpu_rate(state.prev_cpu, cpu_raw, kind.fresh_dt_secs(), now);
         state.prev_cpu = Some((cpu_raw, now));
         if cpu_delta_usec > 0 {
             state.idle_streak = 0;
@@ -501,7 +549,7 @@ impl CgroupV2Collector {
         })
     }
 
-    // REASON(2026-12-31): Pass 2 threads hot selection, tick cadence, interval dt, host OOM flag, and shared scratch buffers.
+    // REASON(2026-12-31): Pass 2 threads hot selection, tick cadence, host OOM flag, device filter, and shared scratch buffers.
     #[expect(clippy::too_many_arguments)]
     fn poll_secondary_pass(
         &mut self,
@@ -509,7 +557,7 @@ impl CgroupV2Collector {
         is_hot: bool,
         tick: u64,
         host_oom_delta: u64,
-        tick_dt_secs: f64,
+        allowed_io_devs: Option<&[(u32, u32)]>,
         now: Instant,
         scratch: &mut ScratchBuffers,
     ) -> Option<CgroupSample> {
@@ -517,6 +565,7 @@ impl CgroupV2Collector {
         let mut oom_kills_delta = 0_u64;
         let mut memory_high_events_delta = 0_u64;
         let mut memory_max_events_delta = 0_u64;
+        let fresh_dt_secs = item.kind.fresh_dt_secs();
         let exhausted = if is_hot {
             let slow_due = item.kind.is_new()
                 || tick
@@ -533,8 +582,8 @@ impl CgroupV2Collector {
                 &mut fd_ctx,
                 tick,
                 slow_due,
-                item.kind.is_fresh_scope(),
-                tick_dt_secs,
+                fresh_dt_secs,
+                allowed_io_devs,
                 now,
                 scratch,
                 &mut oom_kills_delta,
@@ -557,8 +606,8 @@ impl CgroupV2Collector {
                     state,
                     &mut fd_ctx,
                     tick,
-                    item.kind.is_fresh_scope(),
-                    tick_dt_secs,
+                    fresh_dt_secs,
+                    allowed_io_devs,
                     now,
                     scratch,
                     &mut oom_kills_delta,
@@ -571,7 +620,7 @@ impl CgroupV2Collector {
                     state,
                     &mut fd_ctx,
                     tick,
-                    item.kind.is_fresh_scope(),
+                    fresh_dt_secs.is_some(),
                     scratch,
                     &mut oom_kills_delta,
                     &mut memory_high_events_delta,
@@ -581,38 +630,17 @@ impl CgroupV2Collector {
             fd_ctx.exhausted
         };
 
-        let pressured = oom_kills_delta > 0
-            || memory_high_events_delta > 0
-            || memory_max_events_delta > 0
-            || state
-                .last_memory_psi
-                .is_some_and(|p| p.primary_some().value() >= 5.0 || p.full_avg10.value() >= 1.0);
-        state.was_active_or_pressured = item.cpu_delta_usec > 0
-            || pressured
-            || state.last_io_read_bps > 0
-            || state.last_io_write_bps > 0;
-
-        let has_signal = pressured
-            || item.cpu_pct.value() > 0.0
-            || state.last_io_read_bps > 0
-            || state.last_io_write_bps > 0
-            || state.last_memory_current > 0;
-        let sample = has_signal.then(|| CgroupSample {
-            path: Arc::clone(&state.rel_path),
-            cpu_pct: item.cpu_pct,
-            cpu_throttled_pct: item.cpu_throttled_pct,
-            memory_current: Bytes(state.last_memory_current),
-            memory_peak: state.last_memory_peak.map(Bytes),
-            memory_psi: state.last_memory_psi,
-            io_read_bytes_per_sec: state.last_io_read_bps,
-            io_write_bytes_per_sec: state.last_io_write_bps,
-            oom_kills_delta,
-            memory_high_events_delta,
-            memory_max_events_delta,
-            is_leaf: item.is_leaf,
-        });
+        let sample = build_cgroup_sample(
+            state,
+            item,
+            (
+                oom_kills_delta,
+                memory_high_events_delta,
+                memory_max_events_delta,
+            ),
+        );
         if exhausted {
-            self.shed_fds(self.cpu_fd_cap.saturating_add(self.hot_fd_cap) / 2);
+            self.shed_fds_internal(tick);
         }
         sample
     }
@@ -643,7 +671,7 @@ impl CgroupV2Collector {
             Ok(f) => f,
             Err(err) => {
                 if is_fd_exhausted(&err) {
-                    self.shed_fds(self.cpu_fd_cap.saturating_add(self.hot_fd_cap) / 2);
+                    self.shed_fds_internal(tick);
                 } else if matches!(
                     err.kind(),
                     ErrorKind::NotFound | ErrorKind::PermissionDenied
@@ -676,6 +704,44 @@ impl CgroupV2Collector {
         }
         Some(parsed)
     }
+}
+
+fn build_cgroup_sample(
+    state: &mut CgroupState,
+    item: &PassOneEntry,
+    event_deltas: (u64, u64, u64),
+) -> Option<CgroupSample> {
+    let (oom_kills_delta, memory_high_events_delta, memory_max_events_delta) = event_deltas;
+    let pressured = oom_kills_delta > 0
+        || memory_high_events_delta > 0
+        || memory_max_events_delta > 0
+        || state
+            .last_memory_psi
+            .is_some_and(|p| p.primary_some().value() >= 5.0 || p.full_avg10.value() >= 1.0);
+    state.was_active_or_pressured = item.cpu_delta_usec > 0
+        || pressured
+        || state.last_io_read_bps > 0
+        || state.last_io_write_bps > 0;
+
+    let has_signal = pressured
+        || item.cpu_pct.value() > 0.0
+        || state.last_io_read_bps > 0
+        || state.last_io_write_bps > 0
+        || state.last_memory_current > 0;
+    has_signal.then(|| CgroupSample {
+        path: Arc::clone(&state.rel_path),
+        cpu_pct: item.cpu_pct,
+        cpu_throttled_pct: item.cpu_throttled_pct,
+        memory_current: Bytes(state.last_memory_current),
+        memory_peak: state.last_memory_peak.map(Bytes),
+        memory_psi: state.last_memory_psi,
+        io_read_bytes_per_sec: state.last_io_read_bps,
+        io_write_bytes_per_sec: state.last_io_write_bps,
+        oom_kills_delta,
+        memory_high_events_delta,
+        memory_max_events_delta,
+        is_leaf: item.is_leaf,
+    })
 }
 
 fn select_hot_flags(entries: &[PassOneEntry], limit: usize) -> Vec<bool> {
@@ -711,8 +777,7 @@ fn make_rel_path(root: &Path, dir: &Path) -> String {
 fn compute_cpu_rate(
     prev: Option<(CgroupCpuStatRaw, Instant)>,
     cur: CgroupCpuStatRaw,
-    fresh_scope: bool,
-    tick_dt_secs: f64,
+    fresh_dt_secs: Option<f64>,
     now: Instant,
 ) -> (u64, NonNegF32, Option<NonNegF32>) {
     if let Some((prev_stat, prev_at)) = prev {
@@ -732,9 +797,9 @@ fn compute_cpu_rate(
             _ => None,
         };
         (d_usage, cpu_pct, throttled)
-    } else if fresh_scope {
-        // Newly created scope since the prior tick: normalize cumulative usage over real interval dt.
-        let dt_scale = tick_dt_secs * 10_000.0;
+    } else if let Some(dt_secs) = fresh_dt_secs {
+        // Scope was absent in its parent's prior listing; normalize cumulative usage over that exact dt.
+        let dt_scale = dt_secs * 10_000.0;
         let cpu_pct = NonNegF32::new((cur.usage_usec as f64 / dt_scale) as f32);
         let throttled = cur
             .throttled_usec
@@ -858,22 +923,22 @@ fn read_memory_events(
     }
 }
 
-// REASON(2026-12-31): Updating io.stat throughput shares optional FD cache and interval dt calculation.
+// REASON(2026-12-31): Updating io.stat throughput shares optional FD cache, device filter, and interval dt calculation.
 #[expect(clippy::too_many_arguments)]
 fn read_io_stat(
     dir: &Path,
     state: &mut CgroupState,
     fd_ctx: &mut SecondaryFdCtx<'_>,
     tick: u64,
-    fresh_scope: bool,
-    tick_dt_secs: f64,
+    fresh_dt_secs: Option<f64>,
+    allowed_io_devs: Option<&[(u32, u32)]>,
     now: Instant,
     scratch: &mut ScratchBuffers,
 ) {
     if let Some(text) =
         read_cgroup_file_cached(dir, "io.stat", IDX_IO_STAT, state, fd_ctx, tick, scratch)
     {
-        let io = parse_cgroup_io_stat(text);
+        let io = parse_cgroup_io_stat_filtered(text, allowed_io_devs);
         if let Some((prev, prev_at)) = state.prev_io {
             let dt = now.duration_since(prev_at).as_secs_f64();
             if dt > 0.001 {
@@ -882,9 +947,9 @@ fn read_io_stat(
                 state.last_io_write_bps =
                     (io.write_bytes.saturating_sub(prev.write_bytes) as f64 / dt) as u64;
             }
-        } else if fresh_scope {
-            state.last_io_read_bps = (io.read_bytes as f64 / tick_dt_secs) as u64;
-            state.last_io_write_bps = (io.write_bytes as f64 / tick_dt_secs) as u64;
+        } else if let Some(dt_secs) = fresh_dt_secs {
+            state.last_io_read_bps = (io.read_bytes as f64 / dt_secs) as u64;
+            state.last_io_write_bps = (io.write_bytes as f64 / dt_secs) as u64;
         }
         state.prev_io = Some((io, now));
     }
@@ -898,8 +963,8 @@ fn read_hot_secondary_counters(
     fd_ctx: &mut SecondaryFdCtx<'_>,
     tick: u64,
     slow_due: bool,
-    fresh_scope: bool,
-    tick_dt_secs: f64,
+    fresh_dt_secs: Option<f64>,
+    allowed_io_devs: Option<&[(u32, u32)]>,
     now: Instant,
     scratch: &mut ScratchBuffers,
     oom_kills_delta: &mut u64,
@@ -952,7 +1017,7 @@ fn read_hot_secondary_counters(
         state,
         fd_ctx,
         tick,
-        fresh_scope,
+        fresh_dt_secs.is_some(),
         scratch,
         oom_kills_delta,
         memory_high_events_delta,
@@ -963,8 +1028,8 @@ fn read_hot_secondary_counters(
         state,
         fd_ctx,
         tick,
-        fresh_scope,
-        tick_dt_secs,
+        fresh_dt_secs,
+        allowed_io_devs,
         now,
         scratch,
     );
@@ -977,8 +1042,8 @@ fn read_secondary_counters_uncached(
     state: &mut CgroupState,
     fd_ctx: &mut SecondaryFdCtx<'_>,
     tick: u64,
-    fresh_scope: bool,
-    tick_dt_secs: f64,
+    fresh_dt_secs: Option<f64>,
+    allowed_io_devs: Option<&[(u32, u32)]>,
     now: Instant,
     scratch: &mut ScratchBuffers,
     oom_kills_delta: &mut u64,
@@ -1023,7 +1088,7 @@ fn read_secondary_counters_uncached(
         state,
         fd_ctx,
         tick,
-        fresh_scope,
+        fresh_dt_secs.is_some(),
         scratch,
         oom_kills_delta,
         memory_high_events_delta,
@@ -1034,8 +1099,8 @@ fn read_secondary_counters_uncached(
         state,
         fd_ctx,
         tick,
-        fresh_scope,
-        tick_dt_secs,
+        fresh_dt_secs,
+        allowed_io_devs,
         now,
         scratch,
     );
@@ -1171,7 +1236,7 @@ mod tests {
         let mut collector = CgroupV2Collector::with_root(root.clone(), 64);
         let mut scratch = ScratchBuffers::new();
         let t0 = Instant::now();
-        let s1 = collector.collect(1, 0, t0, &mut scratch);
+        let s1 = collector.collect(1, 0, None, t0, &mut scratch);
         assert_eq!(s1.len(), 2);
         assert!(
             s1.iter()
@@ -1186,7 +1251,7 @@ mod tests {
         // Advance CPU, IO, and OOM counters; host_oom_delta forces immediate memory.events read.
         write_cg(&slice, 1_500_000, 2048, 0, 8192);
         write_cg(&leaf, 1_000_000, 1024, 2, 5120);
-        let s2 = collector.collect(2, 2, t0 + Duration::from_secs(1), &mut scratch);
+        let s2 = collector.collect(2, 2, None, t0 + Duration::from_secs(1), &mut scratch);
         let leaf_s2 = s2
             .iter()
             .find(|c| c.path.as_ref() == "/user.slice/job.scope")
@@ -1195,10 +1260,10 @@ mod tests {
         assert_eq!(leaf_s2.oom_kills_delta, 2);
         assert_eq!(leaf_s2.io_read_bytes_per_sec, 4096);
 
-        // Add a brand-new transient scope on tick 3; first-tick capture records its usage.
+        // Add a brand-new transient scope under an already-listed parent; observed absence captures usage.
         let transient = slice.join("transient.scope");
         write_cg(&transient, 200_000, 256, 0, 2048);
-        let s3 = collector.collect(31, 0, t0 + Duration::from_secs(2), &mut scratch);
+        let s3 = collector.collect(31, 0, None, t0 + Duration::from_secs(2), &mut scratch);
         let tr = s3
             .iter()
             .find(|c| c.path.as_ref() == "/user.slice/transient.scope")
@@ -1209,9 +1274,47 @@ mod tests {
         // Remove leaf + transient; full rescan prunes state and FDs cleanly.
         fs::remove_dir_all(&leaf).expect("rm leaf");
         fs::remove_dir_all(&transient).expect("rm transient");
-        let _ = collector.collect(61, 0, t0 + Duration::from_secs(3), &mut scratch);
+        let _ = collector.collect(61, 0, None, t0 + Duration::from_secs(3), &mut scratch);
         assert_eq!(collector.tracked_count(), 1);
         assert_eq!(collector.cached_fd_count(), 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn child_under_known_leaf_discovered_on_full_rescan_is_baseline_only() {
+        let root = make_temp_root("known_leaf");
+        let slice = root.join("user.slice");
+        let parent_leaf = slice.join("parent.service");
+        write_cg(&slice, 1_000_000, 1024, 0, 0);
+        write_cg(&parent_leaf, 500_000, 512, 0, 0);
+
+        let mut collector = CgroupV2Collector::with_root(root.clone(), 64);
+        let mut scratch = ScratchBuffers::new();
+        let t0 = Instant::now();
+        let _ = collector.collect(1, 0, None, t0, &mut scratch);
+        assert!(collector.known_leaves.contains(&parent_leaf));
+
+        // Add a nested child with huge lifetime usage while parent.service is skipped as a known leaf.
+        let nested = parent_leaf.join("sub.scope");
+        write_cg(&nested, 30_000_000, 4096, 0, 100_000_000);
+        let s31 = collector.collect(31, 0, None, t0 + Duration::from_secs(30), &mut scratch);
+        let sub = s31
+            .iter()
+            .find(|c| c.path.as_ref() == "/user.slice/parent.service/sub.scope")
+            .expect("nested discovered on full rescan");
+        assert_eq!(sub.cpu_pct.value(), 0.0);
+        assert_eq!(sub.io_read_bytes_per_sec, 0);
+
+        // Next tick computes the real 1s delta cleanly.
+        write_cg(&nested, 30_500_000, 4096, 0, 100_004_096);
+        let s32 = collector.collect(32, 0, None, t0 + Duration::from_secs(31), &mut scratch);
+        let sub2 = s32
+            .iter()
+            .find(|c| c.path.as_ref() == "/user.slice/parent.service/sub.scope")
+            .expect("nested s32");
+        assert!((f64::from(sub2.cpu_pct.value()) - 50.0).abs() < 1.0);
+        assert_eq!(sub2.io_read_bytes_per_sec, 4096);
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1232,14 +1335,14 @@ mod tests {
         let mut collector = CgroupV2Collector::with_root(root.clone(), 128);
         let mut scratch = ScratchBuffers::new();
         let t0 = Instant::now();
-        let out = collector.collect(1, 0, t0, &mut scratch);
+        let out = collector.collect(1, 0, None, t0, &mut scratch);
         assert_eq!(out.len(), MAX_SNAPSHOT_CGROUPS);
         assert!(out.iter().any(|c| c.is_leaf));
         assert!(out.iter().any(|c| !c.is_leaf));
 
         // Trigger OOM on slice-44 leaf and verify it ranks first even with low CPU.
         write_cg(&root.join("slice-44/leaf.scope"), 5_000, 512, 3, 0);
-        let out2 = collector.collect(2, 1, t0 + Duration::from_secs(1), &mut scratch);
+        let out2 = collector.collect(2, 1, None, t0 + Duration::from_secs(1), &mut scratch);
         assert_eq!(out2.len(), MAX_SNAPSHOT_CGROUPS);
         assert_eq!(
             out2.first().expect("first").path.as_ref(),
@@ -1261,8 +1364,9 @@ mod tests {
         let mut collector = CgroupV2Collector::with_root(root.clone(), 64);
         let mut scratch = ScratchBuffers::new();
         let t0 = Instant::now();
+        let tick_at = |t: u64| t0 + Duration::from_secs(t - 1);
         for tick in 1..=6_u64 {
-            let _ = collector.collect(tick, 0, t0 + Duration::from_secs(tick - 1), &mut scratch);
+            let _ = collector.collect(tick, 0, None, tick_at(tick), &mut scratch);
         }
 
         let slot_hash = collector.states.get(&leaf).expect("leaf state").slot_hash;
@@ -1270,16 +1374,14 @@ mod tests {
             collector.states.get(&leaf).expect("leaf").idle_streak >= DORMANT_IDLE_STREAK_THRESHOLD
         );
 
-        // Pick the next tick where the dormant leaf is NOT due, and write a 2s CPU burst.
+        let is_due = |t: u64| {
+            t.wrapping_add(slot_hash)
+                .is_multiple_of(DORMANT_LEAF_CPU_TICKS)
+        };
         let mut skip_tick = 7_u64;
-        while skip_tick
-            .wrapping_add(slot_hash)
-            .is_multiple_of(DORMANT_LEAF_CPU_TICKS)
-        {
+        while is_due(skip_tick) {
+            let _ = collector.collect(skip_tick, 0, None, tick_at(skip_tick), &mut scratch);
             skip_tick += 1;
-        }
-        for tick in 7..skip_tick {
-            let _ = collector.collect(tick, 0, t0 + Duration::from_secs(tick - 1), &mut scratch);
         }
         let burst_usage = 3_000_000_u64;
         write_cg(&leaf, burst_usage, 512, 0, 0);
@@ -1290,34 +1392,20 @@ mod tests {
             .prev_cpu
             .expect("prev_cpu")
             .1;
-        let skipped = collector.collect(
-            skip_tick,
-            0,
-            t0 + Duration::from_secs(skip_tick - 1),
-            &mut scratch,
-        );
+        let skipped = collector.collect(skip_tick, 0, None, tick_at(skip_tick), &mut scratch);
         let leaf_skipped = skipped
             .iter()
             .find(|c| c.path.as_ref() == "/user.slice/worker.scope")
             .expect("leaf skipped sample");
         assert_eq!(leaf_skipped.cpu_pct.value(), 0.0);
 
-        // Poll until the dormant cadence wakes up; verify cumulative usage captures the full burst.
         let mut wake_tick = skip_tick + 1;
-        while !wake_tick
-            .wrapping_add(slot_hash)
-            .is_multiple_of(DORMANT_LEAF_CPU_TICKS)
-        {
-            let _ = collector.collect(
-                wake_tick,
-                0,
-                t0 + Duration::from_secs(wake_tick - 1),
-                &mut scratch,
-            );
+        while !is_due(wake_tick) {
+            let _ = collector.collect(wake_tick, 0, None, tick_at(wake_tick), &mut scratch);
             wake_tick += 1;
         }
-        let wake_at = t0 + Duration::from_secs(wake_tick - 1);
-        let woken = collector.collect(wake_tick, 0, wake_at, &mut scratch);
+        let wake_at = tick_at(wake_tick);
+        let woken = collector.collect(wake_tick, 0, None, wake_at, &mut scratch);
         let leaf_woken = woken
             .iter()
             .find(|c| c.path.as_ref() == "/user.slice/worker.scope")
@@ -1331,14 +1419,9 @@ mod tests {
         );
         assert_eq!(collector.states.get(&leaf).expect("leaf").idle_streak, 0);
 
-        // Next tick (1s later) must immediately capture a new 500ms burst at 1 Hz (~50%).
         write_cg(&leaf, burst_usage + 500_000, 512, 0, 0);
-        let promoted = collector.collect(
-            wake_tick + 1,
-            0,
-            t0 + Duration::from_secs(wake_tick),
-            &mut scratch,
-        );
+        let promoted =
+            collector.collect(wake_tick + 1, 0, None, tick_at(wake_tick + 1), &mut scratch);
         let leaf_promoted = promoted
             .iter()
             .find(|c| c.path.as_ref() == "/user.slice/worker.scope")
@@ -1367,37 +1450,41 @@ mod tests {
         let mut collector = CgroupV2Collector::with_root(root.clone(), 128);
         let mut scratch = ScratchBuffers::new();
         let t0 = Instant::now();
-        let _ = collector.collect(1, 0, t0, &mut scratch);
+        let _ = collector.collect(1, 0, None, t0, &mut scratch);
         assert_eq!(collector.cached_fd_count(), 25);
         assert_eq!(collector.cached_secondary_fd_count(), HOT_SECONDARY_FD_CAP);
 
+        // Departed pruning before monotonic cap shrink.
+        for i in 20..25_u32 {
+            fs::remove_dir_all(root.join(format!("slice-{i:02}"))).expect("rm slice");
+        }
+        let _ = collector.collect(31, 0, None, t0 + Duration::from_secs(1), &mut scratch);
+        assert_eq!(collector.tracked_count(), 20);
+        assert_eq!(collector.cached_fd_count(), 20);
+        assert_eq!(collector.cached_secondary_fd_count(), HOT_SECONDARY_FD_CAP);
+
+        // Outer shed shrinks caps monotonically and must never raise them back up.
         collector.shed_fds(64);
         assert_eq!(collector.cached_fd_count(), 0);
         assert_eq!(collector.cached_secondary_fd_count(), 0);
         assert_eq!(collector.cpu_fd_cap, 64);
         assert_eq!(collector.hot_fd_cap, 0);
 
-        let _ = collector.collect(2, 0, t0 + Duration::from_secs(1), &mut scratch);
-        assert_eq!(collector.cached_fd_count(), 25);
-        assert_eq!(collector.cached_secondary_fd_count(), 0);
-
         collector.shed_fds(128);
-        assert_eq!(collector.cached_fd_count(), 0);
+        assert_eq!(collector.cpu_fd_cap, 64);
+        assert_eq!(collector.hot_fd_cap, 0);
+
+        let _ = collector.collect(32, 0, None, t0 + Duration::from_secs(2), &mut scratch);
+        assert_eq!(collector.cached_fd_count(), 20);
         assert_eq!(collector.cached_secondary_fd_count(), 0);
-        assert_eq!(collector.cpu_fd_cap, 80);
-        assert_eq!(collector.hot_fd_cap, HOT_SECONDARY_FD_CAP);
 
-        let _ = collector.collect(3, 0, t0 + Duration::from_secs(2), &mut scratch);
-        assert!(collector.cached_secondary_fd_count() <= HOT_SECONDARY_FD_CAP);
-        assert_eq!(collector.cached_secondary_fd_count(), HOT_SECONDARY_FD_CAP);
-
-        for i in 10..25_u32 {
-            fs::remove_dir_all(root.join(format!("slice-{i:02}"))).expect("rm slice");
-        }
-        let _ = collector.collect(33, 0, t0 + Duration::from_secs(3), &mut scratch);
-        assert_eq!(collector.tracked_count(), 10);
-        assert_eq!(collector.cached_fd_count(), 10);
-        assert!(collector.cached_secondary_fd_count() <= 30);
+        // Internal shed halves at most once per tick.
+        collector.shed_fds_internal(33);
+        assert_eq!(collector.cpu_fd_cap, 32);
+        collector.shed_fds_internal(33);
+        assert_eq!(collector.cpu_fd_cap, 32);
+        collector.shed_fds_internal(34);
+        assert_eq!(collector.cpu_fd_cap, 16);
 
         let _ = fs::remove_dir_all(&root);
     }

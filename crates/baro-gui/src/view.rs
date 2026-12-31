@@ -5773,34 +5773,11 @@ impl BaroGuiView {
                     cx,
                 ))
                 .child(Self::render_inspector_summary(selected, pal))
-                .when_some(
-                    Self::render_inspector_cgroup_summary(view.snapshot.as_deref(), pal),
-                    gpui::ParentElement::child,
-                )
                 .child(section_heading("Process tree", pal))
                 .child(Self::render_inspector_process_tree(
                     &selected.group.members,
                     pal,
                 )),
-        )
-    }
-
-    fn render_inspector_cgroup_summary(
-        snap: Option<&SystemSnapshot>,
-        pal: &GuiPalette,
-    ) -> Option<Stateful<Div>> {
-        let summary = baro_core::presentation::top_active_cgroup_summary(&snap?.cgroups)?;
-        let label = format!("Cgroup: {summary}");
-        Some(
-            div()
-                .id("inspector-cgroup-summary")
-                .role(gpui::Role::Label)
-                .aria_label(label.clone())
-                .aria_value(label.clone())
-                .text_xs()
-                .text_color(pal.text_secondary)
-                .truncate()
-                .child(label),
         )
     }
 
@@ -6427,6 +6404,26 @@ fn render_subsystems_section(
             network_layout,
             cx,
         ));
+    }
+
+    if let Some(summary) = baro_core::presentation::top_active_cgroup_summary(&snap.cgroups) {
+        let label = format!("Top host cgroup: {summary}");
+        let color = if snap.cgroups.iter().any(|cg| cg.oom_kills_delta > 0) {
+            pal.stall
+        } else {
+            pal.text_secondary
+        };
+        container = container.child(
+            div()
+                .id("host-top-cgroup-summary")
+                .role(gpui::Role::Label)
+                .aria_label(label.clone())
+                .aria_value(label.clone())
+                .text_xs()
+                .text_color(color)
+                .truncate()
+                .child(label),
+        );
     }
 
     container
@@ -10827,6 +10824,70 @@ mod prefs_view_tests {
             first_id, second_id,
             "consecutive conflicts must produce distinct AccessKit node IDs for fresh live announcements"
         );
+
+        vcx.update(|window, _| window.remove_window());
+        vcx.run_until_parked();
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn host_top_cgroup_summary_renders_for_linux_only_in_host_readings() -> gpui::Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "baro-gui-host-cg-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let (view, mut vcx) = open_test_prefs_view(dir.join("preferences.json"))?;
+        vcx.simulate_accessibility_activation();
+
+        let has_host_cg_label = |vcx: &mut VisualTestContext| -> bool {
+            let raw = vcx
+                .update(|window, _| window.debug_a11y_tree_json())
+                .unwrap_or_default();
+            let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                return false;
+            };
+            parsed
+                .get("nodes")
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(|nodes| {
+                    nodes.values().any(|node| {
+                        node.pointer("/aria/role")
+                            .and_then(serde_json::Value::as_str)
+                            == Some("Label")
+                            && node
+                                .pointer("/aria/label")
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|label| label.starts_with("Top host cgroup: "))
+                    })
+                })
+        };
+
+        // Host 0 (mbp-m4) has no cgroup telemetry.
+        vcx.update(|_, cx| {
+            view.update(cx, |gui, cx| {
+                gui.state.select_host(0);
+                cx.notify();
+            });
+        });
+        vcx.refresh()?;
+        vcx.run_until_parked();
+        assert!(!has_host_cg_label(&mut vcx));
+
+        // Host 1 (linux-ml) exposes the host-level Top host cgroup label.
+        vcx.update(|_, cx| {
+            view.update(cx, |gui, cx| {
+                gui.state.select_host(1);
+                cx.notify();
+            });
+        });
+        vcx.refresh()?;
+        vcx.run_until_parked();
+        assert!(has_host_cg_label(&mut vcx));
 
         vcx.update(|window, _| window.remove_window());
         vcx.run_until_parked();

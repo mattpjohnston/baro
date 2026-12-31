@@ -147,17 +147,12 @@ fn macos_collector_satisfies_contract_and_latency_budget_on_real_host() {
         "warm collector took {} us (expected < 100 ms in debug)",
         third.collector_duration_us
     );
-    assert!(third.memory.swap_in_pages_per_sec.is_some());
-    assert!(third.memory.swap_out_pages_per_sec.is_some());
-    assert!(third.memory.major_faults_per_sec.is_some());
-    if std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
-        assert!(!third.cgroups.is_empty(), "expected live cgroup v2 samples");
-    }
-    if std::fs::read_to_string("/proc/diskstats")
-        .is_ok_and(|s| s.lines().any(|l| l.split_whitespace().count() >= 14))
-    {
-        assert!(third.storage.queue_depth.is_some());
-    }
+    assert!(third.memory.swap_in_pages_per_sec.is_none());
+    assert!(third.memory.swap_out_pages_per_sec.is_none());
+    assert!(third.memory.major_faults_per_sec.is_none());
+    assert!(third.memory.oom_kills_delta.is_none());
+    assert!(third.storage.queue_depth.is_none());
+    assert!(third.cgroups.is_empty());
 }
 
 #[cfg(target_os = "windows")]
@@ -365,17 +360,12 @@ fn windows_collector_satisfies_contract_and_reads_remote_child_peb_on_real_host(
         "warm collector took {} us (expected < 100 ms in debug)",
         third.collector_duration_us
     );
-    assert!(third.memory.swap_in_pages_per_sec.is_some());
-    assert!(third.memory.swap_out_pages_per_sec.is_some());
-    assert!(third.memory.major_faults_per_sec.is_some());
-    if std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
-        assert!(!third.cgroups.is_empty(), "expected live cgroup v2 samples");
-    }
-    if std::fs::read_to_string("/proc/diskstats")
-        .is_ok_and(|s| s.lines().any(|l| l.split_whitespace().count() >= 14))
-    {
-        assert!(third.storage.queue_depth.is_some());
-    }
+    assert!(third.memory.swap_in_pages_per_sec.is_none());
+    assert!(third.memory.swap_out_pages_per_sec.is_none());
+    assert!(third.memory.major_faults_per_sec.is_none());
+    assert!(third.memory.oom_kills_delta.is_none());
+    assert!(third.storage.queue_depth.is_none());
+    assert!(third.cgroups.is_empty());
 }
 
 #[test]
@@ -1849,6 +1839,17 @@ fn vmstat_diskstats_col13_and_cgroup_parsers_handle_fixtures_and_edges() {
     );
     assert_eq!(io.read_bytes, 150);
     assert_eq!(io.write_bytes, 225);
+
+    // Filtered io.stat excludes zram/dm virtual devices while summing whole physical block devs.
+    let io_filtered = baro_collectors::parsers::parse_cgroup_io_stat_filtered(
+        "8:0 rbytes=100 wbytes=200 rios=1 wios=2\n\
+         252:0 rbytes=999 wbytes=888 rios=9 wios=9\n\
+         259:0 rbytes=40 wbytes=60 rios=2 wios=3\n\
+         253:0 rbytes=777 wbytes=666 rios=4 wios=4\n",
+        Some(&[(8, 0), (259, 0)]),
+    );
+    assert_eq!(io_filtered.read_bytes, 140);
+    assert_eq!(io_filtered.write_bytes, 260);
 
     assert_eq!(parse_cgroup_u64("4096\n"), Some(4096));
     assert_eq!(parse_cgroup_u64("max\n"), None);

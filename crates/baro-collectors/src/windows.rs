@@ -734,37 +734,7 @@ impl Collector for WindowsCollector {
         self.prev_cpu = Some(cpu_raw);
 
         // 3. Memory + real pagefile usage (`EnumPageFilesW`).
-        let mem_raw = windows_sys::read_memory_raw()
-            .ok_or_else(|| CollectError::Io("GlobalMemoryStatusEx failed".to_owned()))?;
-        let mem_b = compute_windows_memory_breakdown(
-            mem_raw.total_phys,
-            mem_raw.avail_phys,
-            mem_raw.commit_total,
-            mem_raw.commit_limit,
-            mem_raw.pagefile_total,
-            mem_raw.pagefile_used,
-        );
-        let pageouts_per_sec = pdh
-            .pages_out_per_sec
-            .map(|p| safe_nonneg_f64_to_u64(p.round()));
-
-        let memory = MemoryMetrics {
-            total: Bytes(mem_b.total_bytes),
-            available: Bytes(mem_b.available_bytes),
-            used_pct: mem_b.used_pct,
-            active_anon: Bytes(mem_b.active_anon_bytes),
-            cache: Bytes(mem_b.cache_bytes),
-            swap_total: Bytes(mem_b.swap_total_bytes),
-            swap_used: Bytes(mem_b.swap_used_bytes),
-            compressed: None,
-            pageouts_per_sec,
-            pressure_pct: mem_b.pressure_pct,
-            psi: None,
-            swap_in_pages_per_sec: None,
-            swap_out_pages_per_sec: None,
-            major_faults_per_sec: None,
-            oom_kills_delta: None,
-        };
+        let memory = build_windows_memory_metrics(&pdh)?;
 
         let cpu = CpuMetrics {
             total_pct,
@@ -961,6 +931,39 @@ fn read_nvml_devices(
         proc_maps.push(dev_procs);
     }
     (infos, proc_maps)
+}
+
+fn build_windows_memory_metrics(pdh: &WindowsPdhSample) -> Result<MemoryMetrics, CollectError> {
+    let mem_raw = windows_sys::read_memory_raw()
+        .ok_or_else(|| CollectError::Io("GlobalMemoryStatusEx failed".to_owned()))?;
+    let mem_b = compute_windows_memory_breakdown(
+        mem_raw.total_phys,
+        mem_raw.avail_phys,
+        mem_raw.commit_total,
+        mem_raw.commit_limit,
+        mem_raw.pagefile_total,
+        mem_raw.pagefile_used,
+    );
+    let pageouts_per_sec = pdh
+        .pages_out_per_sec
+        .map(|p| safe_nonneg_f64_to_u64(p.round()));
+    Ok(MemoryMetrics {
+        total: Bytes(mem_b.total_bytes),
+        available: Bytes(mem_b.available_bytes),
+        used_pct: mem_b.used_pct,
+        active_anon: Bytes(mem_b.active_anon_bytes),
+        cache: Bytes(mem_b.cache_bytes),
+        swap_total: Bytes(mem_b.swap_total_bytes),
+        swap_used: Bytes(mem_b.swap_used_bytes),
+        compressed: None,
+        pageouts_per_sec,
+        pressure_pct: mem_b.pressure_pct,
+        psi: None,
+        swap_in_pages_per_sec: None,
+        swap_out_pages_per_sec: None,
+        major_faults_per_sec: None,
+        oom_kills_delta: None,
+    })
 }
 
 fn safe_nonneg_f64_to_u64(v: f64) -> u64 {

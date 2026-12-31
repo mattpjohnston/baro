@@ -136,7 +136,7 @@ A versioned backup (`baro.settings_backup.v1`) carries client preferences, lense
 
 ## Daemon settings
 
-This development revision uses protocol v3 for network evidence. Install matching clients and daemon on each peer. If upgrading from v2, stop the old daemon with the old client when ready to lose its in-memory history.
+This development revision uses protocol v4 for network evidence. Install matching clients and daemon on each peer. If upgrading from v3, stop the old daemon with the old client when ready to lose its in-memory history.
 
 The sampling interval and history capacity belong to the local `barod`, even while you view a remote host. All three interfaces use the same settings. Saving leaves the current daemon running. **Restarting clears its in-memory history** and applies the saved values.
 

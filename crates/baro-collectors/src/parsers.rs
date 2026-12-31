@@ -46,6 +46,8 @@ pub struct MemInfoRaw {
 /// Per-device block storage cumulative counters from `diskstats`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DiskDeviceRaw {
+    pub major: u32,
+    pub minor: u32,
     pub name: String,
     pub reads_completed: u64,
     pub read_time_ms: u64,
@@ -162,9 +164,35 @@ pub fn parse_cgroup_memory_events(content: &str) -> CgroupMemEventsRaw {
 /// Sums `rbytes=` and `wbytes=` across all block devices listed in cgroup v2 `io.stat`.
 #[must_use]
 pub fn parse_cgroup_io_stat(content: &str) -> CgroupIoStatRaw {
+    parse_cgroup_io_stat_filtered(content, None)
+}
+
+/// Sums `rbytes=` and `wbytes=` in cgroup v2 `io.stat`, optionally restricting to whole
+/// physical block devices `(major, minor)` so zram/dm/loop traffic is not double-counted.
+#[must_use]
+pub fn parse_cgroup_io_stat_filtered(
+    content: &str,
+    allowed_devs: Option<&[(u32, u32)]>,
+) -> CgroupIoStatRaw {
     let mut out = CgroupIoStatRaw::default();
+    let filter = allowed_devs.filter(|devs| !devs.is_empty());
     for line in content.lines() {
-        for token in line.split_whitespace().skip(1) {
+        let mut tokens = line.split_whitespace();
+        let Some(dev_token) = tokens.next() else {
+            continue;
+        };
+        if let Some(devs) = filter {
+            let Some((maj_s, min_s)) = dev_token.split_once(':') else {
+                continue;
+            };
+            let (Ok(maj), Ok(min)) = (maj_s.parse::<u32>(), min_s.parse::<u32>()) else {
+                continue;
+            };
+            if !devs.contains(&(maj, min)) {
+                continue;
+            }
+        }
+        for token in tokens {
             if let Some(raw) = token.strip_prefix("rbytes=")
                 && let Ok(val) = raw.parse::<u64>()
             {
@@ -478,6 +506,11 @@ pub fn parse_diskstats(content: &str) -> Vec<DiskDeviceRaw> {
         };
 
         devices.push(DiskDeviceRaw {
+            major: cols
+                .first()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0),
+            minor: cols.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0),
             name: dev_name.to_string(),
             reads_completed: parse_col(3),
             read_bytes: parse_col(5).saturating_mul(512),
