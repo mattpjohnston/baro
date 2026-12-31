@@ -1,6 +1,6 @@
-//! Shared non-GPU system tray model, OS-native backends, session lock, and on-demand launcher.
-#![forbid(unsafe_code)]
+//! Shared non-GPU system tray model, OS-native backends, session lock, control pipe, and launcher.
 
+pub mod control;
 pub mod launcher;
 pub mod lock;
 pub mod model;

@@ -4742,7 +4742,9 @@ pub struct ManagerConfig {
     pub gap_threshold_ms: u64,
     /// Whether peers remain connected without an active local consumer (`false` = laptop-friendly quiet sleep).
     pub always_on: bool,
-    /// When `true`, decode backfill frames to preserve delta continuity while retaining only the latest snapshot.
+    /// When `true`, decode backfill frames to preserve delta continuity while retaining only the
+    /// latest snapshot (intended for scalar status consumers such as `baro-tray` that ignore
+    /// `StaleGap` markers across contiguous reconnects).
     pub latest_only: bool,
 }
 

@@ -209,7 +209,18 @@ pub struct TraySnapshot {
     pub tooltip: String,
     pub hud_active: bool,
     pub dark_panel: bool,
+    /// When `true` (standalone `baro-tray` helper), omit GPU-only `Quick-Glance` from the menu.
+    pub helper_mode: bool,
     pub peers: Vec<TrayPeerItem>,
+}
+
+impl TraySnapshot {
+    /// Marks whether this snapshot originates from the standalone non-GPU `baro-tray` helper.
+    #[must_use]
+    pub const fn with_helper_mode(mut self, helper_mode: bool) -> Self {
+        self.helper_mode = helper_mode;
+        self
+    }
 }
 
 /// Builds a compact [`TraySnapshot`] from any slice of [`TrayPeerState`] entries.
@@ -250,6 +261,7 @@ pub fn build_tray_snapshot_from_peers<P: TrayPeerState>(
         tooltip,
         hud_active,
         dark_panel,
+        helper_mode: false,
         peers: items,
     }
 }
@@ -289,11 +301,13 @@ fn build_tray_menu_with_ids(
         label: String::from("Open Baro"),
         checked: false,
     });
-    items.push(TrayMenuItem::Action {
-        id: command_to_id(TrayMenuCommand::ToggleQuickGlance),
-        label: String::from("Quick-Glance"),
-        checked: false,
-    });
+    if !snapshot.helper_mode {
+        items.push(TrayMenuItem::Action {
+            id: command_to_id(TrayMenuCommand::ToggleQuickGlance),
+            label: String::from("Quick-Glance"),
+            checked: false,
+        });
+    }
     items.push(TrayMenuItem::Action {
         id: command_to_id(TrayMenuCommand::ToggleHudOverlay),
         label: if snapshot.hud_active {
@@ -915,6 +929,7 @@ mod tests {
             tooltip: String::from("Baro"),
             hud_active: false,
             dark_panel: true,
+            helper_mode: false,
             peers,
         }
     }
@@ -1064,5 +1079,31 @@ mod tests {
         });
         assert_eq!(queue.recv_timeout(Duration::from_secs(1)), None);
         let _ = handle.join();
+    }
+
+    #[test]
+    fn helper_mode_omits_quick_glance_from_tray_menu() {
+        let mut registry = TrayMenuRegistry::new();
+        let full = snap_with(Vec::new());
+        let full_menu = registry.build_menu(&full);
+        assert!(full_menu.iter().any(|item| matches!(
+            item,
+            TrayMenuItem::Action { label, .. } if label == "Quick-Glance"
+        )));
+
+        let helper = full.with_helper_mode(true);
+        let helper_menu = registry.build_menu(&helper);
+        assert!(!helper_menu.iter().any(|item| matches!(
+            item,
+            TrayMenuItem::Action { label, .. } if label == "Quick-Glance"
+        )));
+        assert!(helper_menu.iter().any(|item| matches!(
+            item,
+            TrayMenuItem::Action { label, .. } if label == "Open Baro"
+        )));
+        assert!(helper_menu.iter().any(|item| matches!(
+            item,
+            TrayMenuItem::Action { label, .. } if label == "Show HUD Overlay"
+        )));
     }
 }

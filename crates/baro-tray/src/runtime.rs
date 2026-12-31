@@ -245,7 +245,8 @@ impl TrayState {
             self.readout_mode,
             self.hud_active,
             self.dark_panel,
-        );
+        )
+        .with_helper_mode(true);
         self.last_snapshot = Some(snap.clone());
         snap
     }
@@ -259,7 +260,8 @@ impl TrayState {
             self.readout_mode,
             self.hud_active,
             self.dark_panel,
-        );
+        )
+        .with_helper_mode(true);
         if self.last_snapshot.as_ref() == Some(&next) {
             return None;
         }
@@ -587,8 +589,16 @@ pub fn handle_tray_event(
                 let _ = writeln!(std::io::stderr().lock(), "baro-tray: {err}");
             }
         }
-        TrayEvent::SelectHost(origin) => state.select_origin(&origin),
-        TrayEvent::MenuAction(TrayMenuCommand::SelectHost(idx)) => state.select_index(idx),
+        TrayEvent::SelectHost(origin) => {
+            state.select_origin(&origin);
+            launcher.select_host(&origin);
+        }
+        TrayEvent::MenuAction(TrayMenuCommand::SelectHost(idx)) => {
+            state.select_index(idx);
+            if let Some(peer) = state.active_peer_item() {
+                launcher.select_host(&peer.origin);
+            }
+        }
         TrayEvent::MenuAction(TrayMenuCommand::SetReadoutMode(mode)) => {
             state.set_readout_mode(mode);
         }

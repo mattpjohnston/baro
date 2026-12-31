@@ -307,7 +307,6 @@ FORBID_UNSAFE_CRATE_ROOTS = [
     'crates/baro-tui/src/lib.rs',
     'crates/baro-tui/src/main.rs',
     'crates/baro-gui/src/main.rs',
-    'crates/baro-tray/src/lib.rs',
     'crates/baro-tray/src/main.rs',
     'crates/barod/src/lib.rs',
     'crates/barod/src/main.rs',

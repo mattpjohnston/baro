@@ -1,6 +1,6 @@
 Baro preview for x86-64 GNU/Linux
 
-Extract the whole archive. Keep all four programs together.
+Extract the whole archive. Keep all five programs together.
 This build is unsigned. It needs glibc and libgcc. See build.txt for linked
 libraries. The desktop needs X11 or Wayland, xkbcommon, xkbcommon-x11,
 XCB, fonts and a Vulkan or OpenGL driver.
@@ -12,8 +12,9 @@ Bundled pairing helper
     barod only when pairing or a paired peer is active. Do not delete it.
 
 Desktop
-    Open baro-gui in a file manager that allows executable files.
-    For an application menu entry, put all four programs in ~/.local/bin
+    Open baro-gui in a file manager that allows executable files, or run
+    baro-tray for the lightweight ambient system-tray helper.
+    For an application menu entry, put all five programs in ~/.local/bin
     on your desktop session's PATH and copy baro.desktop to
     ~/.local/share/applications/. Copy baro.svg to
     ~/.local/share/icons/hicolor/scalable/apps/.
@@ -28,7 +29,7 @@ To replace or remove this build, close the clients. If the daemon is running,
 run ./baro server stop before deleting the programs and any menu entry.
 Extract updates into a new folder. Removing the programs leaves settings in place.
 
-Native Linux .deb and .rpm packages install baro, barod, and baro-gui under
+Native Linux .deb and .rpm packages install baro, barod, baro-gui, and baro-tray under
 /usr/bin, baro-net-pair under /usr/libexec, the systemd user unit under
 /usr/lib/systemd/user/barod.service, the desktop entry under
 /usr/share/applications/baro.desktop, the icon under
@@ -42,6 +43,6 @@ Background service
     to disable and stop it.
 
 The portable .AppImage carries that layout internally inside one executable
-file, dispatches baro, barod, and baro-net-pair by symlink name via AppRun
+file, dispatches baro, barod, baro-tray, and baro-net-pair by symlink name via AppRun
 (defaulting to baro-gui), and uses system xkbcommon, xkbcommon-x11, libxcb,
 and fontconfig libraries.

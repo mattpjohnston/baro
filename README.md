@@ -33,7 +33,7 @@ xattr -dr com.apple.quarantine /Applications/Baro.app
 
 ### Installer scripts
 
-Linux x86-64 and macOS Apple Silicon (verifies SHA-256 and installs `baro`, `barod`, `baro-gui`, and the bundled `baro-net-pair` pairing helper):
+Linux x86-64 and macOS Apple Silicon (verifies SHA-256 and installs `baro`, `barod`, `baro-gui`, `baro-tray`, and the bundled `baro-net-pair` pairing helper):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/mattpjohnston/baro/main/install.sh | sh
@@ -41,9 +41,9 @@ curl -fsSL https://raw.githubusercontent.com/mattpjohnston/baro/main/install.sh 
 
 Pass `--no-desktop` on Linux to skip installing the `.desktop` launcher and icon, or `--install-service` to enable and start the per-user background `barod` service immediately.
 
-Starting after `0.1.0-alpha.8`, Linux x86-64 releases also ship native `.deb`, `.rpm`, and `.AppImage` bundles on [GitHub Releases](https://github.com/mattpjohnston/baro/releases) (each with `baro`, `barod`, `baro-gui`, `baro-net-pair`, `baro.desktop`, and `baro.svg`, verified in `SHA256SUMS.txt`).
+Starting after `0.1.0-alpha.8`, Linux x86-64 releases also ship native `.deb`, `.rpm`, and `.AppImage` bundles on [GitHub Releases](https://github.com/mattpjohnston/baro/releases) (each with `baro`, `barod`, `baro-gui`, `baro-tray`, `baro-net-pair`, `baro.desktop`, and `baro.svg`, verified in `SHA256SUMS.txt`).
 
-Windows 11 x64 (verifies SHA-256, installs `baro.exe`, `barod.exe`, `baro-gui.exe`, and `baro-net-pair.exe` to `%LOCALAPPDATA%\Programs\Baro`, adds User `PATH`, and creates a Start Menu shortcut; set `$env:BARO_INSTALL_SERVICE="1"` to register the per-user logon task):
+Windows 11 x64 (verifies SHA-256, installs `baro.exe`, `barod.exe`, `baro-gui.exe`, `baro-tray.exe`, and `baro-net-pair.exe` to `%LOCALAPPDATA%\Programs\Baro`, adds User `PATH`, and creates a Start Menu shortcut; set `$env:BARO_INSTALL_SERVICE="1"` to register the per-user logon task):
 
 ```powershell
 irm https://raw.githubusercontent.com/mattpjohnston/baro/main/install.ps1 | iex
@@ -230,7 +230,7 @@ git config core.hooksPath .githooks
 ./scripts/check
 ```
 
-The check builds all three executables under `target/release`. To run a local Linux build from any directory, install them together in a directory on your `PATH`. The following commands replace any previous copies in that directory.
+The check builds all four executables under `target/release`. To run a local Linux build from any directory, install them together in a directory on your `PATH`. The following commands replace any previous copies in that directory.
 
 ```bash
 install -d "$HOME/.local/bin"

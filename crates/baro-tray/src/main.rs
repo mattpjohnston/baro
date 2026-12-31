@@ -10,6 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use baro_core::sim::SimScenario;
+#[cfg(not(target_os = "macos"))]
 use baro_tray::NativeTrayHandle;
 use baro_tray::launcher::{GuiLaunchConfig, GuiLauncher, resolve_gui_binary};
 use baro_tray::lock::{TrayInstanceLock, default_tray_lock_path, is_tray_helper_running_at};
@@ -304,7 +305,7 @@ fn run_event_loop(
                 running = handle_tray_event(state, launcher, extra);
             }
         }
-        if launcher.reap_exited() {
+        if launcher.poll_status() {
             state.set_hud_active(launcher.hud_active());
         }
         source.poll(state);
@@ -334,14 +335,14 @@ fn run_event_loop(
             return false;
         }
         let source = source_opt.get_or_insert_with(|| {
-            prepared_opt
-                .take()
-                .map(PreparedTelemetry::start)
-                .unwrap_or_else(|| {
+            prepared_opt.take().map_or_else(
+                || {
                     PreparedTelemetry::prepare_demo_single(SimScenario::MlDataloader, 1_000)
                         .0
                         .start()
-                })
+                },
+                PreparedTelemetry::start,
+            )
         });
         let mut running = true;
         while running {
@@ -353,7 +354,7 @@ fn run_event_loop(
         if !running {
             return false;
         }
-        if launcher.reap_exited() {
+        if launcher.poll_status() {
             state.set_hud_active(launcher.hud_active());
         }
         source.poll(state);

@@ -1,21 +1,28 @@
-//! Sibling-only `baro-gui` resolution, launch argument construction, and child lifecycle tracking.
+//! Sibling-only `baro-gui` resolution, launch argument construction, and control-pipe lifecycle.
 
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, ErrorKind};
+use std::io::{self, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
-use std::thread;
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use baro_core::hosts::PeerOrigin;
 
+use crate::control::{
+    ControlPeerOrigin, TrayControlCommand, TrayControlStatus, decode_control_status,
+    encode_control_command, read_bounded_line,
+};
 use crate::model::TrayPeerItem;
 
-/// Optional override pointing directly at a regular non-symlink `baro-gui` binary.
+/// Optional override pointing directly at an absolute, regular, non-symlink `baro-gui` binary.
 pub const GUI_BIN_ENV: &str = "BARO_TRAY_GUI_BIN";
 
-const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_millis(1_500);
+const GRACEFUL_QUIT_TIMEOUT: Duration = Duration::from_millis(2_000);
+#[cfg(unix)]
+const SIGTERM_FALLBACK_TIMEOUT: Duration = Duration::from_millis(500);
 const GRACEFUL_STOP_POLL: Duration = Duration::from_millis(25);
 
 /// Forwarded CLI configuration applied when launching `baro-gui --no-tray` on demand.
@@ -37,11 +44,12 @@ pub struct GuiLaunchConfig {
 
 /// Resolves the `baro-gui` executable strictly from `override_bin` or as a sibling of `cur_exe`.
 ///
-/// Refuses `$PATH` fallback so an ambient helper never executes an untrusted binary.
+/// Refuses `$PATH` fallback and rejects relative or symlink `BARO_TRAY_GUI_BIN` overrides so an
+/// ambient helper never executes an untrusted binary.
 ///
 /// # Errors
-/// Returns an `io::Error` if `override_bin` is a symlink/non-regular file or if no sibling
-/// `baro-gui` binary exists next to `cur_exe` (or its canonical symlink target).
+/// Returns an `io::Error` if `override_bin` is relative, a symlink, or non-regular, or if no
+/// sibling `baro-gui` binary exists next to `cur_exe` (or its canonical symlink target).
 pub fn resolve_gui_binary_from(
     cur_exe: &Path,
     override_bin: Option<&OsStr>,
@@ -50,6 +58,12 @@ pub fn resolve_gui_binary_from(
         && !raw.is_empty()
     {
         let path = PathBuf::from(raw);
+        if !path.is_absolute() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("{GUI_BIN_ENV} must be an absolute path: {}", path.display()),
+            ));
+        }
         let meta = fs::symlink_metadata(&path)?;
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(io::Error::new(
@@ -108,14 +122,18 @@ pub fn resolve_gui_binary() -> io::Result<PathBuf> {
 
 /// Builds the argument list passed when spawning `baro-gui` from `baro-tray`.
 ///
-/// Always includes `--no-tray` so `baro-gui` never registers a second duplicate tray icon.
+/// Always includes `--no-tray` and `--tray-control-stdin` so `baro-gui` suppresses duplicate tray
+/// icons and accepts focus, HUD toggle, host switch, and graceful quit commands over stdin.
 #[must_use]
 pub fn build_gui_launch_args(
     cfg: &GuiLaunchConfig,
     active_peer: Option<&TrayPeerItem>,
     with_hud: bool,
 ) -> Vec<String> {
-    let mut args = vec![String::from("--no-tray")];
+    let mut args = vec![
+        String::from("--no-tray"),
+        String::from("--tray-control-stdin"),
+    ];
 
     if with_hud {
         args.push(String::from("--hud"));
@@ -183,24 +201,51 @@ pub fn build_gui_launch_args(
 
 struct TrackedGuiChild {
     child: Child,
-    with_hud: bool,
+    stdin: Option<ChildStdin>,
+    status_rx: mpsc::Receiver<bool>,
+    reader_thread: Option<JoinHandle<()>>,
+    hud_active: bool,
 }
 
-/// Manages at most one on-demand sibling `baro-gui --no-tray` child process.
-#[derive(Debug)]
-pub struct GuiLauncher {
-    config: GuiLaunchConfig,
-    gui_bin: PathBuf,
-    active_child: Option<TrackedGuiChild>,
+impl TrackedGuiChild {
+    fn send_command(&mut self, cmd: &TrayControlCommand) -> bool {
+        let Ok(line) = encode_control_command(cmd) else {
+            return false;
+        };
+        let Some(stdin) = self.stdin.as_mut() else {
+            return false;
+        };
+        stdin.write_all(line.as_bytes()).is_ok() && stdin.flush().is_ok()
+    }
+
+    fn drain_status(&mut self) {
+        while let Ok(active) = self.status_rx.try_recv() {
+            self.hud_active = active;
+        }
+    }
+
+    fn join_reader(&mut self) {
+        if let Some(handle) = self.reader_thread.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl std::fmt::Debug for TrackedGuiChild {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TrackedGuiChild")
             .field("pid", &self.child.id())
-            .field("with_hud", &self.with_hud)
-            .finish()
+            .field("hud_active", &self.hud_active)
+            .finish_non_exhaustive()
     }
+}
+
+/// Manages at most one on-demand sibling `baro-gui --no-tray --tray-control-stdin` child process.
+#[derive(Debug)]
+pub struct GuiLauncher {
+    config: GuiLaunchConfig,
+    gui_bin: PathBuf,
+    active_child: Option<TrackedGuiChild>,
 }
 
 impl GuiLauncher {
@@ -214,12 +259,15 @@ impl GuiLauncher {
         }
     }
 
-    /// Returns whether a child started specifically in HUD overlay mode is currently running.
+    /// Returns whether the child process currently reports the HUD overlay open.
     #[must_use]
     pub const fn hud_active(&self) -> bool {
         matches!(
             self.active_child,
-            Some(TrackedGuiChild { with_hud: true, .. })
+            Some(TrackedGuiChild {
+                hud_active: true,
+                ..
+            })
         )
     }
 
@@ -236,45 +284,79 @@ impl GuiLauncher {
             Some(tracked) => !matches!(tracked.child.try_wait(), Ok(None)),
             None => false,
         };
-        if exited {
-            self.active_child = None;
+        if exited && let Some(mut tracked) = self.active_child.take() {
+            drop(tracked.stdin.take());
+            tracked.join_reader();
         }
         was_hud != self.hud_active()
     }
 
-    /// Launches the main `baro-gui --no-tray` window if no tracked child is currently alive.
+    /// Reaps exited children and drains reported HUD status events, returning `true` if changed.
+    pub fn poll_status(&mut self) -> bool {
+        let was_hud = self.hud_active();
+        let _ = self.reap_exited();
+        if let Some(tracked) = self.active_child.as_mut() {
+            tracked.drain_status();
+        }
+        was_hud != self.hud_active()
+    }
+
+    /// Opens or focuses the main `baro-gui` window without spawning a duplicate child.
     ///
     /// # Errors
     /// Returns an `io::Error` if spawning the sibling executable fails.
     pub fn launch_main(&mut self, active_peer: Option<&TrayPeerItem>) -> io::Result<()> {
-        let _ = self.reap_exited();
-        if self.active_child.is_some() {
-            return Ok(());
+        let _ = self.poll_status();
+        if let Some(tracked) = self.active_child.as_mut() {
+            if tracked.send_command(&TrayControlCommand::OpenMainWindow) {
+                return Ok(());
+            }
+            self.stop_child_gracefully();
         }
         self.spawn(active_peer, false)
     }
 
-    /// Toggles an on-demand HUD-mode `baro-gui --no-tray --hud` instance without killing a user window.
+    /// Toggles the Gaming HUD overlay on the running `baro-gui` child without closing its main
+    /// window, or spawns `baro-gui --hud` if no child is alive.
     ///
     /// # Errors
     /// Returns an `io::Error` if spawning the sibling executable fails.
     pub fn toggle_hud(&mut self, active_peer: Option<&TrayPeerItem>) -> io::Result<()> {
-        let _ = self.reap_exited();
-        if let Some(tracked) = &self.active_child {
-            if tracked.with_hud {
-                self.stop_child_gracefully();
+        let _ = self.poll_status();
+        if let Some(tracked) = self.active_child.as_mut() {
+            if tracked.send_command(&TrayControlCommand::ToggleHudOverlay) {
+                return Ok(());
             }
-            return Ok(());
+            self.stop_child_gracefully();
         }
         self.spawn(active_peer, true)
     }
 
-    /// Stops any tracked `baro-gui` child cleanly and reaps its exit status.
+    /// Forwards a tray host selection to the running `baro-gui` child, if one is active.
+    pub fn select_host(&mut self, origin: &PeerOrigin) {
+        let _ = self.poll_status();
+        if let Some(tracked) = self.active_child.as_mut() {
+            let cmd = TrayControlCommand::SelectHost {
+                origin: ControlPeerOrigin::from(origin),
+            };
+            let _ = tracked.send_command(&cmd);
+        }
+    }
+
+    /// Requests a graceful flush-and-quit over stdin before falling back to signals/kill.
     pub fn stop_child_gracefully(&mut self) {
         let Some(mut tracked) = self.active_child.take() else {
             return;
         };
         if !matches!(tracked.child.try_wait(), Ok(None)) {
+            drop(tracked.stdin.take());
+            tracked.join_reader();
+            return;
+        }
+        let sent_quit = tracked.send_command(&TrayControlCommand::Quit);
+        drop(tracked.stdin.take());
+        if sent_quit && wait_for_exit(&mut tracked.child, GRACEFUL_QUIT_TIMEOUT) {
+            tracked.join_reader();
             return;
         }
         #[cfg(unix)]
@@ -284,22 +366,32 @@ impl GuiLauncher {
             {
                 let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
             }
-            let deadline = Instant::now() + GRACEFUL_STOP_TIMEOUT;
-            while Instant::now() < deadline {
-                if !matches!(tracked.child.try_wait(), Ok(None)) {
-                    return;
-                }
-                thread::sleep(GRACEFUL_STOP_POLL);
+            if wait_for_exit(&mut tracked.child, SIGTERM_FALLBACK_TIMEOUT) {
+                tracked.join_reader();
+                return;
             }
         }
         let _ = tracked.child.kill();
         let _ = tracked.child.wait();
+        tracked.join_reader();
     }
 
     fn spawn(&mut self, active_peer: Option<&TrayPeerItem>, with_hud: bool) -> io::Result<()> {
         let args = build_gui_launch_args(&self.config, active_peer, with_hud);
-        let child = spawn_gui_command(&self.gui_bin, &args)?;
-        self.active_child = Some(TrackedGuiChild { child, with_hud });
+        let mut child = spawn_gui_command(&self.gui_bin, &args)?;
+        let stdin = child.stdin.take();
+        let (status_tx, status_rx) = mpsc::channel();
+        let reader_thread = child
+            .stdout
+            .take()
+            .map(|stdout| spawn_status_reader(stdout, status_tx));
+        self.active_child = Some(TrackedGuiChild {
+            child,
+            stdin,
+            status_rx,
+            reader_thread,
+            hud_active: with_hud,
+        });
         Ok(())
     }
 }
@@ -310,19 +402,50 @@ impl Drop for GuiLauncher {
     }
 }
 
+fn wait_for_exit(child: &mut Child, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return true;
+        }
+        thread::sleep(GRACEFUL_STOP_POLL);
+    }
+    !matches!(child.try_wait(), Ok(None))
+}
+
+fn spawn_status_reader(stdout: ChildStdout, tx: mpsc::Sender<bool>) -> JoinHandle<()> {
+    thread::Builder::new()
+        .name(String::from("baro-tray-gui-ctl"))
+        .spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            while let Ok(Some(maybe_line)) = read_bounded_line(&mut reader) {
+                let Some(line) = maybe_line else {
+                    continue;
+                };
+                if let Ok(TrayControlStatus::HudActive { active }) = decode_control_status(&line)
+                    && tx.send(active).is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .unwrap_or_else(|_| thread::spawn(|| {}))
+}
+
 // REASON(2026-12-31): Decoupled baro-tray helper launches sibling baro-gui --no-tray on demand.
 #[allow(clippy::disallowed_types)]
 fn spawn_gui_command(gui_bin: &Path, args: &[String]) -> io::Result<Child> {
     std::process::Command::new(gui_bin)
         .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
 }
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -346,7 +469,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_gui_binary_uses_sibling_and_rejects_override_symlink() {
+    fn resolve_gui_binary_uses_sibling_and_rejects_relative_or_symlink_override() {
         let dir = test_dir("resolve");
         let exe_name = if cfg!(windows) {
             "baro-gui.exe"
@@ -364,6 +487,10 @@ mod tests {
         assert!(
             resolve_gui_binary_from(&tray_bin, None).is_err(),
             "missing sibling must fail closed without searching PATH"
+        );
+        assert!(
+            resolve_gui_binary_from(&tray_bin, Some(OsStr::new("baro-gui"))).is_err(),
+            "BARO_TRAY_GUI_BIN override must reject relative paths"
         );
 
         let gui_bin = dir.join(exe_name);
@@ -400,7 +527,7 @@ mod tests {
     }
 
     #[test]
-    fn build_gui_launch_args_always_passes_no_tray_and_selected_host() {
+    fn build_gui_launch_args_always_passes_no_tray_control_pipe_and_selected_host() {
         let cfg = GuiLaunchConfig {
             no_autostart: true,
             peers: vec![String::from("gpu=tcp://127.0.0.1:47621")],
@@ -428,6 +555,7 @@ mod tests {
             args,
             vec![
                 "--no-tray",
+                "--tray-control-stdin",
                 "--hud",
                 "--hud-corner",
                 "bottom-left",
@@ -452,7 +580,13 @@ mod tests {
         };
         assert_eq!(
             build_gui_launch_args(&demo_cfg, None, false),
-            vec!["--no-tray", "--demo", "--demo-scenario", "agents"]
+            vec![
+                "--no-tray",
+                "--tray-control-stdin",
+                "--demo",
+                "--demo-scenario",
+                "agents"
+            ]
         );
 
         let multi_cfg = GuiLaunchConfig {
@@ -469,7 +603,7 @@ mod tests {
         };
         assert_eq!(
             build_gui_launch_args(&multi_cfg, Some(&local), false),
-            vec!["--no-tray", "--demo-multi-host"]
+            vec!["--no-tray", "--tray-control-stdin", "--demo-multi-host"]
         );
     }
 }

@@ -1,15 +1,22 @@
 //! Single-instance advisory lock guarding `baro-tray` and suppressing duplicate `baro-gui` trays.
 
 use std::fmt;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, File, TryLockError};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
 
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 
 /// Environment variable overriding the default `baro-tray` single-instance lockfile path.
 pub const TRAY_LOCK_ENV: &str = "BARO_TRAY_LOCK_PATH";
+
+const LOCK_ACQUIRE_RETRIES: u8 = 3;
+const LOCK_ACQUIRE_RETRY_DELAY: Duration = Duration::from_millis(15);
 
 /// Errors returned when acquiring [`TrayInstanceLock`].
 #[derive(Debug)]
@@ -59,13 +66,7 @@ impl TrayInstanceLock {
     /// [`TrayLockError::Io`] if parent/path validation or locking fails.
     pub fn acquire(path: &Path) -> Result<Self, TrayLockError> {
         ensure_safe_parent_dir(path)?;
-        reject_symlink_if_present(path)?;
-
-        let mut opts = OpenOptions::new();
-        opts.read(true).write(true).create(true);
-        #[cfg(unix)]
-        opts.mode(0o600);
-        let file = opts.open(path)?;
+        let file = open_lock_file_for_acquire(path)?;
 
         if !file.metadata()?.is_file() {
             return Err(io::Error::new(
@@ -78,18 +79,28 @@ impl TrayInstanceLock {
         {
             let perms = file.metadata()?.permissions();
             if perms.mode() & 0o077 != 0 {
-                fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
             }
         }
 
-        match file.try_lock() {
-            Ok(()) => Ok(Self {
-                _file: file,
-                path: path.to_path_buf(),
-            }),
-            Err(TryLockError::WouldBlock) => Err(TrayLockError::AlreadyRunning(path.to_path_buf())),
-            Err(TryLockError::Error(err)) => Err(TrayLockError::Io(err)),
+        for attempt in 0..=LOCK_ACQUIRE_RETRIES {
+            match file.try_lock() {
+                Ok(()) => {
+                    return Ok(Self {
+                        _file: file,
+                        path: path.to_path_buf(),
+                    });
+                }
+                Err(TryLockError::WouldBlock) if attempt < LOCK_ACQUIRE_RETRIES => {
+                    thread::sleep(LOCK_ACQUIRE_RETRY_DELAY);
+                }
+                Err(TryLockError::WouldBlock) => {
+                    return Err(TrayLockError::AlreadyRunning(path.to_path_buf()));
+                }
+                Err(TryLockError::Error(err)) => return Err(TrayLockError::Io(err)),
+            }
         }
+        Err(TrayLockError::AlreadyRunning(path.to_path_buf()))
     }
 
     /// Filesystem path of the held lock file.
@@ -119,18 +130,69 @@ pub fn is_tray_helper_running() -> bool {
 /// Probes whether another process holds the exclusive advisory lock at `path` without creating it.
 #[must_use]
 pub fn is_tray_helper_running_at(path: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
+    let Ok(file) = open_lock_file_for_probe(path) else {
         return false;
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() {
         return false;
     }
-    let Ok(file) = OpenOptions::new().read(true).write(true).open(path) else {
-        return false;
-    };
-    matches!(file.try_lock(), Err(TryLockError::WouldBlock))
+    matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock))
 }
 
+#[cfg(unix)]
+fn open_lock_file_for_acquire(path: &Path) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags, open};
+    let fd = open(
+        path,
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )
+    .map_err(|err| {
+        if err == rustix::io::Errno::LOOP {
+            io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("refusing symlink tray lock path: {}", path.display()),
+            )
+        } else {
+            io::Error::from_raw_os_error(err.raw_os_error())
+        }
+    })?;
+    Ok(File::from(fd))
+}
+
+#[cfg(not(unix))]
+fn open_lock_file_for_acquire(path: &Path) -> io::Result<File> {
+    reject_symlink_if_present(path)?;
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+
+#[cfg(unix)]
+fn open_lock_file_for_probe(path: &Path) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags, open};
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|err| io::Error::from_raw_os_error(err.raw_os_error()))?;
+    Ok(File::from(fd))
+}
+
+#[cfg(not(unix))]
+fn open_lock_file_for_probe(path: &Path) -> io::Result<File> {
+    reject_symlink_if_present(path)?;
+    OpenOptions::new().read(true).open(path)
+}
+
+#[cfg(not(unix))]
 fn reject_symlink_if_present(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::new(

@@ -264,8 +264,7 @@ if [ "$os" = "Linux" ]; then
     mv -f "$staged_tray" "${INSTALL_DIR}/baro-tray" && staged_tray=""
   fi
   if [ "$has_pair_helper" -eq 1 ]; then
-    mv -f "$staged_pair" "${INSTALL_DIR}/baro-net-pair" && staged_tray=""
-staged_pair=""
+    mv -f "$staged_pair" "${INSTALL_DIR}/baro-net-pair" && staged_pair=""
   fi
 
   if [ "$INSTALL_DESKTOP" -eq 1 ]; then
@@ -310,6 +309,14 @@ else
     printf 'error: Baro.app directory not found in disk image\n' >&2
     exit 1
   fi
+  has_mac_tray=0
+  if [ -e "${mount_point}/Baro.app/Contents/MacOS/baro-tray" ] || [ -L "${mount_point}/Baro.app/Contents/MacOS/baro-tray" ]; then
+    if [ -L "${mount_point}/Baro.app/Contents/MacOS/baro-tray" ] || [ ! -f "${mount_point}/Baro.app/Contents/MacOS/baro-tray" ]; then
+      printf 'error: Baro.app contains invalid baro-tray entry\n' >&2
+      exit 1
+    fi
+    has_mac_tray=1
+  fi
   if [ -e "${mount_point}/Baro.app/Contents/MacOS/baro-net-pair" ] || [ -L "${mount_point}/Baro.app/Contents/MacOS/baro-net-pair" ]; then
     if [ -L "${mount_point}/Baro.app/Contents/MacOS/baro-net-pair" ] || [ ! -f "${mount_point}/Baro.app/Contents/MacOS/baro-net-pair" ]; then
       printf 'error: Baro.app contains invalid baro-net-pair entry\n' >&2
@@ -347,9 +354,14 @@ else
 
   ln -sf "${app_dir}/Baro.app/Contents/MacOS/baro" "${INSTALL_DIR}/baro"
   ln -sf "${app_dir}/Baro.app/Contents/MacOS/barod" "${INSTALL_DIR}/barod"
+  linked_bins="baro, barod"
+  if [ "$has_mac_tray" -eq 1 ]; then
+    ln -sf "${app_dir}/Baro.app/Contents/MacOS/baro-tray" "${INSTALL_DIR}/baro-tray"
+    linked_bins="baro, barod, baro-tray"
+  fi
 
   installed_ver="$("${INSTALL_DIR}/baro" --version)"
-  printf 'Installed %s to %s/Baro.app and linked baro, barod in %s\n' "$installed_ver" "$app_dir" "$INSTALL_DIR"
+  printf 'Installed %s to %s/Baro.app and linked %s in %s\n' "$installed_ver" "$app_dir" "$linked_bins" "$INSTALL_DIR"
   printf 'Note: macOS builds are currently ad hoc signed. Run this once before first Finder launch:\n'
   printf '  xattr -dr com.apple.quarantine "%s/Baro.app"\n' "$app_dir"
   if [ "$INSTALL_SERVICE" -eq 1 ]; then

@@ -1,4 +1,4 @@
-//! Black-box integration tests for the `baro-tray` CLI and `GuiLauncher`.
+//! Black-box integration tests for the `baro-tray` CLI and `GuiLauncher` control pipe.
 
 use std::fs;
 use std::path::PathBuf;
@@ -111,58 +111,102 @@ mod unix_launcher_tests {
 
     use super::{TestResult, test_dir};
 
-    fn write_stub_gui(path: &Path, log_dir: &Path, exit_immediately: bool) -> std::io::Result<()> {
-        let sleep_cmd = if exit_immediately {
-            "exit 0"
-        } else {
-            "exec sleep 30"
-        };
+    fn write_control_stub_gui(path: &Path, log_dir: &Path) -> std::io::Result<()> {
         let script = format!(
-            "#!/bin/sh\nout=\"{}/run.$$\"\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> \"$out\"; done\n{sleep_cmd}\n",
-            log_dir.display()
+            r#"#!/bin/sh
+out="{}/run.$$"
+cmds="{}/cmds.$$"
+for a in "$@"; do printf '%s\n' "$a" >> "$out"; done
+hud=0
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$cmds"
+  case "$line" in
+    *'"toggle_hud_overlay"'*)
+      if [ "$hud" -eq 0 ]; then
+        hud=1
+        printf '%s\n' '{{"event":"hud_active","active":true}}'
+      else
+        hud=0
+        printf '%s\n' '{{"event":"hud_active","active":false}}'
+      fi
+      ;;
+    *'"quit"'*)
+      printf '%s\n' "graceful_exit" >> "$cmds"
+      exit 0
+      ;;
+  esac
+done
+exit 0
+"#,
+            log_dir.display(),
+            log_dir.display(),
         );
         fs::write(path, script)?;
         fs::set_permissions(path, fs::Permissions::from_mode(0o755))
     }
 
-    fn read_runs(log_dir: &Path) -> std::io::Result<Vec<Vec<String>>> {
+    fn read_prefixed(log_dir: &Path, prefix: &str) -> std::io::Result<Vec<Vec<String>>> {
         let mut entries: Vec<_> = fs::read_dir(log_dir)?
             .filter_map(Result::ok)
             .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(prefix))
+            })
             .collect();
         entries.sort();
-        let mut runs = Vec::with_capacity(entries.len());
+        let mut out = Vec::with_capacity(entries.len());
         for path in entries {
-            runs.push(
+            out.push(
                 fs::read_to_string(path)?
                     .lines()
                     .map(str::to_owned)
                     .collect(),
             );
         }
-        Ok(runs)
+        Ok(out)
     }
 
-    fn wait_for_runs(log_dir: &Path, expected: usize) -> std::io::Result<Vec<Vec<String>>> {
+    fn wait_for_prefixed(
+        log_dir: &Path,
+        prefix: &str,
+        expected_lines: usize,
+    ) -> std::io::Result<Vec<Vec<String>>> {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let runs = read_runs(log_dir)?;
-            if runs.len() >= expected || Instant::now() >= deadline {
-                return Ok(runs);
+            let files = read_prefixed(log_dir, prefix)?;
+            let total: usize = files.iter().map(Vec::len).sum();
+            if total >= expected_lines || Instant::now() >= deadline {
+                return Ok(files);
             }
             thread::sleep(Duration::from_millis(20));
         }
     }
 
+    fn wait_for_hud(launcher: &mut GuiLauncher, expected: bool) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let _ = launcher.poll_status();
+            if launcher.hud_active() == expected {
+                return;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
+
     #[test]
-    fn gui_launcher_deduplicates_toggles_hud_and_stops_on_quit() -> TestResult {
-        let dir = test_dir("launcher-hud")?;
+    fn gui_launcher_forwards_open_hud_host_and_graceful_quit_over_pipe() -> TestResult {
+        let dir = test_dir("launcher-ctl")?;
         let log_dir = dir.join("runs");
         fs::create_dir_all(&log_dir)?;
 
-        let stub_stay = dir.join("baro-gui");
-        write_stub_gui(&stub_stay, &log_dir, false)?;
+        let stub = dir.join("baro-gui");
+        write_control_stub_gui(&stub, &log_dir)?;
 
+        let gpu_origin = PeerOrigin::Registry {
+            key: HostId::new("gpu-box")?,
+        };
         let cfg = GuiLaunchConfig {
             no_autostart: true,
             host: Some(String::from("gpu-box")),
@@ -172,9 +216,7 @@ mod unix_launcher_tests {
         let mut state = TrayState::new(
             vec![(
                 HostId::new("gpu-box")?,
-                PeerOrigin::Registry {
-                    key: HostId::new("gpu-box")?,
-                },
+                gpu_origin.clone(),
                 PeerStatus::Local,
             )],
             0,
@@ -183,54 +225,60 @@ mod unix_launcher_tests {
         );
         let active_peer = state.active_peer_item();
 
-        let mut launcher = GuiLauncher::new(stub_stay, cfg);
+        let mut launcher = GuiLauncher::new(stub, cfg);
         launcher.launch_main(active_peer.as_ref())?;
-        assert!(launcher.is_running());
-        assert!(!launcher.hud_active());
-        assert_eq!(
-            wait_for_runs(&log_dir, 1)?,
-            vec![vec!["--no-tray", "--no-autostart", "-S", "gpu-box"]]
-        );
-
-        launcher.launch_main(active_peer.as_ref())?;
-        launcher.toggle_hud(active_peer.as_ref())?;
-        thread::sleep(Duration::from_millis(80));
-        assert_eq!(read_runs(&log_dir)?.len(), 1);
         assert!(launcher.is_running() && !launcher.hud_active());
-
-        let keep_running = handle_tray_event(
-            &mut state,
-            &mut launcher,
-            TrayEvent::MenuAction(TrayMenuCommand::Quit),
-        );
-        assert!(!keep_running);
-        assert!(!launcher.is_running() && !launcher.hud_active());
-
-        assert!(handle_tray_event(
-            &mut state,
-            &mut launcher,
-            TrayEvent::MenuAction(TrayMenuCommand::ToggleHudOverlay),
-        ));
-        assert!(launcher.is_running() && launcher.hud_active());
-        let runs = wait_for_runs(&log_dir, 2)?;
-        assert_eq!(runs.len(), 2);
-        assert!(runs.iter().any(|args| args
-            == &[
+        assert_eq!(
+            wait_for_prefixed(&log_dir, "run.", 5)?,
+            vec![vec![
                 "--no-tray",
-                "--hud",
-                "--hud-corner",
-                "bottom-right",
+                "--tray-control-stdin",
                 "--no-autostart",
                 "-S",
                 "gpu-box",
-            ]));
+            ]]
+        );
 
+        // Repeated OpenMainWindow forwards command over stdin instead of spawning a second child.
+        launcher.launch_main(active_peer.as_ref())?;
+        // ToggleHudOverlay sends command over stdin without killing child and tracks stdout status.
+        launcher.toggle_hud(active_peer.as_ref())?;
+        wait_for_hud(&mut launcher, true);
+        assert!(launcher.is_running() && launcher.hud_active());
+        launcher.toggle_hud(active_peer.as_ref())?;
+        wait_for_hud(&mut launcher, false);
+        assert!(launcher.is_running() && !launcher.hud_active());
+
+        // Host switch forwards select_host over stdin.
         assert!(handle_tray_event(
             &mut state,
             &mut launcher,
-            TrayEvent::MenuAction(TrayMenuCommand::ToggleHudOverlay),
+            TrayEvent::SelectHost(gpu_origin),
+        ));
+
+        // Quit sends {"cmd":"quit"} so the stub exits cleanly instead of being killed.
+        assert!(!handle_tray_event(
+            &mut state,
+            &mut launcher,
+            TrayEvent::MenuAction(TrayMenuCommand::Quit),
         ));
         assert!(!launcher.is_running() && !launcher.hud_active());
+
+        let cmd_files = wait_for_prefixed(&log_dir, "cmds.", 6)?;
+        assert_eq!(cmd_files.len(), 1);
+        let cmds = cmd_files.first().cloned().unwrap_or_default();
+        assert_eq!(
+            cmds,
+            vec![
+                r#"{"cmd":"open_main_window"}"#,
+                r#"{"cmd":"toggle_hud_overlay"}"#,
+                r#"{"cmd":"toggle_hud_overlay"}"#,
+                r#"{"cmd":"select_host","origin":{"kind":"registry","key":"gpu-box"}}"#,
+                r#"{"cmd":"quit"}"#,
+                "graceful_exit",
+            ]
+        );
+        assert_eq!(read_prefixed(&log_dir, "run.")?.len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
@@ -242,7 +290,12 @@ mod unix_launcher_tests {
         let exit_logs = dir.join("exit-runs");
         fs::create_dir_all(&exit_logs)?;
         let stub_exit = dir.join("baro-gui-exit");
-        write_stub_gui(&stub_exit, &exit_logs, true)?;
+        let script = format!(
+            "#!/bin/sh\nout=\"{}/run.$$\"\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> \"$out\"; done\nexit 0\n",
+            exit_logs.display()
+        );
+        fs::write(&stub_exit, script)?;
+        fs::set_permissions(&stub_exit, fs::Permissions::from_mode(0o755))?;
 
         let mut exit_launcher = GuiLauncher::new(
             stub_exit,
@@ -252,16 +305,16 @@ mod unix_launcher_tests {
             },
         );
         exit_launcher.launch_main(None)?;
-        let _ = wait_for_runs(&exit_logs, 1)?;
+        let _ = wait_for_prefixed(&exit_logs, "run.", 3)?;
         let deadline = Instant::now() + Duration::from_secs(3);
         while exit_launcher.is_running() && Instant::now() < deadline {
-            let _ = exit_launcher.reap_exited();
+            let _ = exit_launcher.poll_status();
             thread::sleep(Duration::from_millis(20));
         }
         assert!(!exit_launcher.is_running());
 
         exit_launcher.launch_main(None)?;
-        assert_eq!(wait_for_runs(&exit_logs, 2)?.len(), 2);
+        assert_eq!(wait_for_prefixed(&exit_logs, "run.", 6)?.len(), 2);
         exit_launcher.stop_child_gracefully();
 
         let _ = fs::remove_dir_all(&dir);
