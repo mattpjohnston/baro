@@ -86,6 +86,7 @@ impl BaroGuiView {
         self.backup.close();
         self.fleet.close();
         self.sizing.close();
+        self.mcp.close();
         self.prefs_ui.open = false;
         self.state.dismiss_panel();
         let _ = self.apply_pending_lenses_if_ready();

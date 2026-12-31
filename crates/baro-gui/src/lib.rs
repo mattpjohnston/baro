@@ -7,6 +7,7 @@ pub mod fleet_view;
 pub mod handoff;
 pub mod hud;
 pub mod manage;
+pub mod mcp_modal;
 mod overlay_sys;
 pub mod personalize;
 mod prefs_worker;

@@ -76,6 +76,10 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState) {
         crate::sizing_ui::render_sizing_modal(frame, area, &state.sizing, palette);
         return;
     }
+    if state.input_mode == InputMode::Mcp {
+        crate::mcp_ui::render_mcp_panel(frame, area, &state.mcp, palette);
+        return;
+    }
 
     let Some(snap) = state.active_snapshot() else {
         if state.is_scrubbed()
@@ -5133,7 +5137,7 @@ fn render_help(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: &Th
 }
 
 fn help_body_lines(width: usize, palette: &ThemePalette) -> Vec<Line<'static>> {
-    let control_entries: [(&str, &str); 20] = [
+    let control_entries: [(&str, &str); 21] = [
         (", / a", "Local daemon settings; [a] client prefs"),
         ("b", "Back up or restore portable settings"),
         ("d / h -> d", "Diagnose this host or the highlighted host"),
@@ -5141,6 +5145,7 @@ fn help_body_lines(width: usize, palette: &ThemePalette) -> Vec<Line<'static>> {
         ("v -> m", "Create, edit, move, hide, restore lenses"),
         ("F", "Compare all hosts in fleet overview"),
         ("S", "Hardware sizing report (48h / 7d / 30d)"),
+        ("M", "MCP read-only access (opt-in stdio grants)"),
         ("h / Tab", "Choose a host or cycle through hosts"),
         ("h -> m", "Add, edit, probe, remove saved hosts"),
         ("Space / [/]", "Pause or resume, step through history"),

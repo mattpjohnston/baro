@@ -13,6 +13,7 @@ pub mod history;
 pub mod hosts;
 pub mod lens;
 pub mod markers;
+pub mod mcp;
 pub mod network;
 pub mod pairing;
 pub mod preferences;

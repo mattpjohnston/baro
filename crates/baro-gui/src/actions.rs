@@ -48,6 +48,7 @@ pub enum GuiAction {
     OpenManageLenses,
     OpenManageHosts,
     OpenSettingsBackup,
+    ToggleMcpAccess,
     DiagnoseHost,
     ToggleFleetOverview,
     ToggleSizing,
@@ -108,6 +109,7 @@ pub fn map_workspace_key(
         "r" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::OpenReportPreview),
         "f" | "F" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::ToggleFleetOverview),
         "s" | "S" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::ToggleSizing),
+        "M" if !is_held => WorkspaceKeyOutcome::Action(GuiAction::ToggleMcpAccess),
         "h" if !is_held => WorkspaceKeyOutcome::CycleHost,
         "escape" if !is_held => WorkspaceKeyOutcome::Escape,
         _ => WorkspaceKeyOutcome::Ignore,
@@ -310,6 +312,12 @@ fn push_static_palette_commands(entries: &mut Vec<CommandEntry>) {
             "Back up or restore settings",
             "",
             GuiAction::OpenSettingsBackup,
+        ),
+        (
+            "Settings",
+            "MCP read-only access",
+            "M",
+            GuiAction::ToggleMcpAccess,
         ),
         (
             "Overlay",

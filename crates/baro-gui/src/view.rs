@@ -56,6 +56,7 @@ use crate::hud::{
     build_overlay_window_plan_avoiding, detect_display_server, in_window_hud_rect, render_hud_card,
     resolve_hud_open_outcome,
 };
+use crate::mcp_modal::{McpModalState, render_mcp_modal};
 use crate::personalize::{
     AppearanceChoice, CliPreferenceOverrides, ClientPreferences, ClientPreferencesInit,
     CursorEffect, CursorTrail, DarkTheme, LightTheme, MotionStyle, OpenPreferences,
@@ -852,6 +853,14 @@ struct HandoffDebugRuntime {
     shutdown_report: Option<ShutdownReport>,
 }
 
+fn effective_mcp_key(ks: &gpui::Keystroke) -> &str {
+    if ks.key == "m" && (ks.modifiers.shift || ks.key_char.as_deref() == Some("M")) {
+        "M"
+    } else {
+        ks.key.as_str()
+    }
+}
+
 pub struct BaroGuiView {
     pub state: GuiState,
     /// Daemon settings dialog; locked to its target when opened until closed.
@@ -864,6 +873,8 @@ pub struct BaroGuiView {
     pub fleet: FleetOverviewModal,
     /// 48h/7d/30d hardware sizing report overlay.
     pub sizing: SizingModalState,
+    /// Opt-in read-only stdio MCP grants dialog.
+    pub mcp: McpModalState,
     settings_backend: SettingsBackend,
     active_settings_backend: SettingsBackend,
     source: TelemetrySource,
@@ -975,9 +986,6 @@ impl BaroGuiView {
         let poll_task = Self::spawn_poll_task(&source, &state, window, cx);
 
         let init_backend = settings_backend_for(&source);
-        let init_display = crate::overlay_sys::display_preferences(
-            crate::overlay_sys::DisplayPreferences::default(),
-        );
         let initial_lenses = state.lenses.clone();
         let mut view = Self {
             state,
@@ -986,6 +994,7 @@ impl BaroGuiView {
             diagnostics: DiagnosticsModal::new(),
             fleet: FleetOverviewModal::default(),
             sizing: SizingModalState::default(),
+            mcp: McpModalState::default(),
             active_settings_backend: init_backend.clone(),
             settings_backend: init_backend,
             source,
@@ -995,7 +1004,9 @@ impl BaroGuiView {
             last_preferences_check: Instant::now(),
             refreshing_lenses: false,
             os_appearance: init_os_appearance,
-            display: init_display,
+            display: crate::overlay_sys::display_preferences(
+                crate::overlay_sys::DisplayPreferences::default(),
+            ),
             text_size_override: None,
             display_refresh: None,
             motion: MotionRuntime::default(),
@@ -1223,6 +1234,12 @@ impl BaroGuiView {
         }
         if self.fleet.open {
             return Some("fleet_overview");
+        }
+        if self.sizing.open {
+            return Some("sizing");
+        }
+        if self.mcp.open {
+            return Some("mcp");
         }
         if self.state.is_report_modal_open() {
             return Some(if self.state.is_report_reopened() {
@@ -2182,20 +2199,24 @@ impl BaroGuiView {
             GuiAction::OpenManageLenses => {
                 self.fleet.close();
                 self.sizing.close();
+                self.mcp.close();
                 self.open_manager_tab(crate::manage::ManageTab::Lenses, cx);
                 cx.notify();
             }
             GuiAction::OpenManageHosts => {
                 self.fleet.close();
                 self.sizing.close();
+                self.mcp.close();
                 self.open_manager_tab(crate::manage::ManageTab::Hosts, cx);
                 cx.notify();
             }
             GuiAction::OpenSettingsBackup => {
                 self.fleet.close();
                 self.sizing.close();
+                self.mcp.close();
                 self.open_settings_backup(cx);
             }
+            GuiAction::ToggleMcpAccess => self.toggle_mcp_modal(cx),
             GuiAction::DiagnoseHost => self.open_active_diagnostics(None, cx),
             GuiAction::ToggleFleetOverview => self.toggle_fleet_overview(cx),
             GuiAction::ToggleSizing => self.toggle_sizing_modal(cx),
@@ -2230,6 +2251,12 @@ impl BaroGuiView {
         }
     }
 
+    fn close_side_modals(&mut self) {
+        self.fleet.close();
+        self.sizing.close();
+        self.mcp.close();
+    }
+
     pub(crate) fn open_report_modal(&mut self) {
         if self.settings.open || self.manager.open {
             return;
@@ -2238,6 +2265,7 @@ impl BaroGuiView {
         self.diagnostics.close();
         self.fleet.close();
         self.sizing.close();
+        self.mcp.close();
         self.prefs_ui.open = false;
         self.state.dismiss_panel();
         let _ = self.apply_pending_lenses_if_ready();
@@ -2611,7 +2639,10 @@ impl BaroGuiView {
 
         let has_shortcut_modifier =
             ks.modifiers.control || ks.modifiers.platform || ks.modifiers.alt;
-        match map_workspace_key(ks.key.as_str(), has_shortcut_modifier, event.is_held) {
+        // GPUI Linux lowercases keystrokes to "m" and carries uppercase "M" in key_char;
+        // real Shift+M sets modifiers.shift. Accept both without binding lowercase "m".
+        let effective_key = effective_mcp_key(ks);
+        match map_workspace_key(effective_key, has_shortcut_modifier, event.is_held) {
             WorkspaceKeyOutcome::Ignore => return,
             WorkspaceKeyOutcome::Action(action) => self.dispatch_gui_action(action, window, cx),
             WorkspaceKeyOutcome::StepScrub(delta) => self.state.step_scrub(delta),
@@ -2681,6 +2712,7 @@ impl BaroGuiView {
         self.diagnostics.close();
         self.fleet.close();
         self.sizing.close();
+        self.mcp.close();
         self.prefs_ui.open = false;
         self.state.dismiss_panel();
         let active_key = self
@@ -2713,6 +2745,7 @@ impl BaroGuiView {
         self.backup.close();
         self.diagnostics.close();
         self.fleet.close();
+        self.mcp.close();
         self.prefs_ui.open = false;
         self.state.dismiss_panel();
         self.load_sizing_window(self.sizing.load.window, cx);
@@ -2793,6 +2826,112 @@ impl BaroGuiView {
             "7" => self.select_sizing_window(baro_core::sizing::SizingWindow::Days7, cx),
             "3" => self.select_sizing_window(baro_core::sizing::SizingWindow::Days30, cx),
             "r" => self.refresh_sizing_modal(cx),
+            _ => {}
+        }
+    }
+
+    /// Opens the MCP read-only access dialog (`M` or Command Palette).
+    pub fn open_mcp_modal(&mut self, cx: &mut Context<Self>) {
+        if self.is_offline_report_mode() || self.settings.open || self.manager.open {
+            return;
+        }
+        self.close_palette_view();
+        self.close_report_modal();
+        self.backup.close();
+        self.diagnostics.close();
+        self.fleet.close();
+        self.sizing.close();
+        self.prefs_ui.open = false;
+        self.state.dismiss_panel();
+        if self.is_demo_source() {
+            self.mcp.open_demo();
+        } else {
+            self.mcp.open_live();
+        }
+        cx.notify();
+    }
+
+    /// Closes the MCP read-only access dialog and clears any one-time revealed bearer token.
+    pub fn close_mcp_modal(&mut self, cx: &mut Context<Self>) {
+        self.mcp.close();
+        cx.notify();
+    }
+
+    /// Toggles the MCP read-only access dialog open or closed.
+    pub fn toggle_mcp_modal(&mut self, cx: &mut Context<Self>) {
+        if self.mcp.open {
+            self.close_mcp_modal(cx);
+        } else {
+            self.open_mcp_modal(cx);
+        }
+    }
+
+    fn mcp_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        if self.mcp.editing_label {
+            match ks.key.as_str() {
+                "escape" | "enter" => {
+                    self.mcp.editing_label = false;
+                    cx.notify();
+                }
+                "backspace" => {
+                    self.mcp.pop_label_char();
+                    cx.notify();
+                }
+                _ if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform => {
+                    if let Some(text) = ks.key_char.as_deref() {
+                        for ch in text.chars() {
+                            self.mcp.push_label_char(ch);
+                        }
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
+            return;
+        }
+        let key = effective_mcp_key(ks);
+        if ev.is_held
+            && matches!(
+                key,
+                "escape" | "M" | "1" | "2" | "3" | "4" | "t" | "e" | "r"
+            )
+        {
+            return;
+        }
+        match key {
+            "escape" | "M" => self.close_mcp_modal(cx),
+            "1" => {
+                self.mcp.toggle_tool(0);
+                cx.notify();
+            }
+            "2" => {
+                self.mcp.toggle_tool(1);
+                cx.notify();
+            }
+            "3" => {
+                self.mcp.toggle_tool(2);
+                cx.notify();
+            }
+            "4" => {
+                self.mcp.toggle_tool(3);
+                cx.notify();
+            }
+            "t" => {
+                self.mcp.cycle_ttl();
+                cx.notify();
+            }
+            "e" => {
+                self.mcp.editing_label = true;
+                cx.notify();
+            }
+            "r" => {
+                self.mcp.refresh();
+                cx.notify();
+            }
             _ => {}
         }
     }
@@ -3492,6 +3631,9 @@ impl BaroGuiView {
         if self.sizing.open && !self.state.palette_open {
             content = content.child(render_sizing_modal(&self.sizing, pal, chrome, cx));
         }
+        if self.mcp.open && !self.state.palette_open {
+            content = content.child(render_mcp_modal(&self.mcp, pal, chrome, cx));
+        }
         if self.state.is_report_modal_open() && !self.state.palette_open {
             content = content.child(render_report_modal(
                 ReportModalInput {
@@ -3836,6 +3978,11 @@ impl BaroGuiView {
             cx.stop_propagation();
             return;
         }
+        if self.mcp.open {
+            self.mcp_key(ev, cx);
+            cx.stop_propagation();
+            return;
+        }
         if self.manager.open {
             self.manage_key(ev, cx);
             cx.stop_propagation();
@@ -3853,6 +4000,7 @@ impl BaroGuiView {
             || self.diagnostics.open
             || self.fleet.open
             || self.sizing.open
+            || self.mcp.open
             || self.settings.open
             || self.prefs_ui.open
             || self.state.palette_open
@@ -4076,8 +4224,7 @@ impl BaroGuiView {
                 pal,
                 control_radius_px,
                 cx.listener(|this, _, _, cx| {
-                    this.fleet.close();
-                    this.sizing.close();
+                    this.close_side_modals();
                     this.open_manager(cx);
                 }),
             ))
@@ -4335,6 +4482,7 @@ impl BaroGuiView {
                 cx.listener(|this, _, _, cx| {
                     this.fleet.close();
                     this.sizing.close();
+                    this.mcp.close();
                     this.open_manager_tab(crate::manage::ManageTab::Hosts, cx);
                 }),
                 cx,
@@ -8058,6 +8206,7 @@ impl BaroGuiView {
         self.diagnostics.close();
         self.fleet.close();
         self.sizing.close();
+        self.mcp.close();
         self.prefs_ui.open = false;
         self.state.dismiss_panel();
         let _ = self.apply_pending_lenses_if_ready();
@@ -9299,6 +9448,7 @@ impl BaroGuiView {
         self.diagnostics.close();
         self.fleet.close();
         self.sizing.close();
+        self.mcp.close();
         self.state.dismiss_panel();
         let _ = self.apply_pending_lenses_if_ready();
         self.close_palette_view();

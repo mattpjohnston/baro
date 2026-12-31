@@ -129,6 +129,14 @@ A shared deterministic 6-tier verdict (`baro.explain.v1`) checks OOM kills, RAM 
 - **Terminal** — The fixed single-line status banner renders the same verdict across wide, compact, and narrow split panes while keeping healthy baselines quiet.
 - **Command line** — `baro explain [<host>] [--socket <path>] [--tcp <addr>] [--demo [--demo-scenario ml|agents|gaming] [--peak]] [--one-line | --json]`. `--one-line` and the first text line match the TUI/GUI banner (appending `(stale)` for samples older than 10s), and full text adds a `Verdict` line when a higher-severity or specialized anomaly leads. Exit `0` emits a verdict, `1` indicates an unreachable daemon or collection error, and `2` indicates invalid arguments or an unknown host.
 
+## Read-only MCP access (opt-in)
+
+Baro ships an opt-in, strictly local, read-only stdio MCP adapter exposing exactly four redacted tools: `baro.diagnose`, `baro.history_summary`, `baro.hardware_sizing`, and `baro.cgroup_top`. Zero grants exist by default, zero network listeners open, `barod` is never autostarted, and no shell, write, process-control, grant-mutation, or remote-host operations exist. Only salted SHA-256 token hashes are stored in `mcp_grants.json` (`0o600`, symlink-rejected, excluded from `baro.settings_backup.v1`), and revocation takes effect on the next MCP request even on an already-running stdio session.
+
+- **Desktop** — Press `M` or choose **MCP read-only access** from the Command Palette to create scoped grants (one-time token copy), revoke grants, or prune inactive entries.
+- **Terminal** — Press `M` to manage grants (`1`-`4` toggle tools, `e` label, `t` TTL, `n` create, `x` revoke, `X` revoke all, `p` prune, `Esc`/`M` close).
+- **Command line** — `baro mcp status [--json]`, `baro mcp grant create --label <name> [--tools diagnose,history_summary,hardware_sizing,cgroup_top] [--ttl-secs <secs>] [--json]`, `baro mcp grant list|revoke <id>|revoke-all|prune`, and `BARO_MCP_TOKEN="..." baro mcp serve` (or `--token-file <0600-path>`).
+
 ## Hardware sizing and 30-day history
 
 When running as the default local daemon (or when passed `--rollup-db <path>`), `barod` persists bounded 30-day rollups (`10s` for 48h, `1m` for 7d, `5m` for 30d, top leaf cgroups, and pressure/OOM events) in a local SQLite WAL database (`0o600`, 32 MiB cap). Pass `--no-rollup-db` to disable persistence. All three interfaces render the same `baro.sizing.v1` report:

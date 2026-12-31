@@ -58,6 +58,7 @@ use baro_tui::handoff_cli::{
 };
 use baro_tui::host_manager::{HostCommand, HostEvent, HostProbeSummary};
 use baro_tui::lens_manager::{LensCommand, LensEvent};
+use baro_tui::mcp_cli::{MCP_AFTER_HELP, McpAction, McpCliError, run_mcp};
 use baro_tui::pair_cli::{
     PairAcceptArgs, PairCliError, PairConfirmArgs, PairOpenArgs, PairRejectArgs, run_pair_accept,
     run_pair_confirm, run_pair_grants, run_pair_open, run_pair_reject, run_pair_revoke,
@@ -321,6 +322,12 @@ enum Command {
     Fleet(FleetArgs),
     /// Summarize 48h/7d/30d hardware headroom and correlate Cede runs or cgroups.
     Sizing(baro_tui::sizing_cli::SizingArgs),
+    /// Manage opt-in read-only stdio MCP grants and run the MCP server.
+    #[command(after_help = MCP_AFTER_HELP)]
+    Mcp {
+        #[command(subcommand)]
+        action: McpAction,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -680,6 +687,9 @@ fn main() -> ExitCode {
             }
             if let Some(explain_err) = err.downcast_ref::<ExplainCliError>() {
                 return ExitCode::from(explain_err.exit_code);
+            }
+            if let Some(mcp_err) = err.downcast_ref::<McpCliError>() {
+                return ExitCode::from(mcp_err.exit_code);
             }
             if let Some(fleet_err) = err.downcast_ref::<FleetCliError>() {
                 return ExitCode::from(fleet_err.exit_code);
@@ -1101,6 +1111,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         match cmd {
             Command::History(args) => return history::run(&args),
             Command::Sizing(args) => return baro_tui::sizing_cli::run(&args),
+            Command::Mcp { action } => {
+                let mut out = io::stdout().lock();
+                return Ok(run_mcp(&action, &mut out)?);
+            }
             Command::Capabilities(args) => return automation_cli::run_capabilities(&args),
             Command::Query(args) => return automation_cli::run_query(&args),
             Command::Events(args) => return automation_cli::run_events_cmd(&args),

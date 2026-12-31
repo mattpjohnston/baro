@@ -6,6 +6,7 @@ pub mod backup;
 pub mod client;
 pub mod diagnostics;
 pub mod fleet;
+pub mod mcp;
 pub mod pairing;
 pub mod preferences;
 pub mod remote_config;
