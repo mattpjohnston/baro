@@ -155,9 +155,13 @@ pub fn build_quick_glance_model(state: &GuiState, hud_active: bool) -> QuickGlan
         PeerStatus::Local | PeerStatus::LocalFallback { .. } | PeerStatus::Connected { .. } => {
             active.evaluated.as_ref().map_or_else(
                 || String::from("Collecting telemetry..."),
-                |ev| match &ev.anomaly {
-                    Some(anomaly) => format!("{} · {}", anomaly.title, anomaly.detail),
-                    None => String::from("No resource constraints detected"),
+                |ev| {
+                    let banner = baro_core::explain::banner_verdict(ev);
+                    if banner.detail.is_empty() {
+                        banner.title.to_owned()
+                    } else {
+                        format!("{} · {}", banner.title, banner.detail)
+                    }
                 },
             )
         }

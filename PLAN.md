@@ -96,6 +96,7 @@ baro hosts list|add|remove|check
 baro server start|stop|status|install|uninstall
 baro lenses --help
 baro history [--explain-auto | --peak | --from MS --to MS] [--json]
+baro explain [<host>] [--socket PATH | --tcp ADDR | --demo [--demo-scenario ml|agents|gaming] [--peak]] [--one-line | --json]
 baro sizing [--window 48h|7d|30d | --from MS --to MS] [--cgroup PATTERN] [--db PATH] [--demo] [--json]
 baro --once --json
 barod --help

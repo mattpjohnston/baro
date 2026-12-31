@@ -201,10 +201,11 @@ pub fn build_hud_readout(view: &ActiveGuiView<'_>) -> HudReadout {
         PeerStatus::Reconnecting { .. } => HudPeerState::Reconnecting,
     };
     let (health, cpu_health, anomaly) = if let Some(ev) = view.evaluated.as_ref() {
-        let anomaly = ev.anomaly.as_ref().map(|a| HudAnomaly {
-            state: a.state,
-            title: a.title.clone(),
-            detail: a.detail.clone(),
+        let banner = baro_core::explain::banner_verdict(ev);
+        let anomaly = (banner.state != HealthState::Healthy).then(|| HudAnomaly {
+            state: banner.state,
+            title: banner.title.to_owned(),
+            detail: banner.detail.to_owned(),
         });
         (ev.health, ev.subsystems.cpu, anomaly)
     } else {

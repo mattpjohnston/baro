@@ -600,7 +600,7 @@ fn lens_edit_field_line(
             label,
             label_width: label_w,
             value: &value,
-            placeholder,
+            placeholder: &placeholder,
             is_text,
             has_error,
         },
@@ -615,12 +615,12 @@ fn lens_edit_field_spec(
     draft_err: Option<&str>,
     any_metric: bool,
     narrow: bool,
-) -> (&'static str, String, &'static str, bool, bool) {
+) -> (&'static str, String, String, bool, bool) {
     match field {
         LensEditField::Name => (
             "Name:",
             draft.name.clone(),
-            "(required)",
+            String::from("(required)"),
             true,
             draft_err.is_some_and(|e| {
                 e.contains("name") || e.contains("Duplicate") || e.contains("reserved")
@@ -634,40 +634,40 @@ fn lens_edit_field_spec(
             let on = draft.metrics.get(i).copied().unwrap_or(false);
             let lbl = metric_field_label(metric);
             let val = if on { "[x] On" } else { "[ ] Off" };
-            (lbl, val.to_owned(), "", false, !any_metric)
+            (lbl, val.to_owned(), String::new(), false, !any_metric)
         }
         LensEditField::Ribbon => (
             "Pressure ribbon:",
             if draft.ribbon { "On" } else { "Off" }.to_owned(),
-            "",
+            String::new(),
             false,
             false,
         ),
         LensEditField::Column => (
             "Extra column:",
             format!("< {} >", draft.column.header()),
-            "",
+            String::new(),
             false,
             false,
         ),
         LensEditField::Grouping => (
             "Grouping:",
             format!("< {} >", grouping_label(draft.grouping)),
-            "",
+            String::new(),
             false,
             false,
         ),
         LensEditField::Sort => (
             "Sort by:",
             format!("< {} >", sort_label(draft.sort)),
-            "",
+            String::new(),
             false,
             false,
         ),
         LensEditField::Filter => (
             "Filter:",
             draft.filter.clone(),
-            "(none)",
+            String::from("(none)"),
             true,
             draft.filter.chars().any(char::is_control),
         ),
@@ -678,7 +678,7 @@ fn lens_edit_field_spec(
                 "Memory score (1–81):"
             },
             draft.memory_warning.clone(),
-            "65",
+            baro_core::lens::MEMORY_WARNING.to_string(),
             true,
             draft_err.is_some_and(|e| e.contains("Memory pressure warning")),
         ),
@@ -689,14 +689,14 @@ fn lens_edit_field_spec(
                 "CPU PSI warning (1–100):"
             },
             draft.cpu_psi_warning.clone(),
-            "35",
+            baro_core::lens::CPU_PSI_WARNING.to_string(),
             true,
             draft_err.is_some_and(|e| e.contains("CPU PSI warning")),
         ),
         LensEditField::Trigger => (
             "Auto rule:",
             format!("< {} >", trigger_label(draft.when)),
-            "",
+            String::new(),
             false,
             false,
         ),

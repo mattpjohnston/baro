@@ -323,6 +323,10 @@ pub fn compare(before: &SystemSnapshot, after: &SystemSnapshot) -> Option<Compar
             .map(|gpu| gpu.busy_pct.value())
             .max_by(f32::total_cmp)
     };
+    let banner_reason = |view: &crate::lens::EvaluatedView| {
+        let banner = crate::explain::banner_verdict(view);
+        (banner.state != HealthState::Healthy).then(|| banner.title.to_owned())
+    };
     let partial = partial_processes(before) || partial_processes(after);
     Some(Comparison {
         host: before.host.id.clone(),
@@ -331,8 +335,8 @@ pub fn compare(before: &SystemSnapshot, after: &SystemSnapshot) -> Option<Compar
         after_ms: after.timestamp_ms,
         before_health: start.health,
         after_health: end.health,
-        before_reason: start.anomaly.map(|a| a.title),
-        after_reason: end.anomaly.map(|a| a.title),
+        before_reason: banner_reason(&start),
+        after_reason: banner_reason(&end),
         partial,
         cpu_delta_pp: after.cpu.total_pct.value() - before.cpu.total_pct.value(),
         memory_delta_pp: after.memory.used_pct.value() - before.memory.used_pct.value(),

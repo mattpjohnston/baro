@@ -264,16 +264,15 @@ fn render_optional_anomaly(
     eval: &EvaluatedView,
     palette: &ThemePalette,
 ) {
-    if let Some(anomaly) = &eval.anomaly {
-        render_anomaly(
-            frame,
-            area,
-            anomaly.state,
-            &anomaly.title,
-            &anomaly.detail,
-            palette,
-        );
-    }
+    let banner = baro_core::explain::banner_verdict(eval);
+    render_anomaly(
+        frame,
+        area,
+        banner.state,
+        banner.title,
+        banner.detail,
+        palette,
+    );
 }
 
 fn render_full(
@@ -437,16 +436,7 @@ fn render_compact(
         render_auto_reason(frame, slot(1), reason, palette);
     }
     render_hairline(frame, slot(2), palette);
-    if let Some(anomaly) = &eval.anomaly {
-        render_anomaly(
-            frame,
-            slot(3),
-            anomaly.state,
-            &anomaly.title,
-            &anomaly.detail,
-            palette,
-        );
-    }
+    render_optional_anomaly(frame, slot(3), eval, palette);
     render_subsystems(
         frame,
         slot(4),
@@ -493,17 +483,16 @@ fn render_narrow_status_rows(
     eval: &EvaluatedView,
     palette: &ThemePalette,
 ) {
-    let active_pressured = eval
-        .anomaly
-        .as_ref()
-        .filter(|a| a.state >= HealthState::Pressured && !notice_first);
-    if let Some(anomaly) = active_pressured {
+    let banner = baro_core::explain::banner_verdict(eval);
+    let active_pressured =
+        (banner.state >= HealthState::Pressured && !notice_first).then_some(banner);
+    if let Some(active) = active_pressured {
         render_anomaly(
             frame,
             primary,
-            anomaly.state,
-            &anomaly.title,
-            &anomaly.detail,
+            active.state,
+            active.title,
+            active.detail,
             palette,
         );
         if secondary_h > 0 {
@@ -515,39 +504,35 @@ fn render_narrow_status_rows(
         }
     } else if let Some(msg) = notice {
         render_lens_notice(frame, primary, msg, palette);
-        if secondary_h > 0
-            && let Some(anomaly) = &eval.anomaly
-        {
+        if secondary_h > 0 && banner.state != HealthState::Healthy {
             render_anomaly(
                 frame,
                 secondary,
-                anomaly.state,
-                &anomaly.title,
-                &anomaly.detail,
+                banner.state,
+                banner.title,
+                banner.detail,
                 palette,
             );
         }
     } else if let Some(reason) = auto_reason {
         render_auto_reason(frame, primary, reason, palette);
-        if secondary_h > 0
-            && let Some(anomaly) = &eval.anomaly
-        {
+        if secondary_h > 0 && banner.state != HealthState::Healthy {
             render_anomaly(
                 frame,
                 secondary,
-                anomaly.state,
-                &anomaly.title,
-                &anomaly.detail,
+                banner.state,
+                banner.title,
+                banner.detail,
                 palette,
             );
         }
-    } else if let Some(anomaly) = &eval.anomaly {
+    } else {
         render_anomaly(
             frame,
             primary,
-            anomaly.state,
-            &anomaly.title,
-            &anomaly.detail,
+            banner.state,
+            banner.title,
+            banner.detail,
             palette,
         );
     }
@@ -1469,21 +1454,44 @@ fn render_anomaly(
     let width = usize::from(area.width);
     let title = truncate(title, width.saturating_sub(3));
     let budget = width.saturating_sub(display_width(&title) + 5);
-    let detail = [
-        detail,
-        detail.split(", ").next().unwrap_or_default(),
-        detail.split(" / ").next().unwrap_or_default(),
-    ]
-    .into_iter()
-    .find(|text| display_width(text) <= budget)
-    .unwrap_or_default();
+    let mut fitted = String::new();
+    if display_width(detail) <= budget {
+        fitted.push_str(detail);
+    } else {
+        for seg in detail.split(" · ") {
+            let next_len = if fitted.is_empty() {
+                display_width(seg)
+            } else {
+                display_width(&fitted) + 3 + display_width(seg)
+            };
+            if next_len > budget {
+                break;
+            }
+            if !fitted.is_empty() {
+                fitted.push_str(" · ");
+            }
+            fitted.push_str(seg);
+        }
+        if fitted.is_empty() {
+            let fallback = [
+                detail.split(", ").next().unwrap_or_default(),
+                detail.split(" / ").next().unwrap_or_default(),
+            ]
+            .into_iter()
+            .find(|text| display_width(text) <= budget)
+            .unwrap_or_default();
+            fitted.push_str(fallback);
+        }
+    }
+    let title_style = if state == HealthState::Healthy {
+        Style::default().fg(palette.text_secondary)
+    } else {
+        Style::default().fg(color).add_modifier(Modifier::BOLD)
+    };
     let line = Line::from(vec![
         Span::styled(" ● ", Style::default().fg(color)),
-        Span::styled(
-            format!("{title}  "),
-            Style::default().fg(color).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(detail, Style::default().fg(palette.text_secondary)),
+        Span::styled(format!("{title}  "), title_style),
+        Span::styled(fitted, Style::default().fg(palette.text_secondary)),
     ]);
     frame.render_widget(Paragraph::new(line), area);
 }

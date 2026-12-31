@@ -2087,8 +2087,8 @@ fn complete_host_total_power(
     }
 }
 
-fn redacted_anomaly_detail(snap: &SystemSnapshot, anomaly: &crate::lens::Anomaly) -> String {
-    if anomaly.title.starts_with("Network") {
+fn redacted_anomaly_detail(snap: &SystemSnapshot, title: &str, detail: &str) -> String {
+    if title.starts_with("Network") {
         // Omit OS interface names (such as Linux MAC-derived `enx...`) from exported reports.
         let detail = snap
             .network
@@ -2106,26 +2106,27 @@ fn redacted_anomaly_detail(snap: &SystemSnapshot, anomaly: &crate::lens::Anomaly
             );
         return sanitize_inline_text(&detail, 180);
     }
-    sanitize_inline_text(&anomaly.detail, 180)
+    let clean = sanitize_inline_text(detail, 180);
+    if crate::report_redact::contains_private_or_cmdline_token(&clean) {
+        sanitize_inline_text(&crate::diagnostics::redact_diagnostic_text(&clean), 180)
+    } else {
+        clean
+    }
 }
 
 fn extract_measurements(snap: &SystemSnapshot, eval: &EvaluatedView) -> IncidentMeasurements {
     let gpu = extract_gpu_summary(snap);
     let complete_total_power = complete_host_total_power(snap, &gpu);
+    let banner = crate::explain::banner_verdict(eval);
+    let active_banner = (banner.state != HealthState::Healthy).then_some(banner);
 
     IncidentMeasurements {
         timestamp_ms: snap.timestamp_ms,
         health: eval.health,
         effective_lens: eval.effective_lens,
         subsystems: eval.subsystems,
-        anomaly_title: eval
-            .anomaly
-            .as_ref()
-            .map(|a| sanitize_inline_text(&a.title, 128)),
-        anomaly_detail: eval
-            .anomaly
-            .as_ref()
-            .map(|a| redacted_anomaly_detail(snap, a)),
+        anomaly_title: active_banner.map(|b| sanitize_inline_text(b.title, 128)),
+        anomaly_detail: active_banner.map(|b| redacted_anomaly_detail(snap, b.title, b.detail)),
         cpu_total: MeasuredValue::new(f64::from(snap.cpu.total_pct.value()), "%"),
         cpu_run_queue: MeasuredValue::new(f64::from(snap.cpu.run_queue_len), "count"),
         cpu_psi_some10: psi_some_pct(snap.cpu.psi),

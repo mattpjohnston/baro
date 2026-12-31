@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 
 use crate::hosts::{Endpoint, HostRegistry, PeerOrigin, PeerStatus};
-use crate::lens::{evaluate, evaluate_frame_health};
+use crate::lens::evaluate;
 use crate::sim::{DEMO_HOSTS, SimCollector, SimScenario};
 use crate::types::{HealthState, HostId, Lens, Percent, SystemSnapshot, Watts};
 use crate::workloads::PressureDomain;
@@ -2107,31 +2107,49 @@ struct SnapshotFleetEval {
 
 fn evaluate_snapshot_for_fleet(snapshot: &SystemSnapshot) -> SnapshotFleetEval {
     let ev = evaluate(snapshot, Lens::General);
-    if let Some(anomaly) = ev.anomaly {
-        let domain = if evaluate_frame_health(snapshot) == HealthState::Healthy {
-            match ev.pressure_context.domain {
-                PressureDomain::Cpu => FleetPressureDomain::Cpu,
-                PressureDomain::Memory => FleetPressureDomain::Memory,
-                PressureDomain::Gpu => FleetPressureDomain::Gpu,
-                PressureDomain::Io => FleetPressureDomain::Storage,
-                PressureDomain::None => {
-                    if ev.subsystems.network != HealthState::Healthy {
-                        FleetPressureDomain::Network
-                    } else if ev.subsystems.gpu != HealthState::Healthy {
-                        FleetPressureDomain::Gpu
-                    } else if ev.subsystems.memory != HealthState::Healthy {
-                        FleetPressureDomain::Memory
-                    } else if ev.subsystems.storage != HealthState::Healthy {
-                        FleetPressureDomain::Storage
-                    } else if ev.subsystems.cpu != HealthState::Healthy {
-                        FleetPressureDomain::Cpu
-                    } else {
-                        FleetPressureDomain::None
+    if ev.health != HealthState::Healthy {
+        let banner = crate::explain::banner_verdict(&ev);
+        let title = banner.title.to_owned();
+        let detail = banner.detail.to_owned();
+        let (domain, compact) = if banner.from_verdict {
+            let domain = match ev.verdict.kind {
+                crate::explain::BottleneckKind::OomKill
+                | crate::explain::BottleneckKind::MemoryPressure => FleetPressureDomain::Memory,
+                crate::explain::BottleneckKind::StorageSaturation => FleetPressureDomain::Storage,
+                crate::explain::BottleneckKind::CpuSaturation => FleetPressureDomain::Cpu,
+                crate::explain::BottleneckKind::GpuBottleneck => FleetPressureDomain::Gpu,
+                crate::explain::BottleneckKind::HealthyHeadroom => FleetPressureDomain::None,
+            };
+            (domain, compact_verdict_summary(snapshot, &ev.verdict))
+        } else {
+            let domain = if banner.title == "Frame pacing spike" {
+                FleetPressureDomain::Frame
+            } else if banner.title.starts_with("Network") {
+                FleetPressureDomain::Network
+            } else {
+                match ev.pressure_context.domain {
+                    PressureDomain::Cpu => FleetPressureDomain::Cpu,
+                    PressureDomain::Memory => FleetPressureDomain::Memory,
+                    PressureDomain::Gpu => FleetPressureDomain::Gpu,
+                    PressureDomain::Io => FleetPressureDomain::Storage,
+                    PressureDomain::None => {
+                        if ev.subsystems.network != HealthState::Healthy {
+                            FleetPressureDomain::Network
+                        } else if ev.subsystems.gpu != HealthState::Healthy {
+                            FleetPressureDomain::Gpu
+                        } else if ev.subsystems.memory != HealthState::Healthy {
+                            FleetPressureDomain::Memory
+                        } else if ev.subsystems.storage != HealthState::Healthy {
+                            FleetPressureDomain::Storage
+                        } else if ev.subsystems.cpu != HealthState::Healthy {
+                            FleetPressureDomain::Cpu
+                        } else {
+                            FleetPressureDomain::None
+                        }
                     }
                 }
-            }
-        } else {
-            FleetPressureDomain::Frame
+            };
+            (domain, compact_pressure_summary(snapshot, domain, &title))
         };
         let state = match ev.health {
             HealthState::Stalled => FleetState::Stalled,
@@ -2139,14 +2157,13 @@ fn evaluate_snapshot_for_fleet(snapshot: &SystemSnapshot) -> SnapshotFleetEval {
             HealthState::Notice => FleetState::Notice,
             HealthState::Healthy => FleetState::Healthy,
         };
-        let compact = compact_pressure_summary(snapshot, domain, &anomaly.title);
         return SnapshotFleetEval {
             health: ev.health,
             state,
             pressure: FleetPressureSummary {
                 domain,
-                title: anomaly.title,
-                detail: anomaly.detail,
+                title,
+                detail,
                 compact,
             },
             power_w: ev.total_power_w,
@@ -2200,6 +2217,85 @@ fn is_idle_snapshot(snapshot: &SystemSnapshot) -> bool {
     cpu_idle && gpu_idle && storage_idle && net_idle && snapshot.frame.is_none()
 }
 
+fn compact_verdict_summary(
+    snapshot: &SystemSnapshot,
+    verdict: &crate::explain::BottleneckVerdict,
+) -> String {
+    use crate::explain::{BottleneckKind, VerdictScope};
+
+    if verdict.scope == VerdictScope::Cgroup || verdict.kind == BottleneckKind::OomKill {
+        return truncate_chars(verdict.headline.as_str(), 22);
+    }
+    match verdict.kind {
+        BottleneckKind::MemoryPressure => {
+            if let Some(psi) = snapshot.memory.psi
+                && psi.full_avg10.value() >= 5.0
+            {
+                format!("Mem PSI {:.0}% full", psi.full_avg10.value())
+            } else if snapshot.memory.swap_total.as_u64() > 0
+                && u128::from(snapshot.memory.swap_used.as_u64()) * 100
+                    >= u128::from(snapshot.memory.swap_total.as_u64()) * 90
+                && snapshot
+                    .memory
+                    .swap_out_pages_per_sec
+                    .is_some_and(|n| n > 0)
+            {
+                let pct = crate::explain::ratio_pct(
+                    snapshot.memory.swap_used.as_u64(),
+                    snapshot.memory.swap_total.as_u64(),
+                )
+                .unwrap_or(0.0);
+                format!("Swap thrash {pct:.0}%")
+            } else {
+                format!("Mem press {:.0}%", snapshot.memory.pressure_pct.value())
+            }
+        }
+        BottleneckKind::StorageSaturation => {
+            if let Some(psi) = snapshot.storage.psi
+                && psi.full_avg10.value() >= 5.0
+            {
+                format!("I/O PSI {:.0}% full", psi.full_avg10.value())
+            } else if snapshot.storage.busy_pct.value() >= 90.0
+                && let Some(qd) = snapshot.storage.queue_depth
+                && qd.value() >= 8.0
+            {
+                format!(
+                    "I/O busy {:.0}% q{:.0}",
+                    snapshot.storage.busy_pct.value(),
+                    qd.value()
+                )
+            } else {
+                format!("I/O await {:.0}ms", snapshot.storage.await_ms.value())
+            }
+        }
+        BottleneckKind::CpuSaturation => {
+            if let Some(psi) = snapshot.cpu.psi {
+                if psi.full_avg10.value() >= 5.0 {
+                    format!("CPU PSI {:.0}% full", psi.full_avg10.value())
+                } else if psi.primary_some().value() >= f32::from(crate::lens::CPU_PSI_WARNING) {
+                    format!("CPU PSI {:.0}% some", psi.primary_some().value())
+                } else {
+                    format!("CPU queue {}", snapshot.cpu.run_queue_len)
+                }
+            } else {
+                format!("CPU queue {}", snapshot.cpu.run_queue_len)
+            }
+        }
+        BottleneckKind::GpuBottleneck => {
+            if snapshot.gpus.iter().any(|g| g.throttled) {
+                String::from("GPU throttled")
+            } else if let Some(pct) = crate::explain::max_gpu_vram_pct(snapshot) {
+                format!("GPU VRAM {pct:.0}%")
+            } else {
+                truncate_chars(verdict.headline.as_str(), 22)
+            }
+        }
+        BottleneckKind::OomKill | BottleneckKind::HealthyHeadroom => {
+            truncate_chars(verdict.headline.as_str(), 22)
+        }
+    }
+}
+
 fn compact_pressure_summary(
     snapshot: &SystemSnapshot,
     domain: FleetPressureDomain,
@@ -2214,6 +2310,17 @@ fn compact_pressure_summary(
             if let Some(psi) = snapshot.storage.psi {
                 if psi.full_avg10.value() >= 5.0 {
                     format!("I/O PSI {:.0}% full", psi.full_avg10.value())
+                } else if psi.primary_some().value() >= 25.0 {
+                    format!("I/O PSI {:.0}% some", psi.primary_some().value())
+                } else if snapshot.storage.busy_pct.value() >= 90.0
+                    && let Some(qd) = snapshot.storage.queue_depth
+                    && qd.value() >= 8.0
+                {
+                    format!(
+                        "I/O busy {:.0}% q{:.0}",
+                        snapshot.storage.busy_pct.value(),
+                        qd.value()
+                    )
                 } else {
                     format!("I/O PSI {:.0}% some", psi.primary_some().value())
                 }

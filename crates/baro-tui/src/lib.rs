@@ -7,6 +7,7 @@ pub mod backup_ui;
 pub mod client_prefs;
 pub mod diagnostics_cli;
 pub mod diagnostics_ui;
+pub mod explain_cli;
 pub mod fleet_cli;
 pub mod fleet_ui;
 pub mod handoff_cli;
