@@ -4,6 +4,7 @@ set -eu
 REPO="mattpjohnston/baro"
 INSTALL_DIR="${BARO_INSTALL_DIR:-${HOME}/.local/bin}"
 INSTALL_DESKTOP=1
+INSTALL_SERVICE=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -11,8 +12,12 @@ while [ "$#" -gt 0 ]; do
       INSTALL_DESKTOP=0
       shift
       ;;
+    --install-service)
+      INSTALL_SERVICE=1
+      shift
+      ;;
     -h|--help)
-      printf 'Usage: install.sh [--no-desktop]\n'
+      printf 'Usage: install.sh [--no-desktop] [--install-service]\n'
       printf 'Environment: BARO_VERSION (e.g. v0.1.0-alpha.5), BARO_INSTALL_DIR (default ~/.local/bin)\n'
       exit 0
       ;;
@@ -272,6 +277,11 @@ if [ "$os" = "Linux" ]; then
   else
     printf 'Installed %s (baro, barod, baro-gui) to %s\n' "$installed_ver" "$INSTALL_DIR"
   fi
+  if [ "$INSTALL_SERVICE" -eq 1 ]; then
+    "${INSTALL_DIR}/baro" server install
+  else
+    printf 'To keep 30-day history running across logins, run: %s/baro server install\n' "$INSTALL_DIR"
+  fi
 else
   mount_point="${tmpdir}/mount"
   mkdir -p "$mount_point"
@@ -322,6 +332,11 @@ else
   printf 'Installed %s to %s/Baro.app and linked baro, barod in %s\n' "$installed_ver" "$app_dir" "$INSTALL_DIR"
   printf 'Note: macOS builds are currently ad hoc signed. Run this once before first Finder launch:\n'
   printf '  xattr -dr com.apple.quarantine "%s/Baro.app"\n' "$app_dir"
+  if [ "$INSTALL_SERVICE" -eq 1 ]; then
+    "${INSTALL_DIR}/baro" server install
+  else
+    printf 'To keep 30-day history running across logins, run: %s/baro server install\n' "$INSTALL_DIR"
+  fi
 fi
 
 case ":${PATH}:" in

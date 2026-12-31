@@ -180,6 +180,19 @@ pub struct DaemonServer {
     collector_thread: Option<JoinHandle<()>>,
 }
 
+/// Thread-safe handle allowing OS signal handlers to trigger graceful daemon shutdown.
+#[derive(Clone, Debug)]
+pub struct ShutdownHandle {
+    shared: Arc<DaemonShared>,
+}
+
+impl ShutdownHandle {
+    /// Signals the daemon collector loop, accept loops, and rollup writer to flush and stop.
+    pub fn request_shutdown(&self) {
+        request_shutdown(&self.shared);
+    }
+}
+
 /// Authorization privilege bound to the transport listener serving a `barod` client stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClientPrivilege {
@@ -369,6 +382,14 @@ impl DaemonServer {
         request_shutdown(&self.shared);
     }
 
+    /// Returns a cloneable handle that can trigger graceful shutdown from signal threads.
+    #[must_use]
+    pub fn shutdown_handle(&self) -> ShutdownHandle {
+        ShutdownHandle {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
     /// Records a redacted warning about persistent rollup storage in daemon diagnostics.
     pub fn record_rollup_warning(&self, message: &str) {
         self.shared
@@ -387,6 +408,9 @@ impl DaemonServer {
         path: PathBuf,
         max_bytes: u64,
     ) -> Result<(), RollupStoreError> {
+        if self.shared.shutdown.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let writer = RollupWriterHandle::spawn(path, max_bytes)?;
         let latest = match self.shared.state.lock() {
             Ok(guard) => guard.history.latest().cloned(),
@@ -404,6 +428,13 @@ impl DaemonServer {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
+        if self.shared.shutdown.load(Ordering::Acquire) {
+            drop(guard);
+            let final_batch = aggregator.flush_all();
+            let mut writer = writer;
+            writer.flush_and_shutdown(final_batch);
+            return Ok(());
+        }
         *guard = Some(RollupRuntime {
             aggregator,
             writer,
@@ -612,6 +643,14 @@ impl Drop for DaemonServer {
         self.shutdown();
         if let Some(handle) = self.collector_thread.take() {
             let _ = handle.join();
+        }
+        let runtime = match self.shared.rollup.lock() {
+            Ok(mut g) => g.take(),
+            Err(p) => p.into_inner().take(),
+        };
+        if let Some(mut rt) = runtime {
+            let final_batch = rt.aggregator.flush_all();
+            rt.writer.flush_and_shutdown(final_batch);
         }
     }
 }
@@ -965,10 +1004,8 @@ fn collector_loop<C: Collector>(collector: &mut C, shared: &Arc<DaemonShared>) {
         Err(p) => p.into_inner().take(),
     };
     if let Some(mut rt) = runtime {
-        if let Some(batch) = rt.aggregator.flush_all() {
-            rt.writer.enqueue(batch);
-        }
-        rt.writer.shutdown();
+        let final_batch = rt.aggregator.flush_all();
+        rt.writer.flush_and_shutdown(final_batch);
     }
 }
 

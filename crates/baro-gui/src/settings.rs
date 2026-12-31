@@ -10,6 +10,7 @@ use barod::remote_config::{
     RemoteConfigError, RemoteConfigInspect, RemoteTarget, inspect_remote, restart_remote,
     save_remote,
 };
+use barod::service::{ServiceActionReport, ServiceManagerKind, ServiceState, ServiceStatus};
 
 /// Saved file values and the running daemon's values, read together.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +36,7 @@ pub struct SettingsLoadOutcome {
     pub saved: Option<DaemonSettings>,
     pub active: Result<DaemonSettings, String>,
     pub remote: Option<RemoteTargetInfo>,
+    pub service: Option<ServiceStatus>,
     pub notice: Option<SettingsNotice>,
 }
 
@@ -114,6 +116,7 @@ impl SettingsBackend {
 struct SimulatedState {
     saved: DaemonSettings,
     active: Option<DaemonSettings>,
+    service_installed: bool,
 }
 
 impl Default for SimulatedState {
@@ -122,7 +125,38 @@ impl Default for SimulatedState {
         Self {
             saved: defaults,
             active: Some(defaults),
+            service_installed: false,
         }
+    }
+}
+
+fn demo_service_status(installed: bool, running: bool) -> ServiceStatus {
+    let state = if installed && running {
+        ServiceState::InstalledRunning
+    } else if installed {
+        ServiceState::InstalledStopped
+    } else {
+        ServiceState::NotInstalled
+    };
+    ServiceStatus {
+        manager: if cfg!(target_os = "macos") {
+            ServiceManagerKind::LaunchdAgent
+        } else if cfg!(windows) {
+            ServiceManagerKind::WindowsTask
+        } else {
+            ServiceManagerKind::SystemdUser
+        },
+        state,
+        unit_name: String::from("barod.service"),
+        definition_path: None,
+        enabled: installed,
+        daemon_running: running,
+        linger_enabled: None,
+        detail: if installed {
+            String::from("Simulated background service enabled.")
+        } else {
+            String::from("Simulated background service is not enabled.")
+        },
     }
 }
 
@@ -172,11 +206,25 @@ impl SettingsBackend {
 
     pub(crate) fn load_outcome(&self) -> Result<SettingsLoadOutcome, String> {
         match self {
-            Self::Local | Self::Demo(_) => self.load().map(|r| SettingsLoadOutcome {
-                saved: Some(r.saved),
-                active: r.active,
-                remote: None,
-                notice: None,
+            Self::Local | Self::Demo(_) => self.load().map(|r| {
+                let service = match self {
+                    Self::Demo(demo) => {
+                        let st = demo.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                        Some(demo_service_status(
+                            st.service_installed,
+                            st.active.is_some(),
+                        ))
+                    }
+                    Self::Local => Some(barod::service::status()),
+                    _ => None,
+                };
+                SettingsLoadOutcome {
+                    saved: Some(r.saved),
+                    active: r.active,
+                    remote: None,
+                    service,
+                    notice: None,
+                }
             }),
             Self::UnsupportedRemote { reason, .. } => Err(reason.clone()),
             Self::Remote(target) => {
@@ -195,6 +243,7 @@ impl SettingsBackend {
                                 && state.supported_operations.iter().any(|op| op == "restart"),
                             read_only_reason: None,
                         }),
+                        service: None,
                         notice: None,
                     }),
                     RemoteConfigInspect::ReadOnly {
@@ -213,6 +262,7 @@ impl SettingsBackend {
                             can_restart: false,
                             read_only_reason: Some(reason.clone()),
                         }),
+                        service: None,
                         notice: Some(SettingsNotice::Error(format!("read-only: {reason}"))),
                     }),
                 }
@@ -305,6 +355,47 @@ impl SettingsBackend {
         }
     }
 
+    pub(crate) fn install_service(&self) -> Result<ServiceActionReport, String> {
+        match self {
+            Self::Demo(demo) => {
+                let mut state = demo.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                state.service_installed = true;
+                state.active = Some(state.saved);
+                Ok(ServiceActionReport {
+                    action: "install",
+                    changed: true,
+                    status: demo_service_status(true, true),
+                    note: None,
+                })
+            }
+            Self::Local => barod::service::install().map_err(|e| e.to_string()),
+            Self::Remote(_) | Self::UnsupportedRemote { .. } => {
+                Err(String::from("background service install is local-only"))
+            }
+        }
+    }
+
+    pub(crate) fn uninstall_service(&self) -> Result<ServiceActionReport, String> {
+        match self {
+            Self::Demo(demo) => {
+                let mut state = demo.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                let changed = state.service_installed || state.active.is_some();
+                state.service_installed = false;
+                state.active = None;
+                Ok(ServiceActionReport {
+                    action: "uninstall",
+                    changed,
+                    status: demo_service_status(false, false),
+                    note: None,
+                })
+            }
+            Self::Local => barod::service::uninstall().map_err(|e| e.to_string()),
+            Self::Remote(_) | Self::UnsupportedRemote { .. } => {
+                Err(String::from("background service removal is local-only"))
+            }
+        }
+    }
+
     pub(crate) fn restart(
         &self,
         expected_host_id: Option<&HostId>,
@@ -388,6 +479,8 @@ pub enum SettingsBusy {
     Starting,
     Stopping,
     Restarting,
+    InstallingService,
+    UninstallingService,
 }
 
 /// Destructive local daemon action waiting for explicit confirmation.
@@ -395,6 +488,8 @@ pub enum SettingsBusy {
 pub enum SettingsConfirm {
     Stop,
     Restart,
+    InstallService,
+    UninstallService,
 }
 
 /// Outcome message shown under the fields.
@@ -429,6 +524,7 @@ pub struct SettingsEditor {
     /// Saved file values the draft was based on; the expected value for the next save.
     pub saved: Option<DaemonSettings>,
     pub active: Option<Result<DaemonSettings, String>>,
+    pub service: Option<ServiceStatus>,
     pub busy: SettingsBusy,
     pub confirm: Option<SettingsConfirm>,
     pub notice: Option<SettingsNotice>,
@@ -454,6 +550,7 @@ impl Default for SettingsEditor {
             history_draft: String::new(),
             saved: None,
             active: None,
+            service: None,
             busy: SettingsBusy::Idle,
             confirm: None,
             notice: None,
@@ -565,6 +662,7 @@ impl SettingsEditor {
             saved: Some(r.saved),
             active: r.active,
             remote: None,
+            service: None,
             notice: None,
         });
         self.apply_loaded_outcome(mapped);
@@ -599,6 +697,9 @@ impl SettingsEditor {
                 self.unknown_outcome = false;
                 self.saved = outcome.saved;
                 self.active = Some(outcome.active);
+                if outcome.service.is_some() {
+                    self.service = outcome.service;
+                }
                 if let Some(saved) = outcome.saved {
                     if !keep_draft {
                         self.fill_from(saved);
@@ -809,11 +910,25 @@ impl SettingsEditor {
         Some(saved)
     }
 
+    fn sync_service_running(&mut self, running: bool) {
+        if let Some(svc) = self.service.as_mut() {
+            svc.daemon_running = running;
+            if svc.enabled {
+                svc.state = if running {
+                    ServiceState::InstalledRunning
+                } else {
+                    ServiceState::InstalledStopped
+                };
+            }
+        }
+    }
+
     pub fn finish_start(&mut self, result: Result<DaemonSettings, String>) {
         self.busy = SettingsBusy::Idle;
         match result {
             Ok(active) => {
                 self.active = Some(Ok(active));
+                self.sync_service_running(true);
                 self.notice = Some(SettingsNotice::Info(String::from(
                     "local daemon is running",
                 )));
@@ -864,11 +979,133 @@ impl SettingsEditor {
         match result {
             Ok(()) => {
                 self.active = Some(Err(String::from("local daemon is stopped")));
+                self.sync_service_running(false);
                 self.notice = Some(SettingsNotice::Info(String::from("local daemon stopped")));
             }
             Err(e) => {
                 self.active = None;
                 self.notice = Some(SettingsNotice::Error(format!("stop failed: {e}")));
+            }
+        }
+    }
+
+    /// Requests service enable: asks for confirmation if a local daemon is currently running.
+    /// Returns `true` when installation can start immediately (daemon is offline).
+    pub fn request_install_service(&mut self) -> bool {
+        if self.is_remote {
+            self.notice = Some(SettingsNotice::Info(String::from(
+                "background service install is local-only",
+            )));
+            return false;
+        }
+        if !self.open || self.busy != SettingsBusy::Idle || self.confirm.is_some() {
+            return false;
+        }
+        if matches!(self.active, Some(Ok(_))) {
+            self.confirm = Some(SettingsConfirm::InstallService);
+            self.notice = None;
+            return false;
+        }
+        self.begin_install_service()
+    }
+
+    pub fn confirm_install_service(&mut self) -> bool {
+        if self.is_remote
+            || !self.open
+            || self.confirm != Some(SettingsConfirm::InstallService)
+            || self.busy != SettingsBusy::Idle
+        {
+            return false;
+        }
+        self.confirm = None;
+        self.busy = SettingsBusy::InstallingService;
+        self.notice = None;
+        true
+    }
+
+    pub fn begin_install_service(&mut self) -> bool {
+        if self.is_remote {
+            self.notice = Some(SettingsNotice::Info(String::from(
+                "background service install is local-only",
+            )));
+            return false;
+        }
+        if !self.open || self.busy != SettingsBusy::Idle || self.confirm.is_some() {
+            return false;
+        }
+        self.busy = SettingsBusy::InstallingService;
+        self.notice = None;
+        true
+    }
+
+    pub fn finish_install_service(&mut self, result: Result<ServiceActionReport, String>) {
+        self.busy = SettingsBusy::Idle;
+        match result {
+            Ok(report) => {
+                let msg = report.note.unwrap_or_else(|| {
+                    format!("background service {}", report.status.short_label())
+                });
+                if report.status.daemon_running
+                    && let Some(saved) = self.saved
+                {
+                    self.active = Some(Ok(saved));
+                }
+                self.service = Some(report.status);
+                self.notice = Some(SettingsNotice::Info(msg));
+            }
+            Err(e) => {
+                self.notice = Some(SettingsNotice::Error(format!(
+                    "service install failed: {e}"
+                )));
+            }
+        }
+    }
+
+    pub fn request_uninstall_service(&mut self) -> bool {
+        if self.is_remote {
+            self.notice = Some(SettingsNotice::Info(String::from(
+                "background service removal is local-only",
+            )));
+            return false;
+        }
+        if !self.open || self.busy != SettingsBusy::Idle || self.confirm.is_some() {
+            return false;
+        }
+        self.confirm = Some(SettingsConfirm::UninstallService);
+        self.notice = None;
+        true
+    }
+
+    pub fn confirm_uninstall_service(&mut self) -> bool {
+        if self.is_remote
+            || !self.open
+            || self.confirm != Some(SettingsConfirm::UninstallService)
+            || self.busy != SettingsBusy::Idle
+        {
+            return false;
+        }
+        self.confirm = None;
+        self.busy = SettingsBusy::UninstallingService;
+        self.notice = None;
+        true
+    }
+
+    pub fn finish_uninstall_service(&mut self, result: Result<ServiceActionReport, String>) {
+        self.busy = SettingsBusy::Idle;
+        match result {
+            Ok(report) => {
+                if !report.status.daemon_running {
+                    self.active = Some(Err(String::from("local daemon is stopped")));
+                }
+                self.service = Some(report.status);
+                self.notice = Some(SettingsNotice::Info(String::from(
+                    "background service removed and local daemon stopped",
+                )));
+            }
+            Err(e) => {
+                self.notice = Some(SettingsNotice::Error(format!(
+                    "service removal failed: {e}"
+                )));
             }
         }
     }
@@ -954,6 +1191,9 @@ impl SettingsEditor {
                 self.unknown_outcome = false;
                 self.saved = Some(res.saved);
                 self.active = Some(Ok(res.active));
+                if !self.is_remote {
+                    self.sync_service_running(true);
+                }
                 if let Some(id) = res.instance_id {
                     self.instance_id = Some(id);
                 }
@@ -1064,5 +1304,59 @@ mod tests {
             Some((legacy, DaemonSettings::default()))
         );
         Ok(())
+    }
+
+    #[test]
+    fn simulated_service_install_and_uninstall_lifecycle() {
+        let backend = SettingsBackend::Demo(SimulatedBackend::default());
+        let mut editor = SettingsEditor::default();
+        assert!(editor.open());
+        editor.apply_loaded_gen(editor.generation, backend.load_outcome());
+        assert_eq!(
+            editor.service.as_ref().map(|s| s.state),
+            Some(ServiceState::NotInstalled)
+        );
+
+        assert!(!editor.request_install_service());
+        assert_eq!(editor.confirm, Some(SettingsConfirm::InstallService));
+        editor.cancel_confirm();
+        assert_eq!(editor.confirm, None);
+        assert!(!editor.request_install_service());
+        assert!(editor.confirm_install_service());
+        let install_res = backend.install_service();
+        editor.finish_install_service(install_res);
+        assert_eq!(
+            editor.service.as_ref().map(|s| s.state),
+            Some(ServiceState::InstalledRunning)
+        );
+        assert!(matches!(editor.active, Some(Ok(_))));
+
+        assert!(editor.request_uninstall_service());
+        assert_eq!(editor.confirm, Some(SettingsConfirm::UninstallService));
+        assert!(editor.confirm_uninstall_service());
+        let uninstall_res = backend.uninstall_service();
+        editor.finish_uninstall_service(uninstall_res);
+        assert_eq!(
+            editor.service.as_ref().map(|s| s.state),
+            Some(ServiceState::NotInstalled)
+        );
+        assert!(matches!(editor.active, Some(Err(_))));
+
+        // Offline daemon skips confirmation and starts install immediately.
+        assert!(editor.request_install_service());
+        assert_eq!(editor.confirm, None);
+        editor.finish_install_service(backend.install_service());
+        assert_eq!(
+            editor.service.as_ref().map(|s| s.state),
+            Some(ServiceState::InstalledRunning)
+        );
+
+        let remote_backend = SettingsBackend::UnsupportedRemote {
+            label: String::from("lab"),
+            transport: String::from("tcp"),
+            reason: String::from("read-only"),
+        };
+        assert!(remote_backend.install_service().is_err());
+        assert!(remote_backend.uninstall_service().is_err());
     }
 }

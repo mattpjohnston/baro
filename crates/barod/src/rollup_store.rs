@@ -1315,6 +1315,15 @@ impl RollupWriterHandle {
         self.dropped_batches.load(Ordering::Relaxed)
     }
 
+    /// Sends an optional final shutdown batch without dropping it on a full channel, then waits
+    /// for the writer thread to commit, prune, and checkpoint cleanly.
+    pub fn flush_and_shutdown(&mut self, final_batch: Option<RollupFlushBatch>) {
+        if let (Some(batch), Some(tx)) = (final_batch, self.tx.as_ref()) {
+            let _ = tx.send(batch);
+        }
+        self.shutdown();
+    }
+
     /// Closes the channel and waits for the writer thread to commit and checkpoint cleanly.
     pub fn shutdown(&mut self) {
         drop(self.tx.take());

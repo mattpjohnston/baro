@@ -1018,6 +1018,12 @@ pub fn ensure_local_daemon(socket_path: &Path, autostart: bool) -> io::Result<()
         ));
     }
 
+    if socket_path == crate::server::default_socket_path()
+        && let Some(res) = crate::service::try_start_via_service()
+    {
+        return res;
+    }
+
     // The listener opens only after the first sample. A cold collector and
     // Windows TCP connection attempts both contribute to the elapsed time.
     let mut child = spawn_local_daemon_command(&resolve_barod_binary(), socket_path)?;
@@ -1342,7 +1348,7 @@ fn parse_nonzero_u32(val: u32) -> io::Result<NonZeroU32> {
     NonZeroU32::new(val).ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "pid 0 is invalid"))
 }
 
-fn resolve_barod_binary() -> PathBuf {
+pub(crate) fn resolve_barod_binary() -> PathBuf {
     let exe_name = if cfg!(windows) { "barod.exe" } else { "barod" };
     if let Ok(cur) = std::env::current_exe() {
         if let Some(dir) = cur.parent() {

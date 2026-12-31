@@ -493,10 +493,18 @@ esac
 def stage_linux_fhs(stage: Path, fhs_root: Path) -> None:
     bin_dir = fhs_root / "usr" / "bin"
     libexec_dir = fhs_root / "usr" / "libexec"
+    systemd_user_dir = fhs_root / "usr" / "lib" / "systemd" / "user"
     apps_dir = fhs_root / "usr" / "share" / "applications"
     icon_dir = fhs_root / "usr" / "share" / "icons" / "hicolor" / "scalable" / "apps"
     doc_dir = fhs_root / "usr" / "share" / "doc" / "baro"
-    for directory in (bin_dir, libexec_dir, apps_dir, icon_dir, doc_dir):
+    for directory in (
+        bin_dir,
+        libexec_dir,
+        systemd_user_dir,
+        apps_dir,
+        icon_dir,
+        doc_dir,
+    ):
         directory.mkdir(parents=True, exist_ok=True)
     for program in PROGRAMS:
         dst = bin_dir / program
@@ -505,6 +513,12 @@ def stage_linux_fhs(stage: Path, fhs_root: Path) -> None:
     helper_dst = libexec_dir / HELPER_PROGRAM
     shutil.copy2(stage / HELPER_PROGRAM, helper_dst)
     helper_dst.chmod(0o755)
+    unit_src = stage / "barod.service"
+    if not unit_src.is_file():
+        unit_src = ASSETS / "barod.service"
+    unit_dst = systemd_user_dir / "barod.service"
+    shutil.copy2(unit_src, unit_dst)
+    unit_dst.chmod(0o644)
     desktop_dst = apps_dir / "baro.desktop"
     shutil.copy2(stage / "baro.desktop", desktop_dst)
     desktop_dst.chmod(0o644)
@@ -685,15 +699,16 @@ def _isolated_linux_env(runtime: Path) -> dict[str, str]:
 def _verify_extracted_fhs_tree(
     extracted_root: Path, fhs_root: Path, label: str, runtime: Path
 ) -> None:
-    expected_bins = (
+    expected_files = (
         *(f"usr/bin/{name}" for name in PROGRAMS),
         f"usr/libexec/{HELPER_PROGRAM}",
+        "usr/lib/systemd/user/barod.service",
     )
-    for rel in expected_bins:
+    for rel in expected_files:
         src = fhs_root / rel
         dst = extracted_root / rel
         if not dst.is_file():
-            raise SystemExit(f"{label}: missing extracted binary {rel}")
+            raise SystemExit(f"{label}: missing extracted file {rel}")
         if digest(src) != digest(dst):
             raise SystemExit(f"{label}: digest mismatch for {rel}")
     env = _isolated_linux_env(runtime)
@@ -728,6 +743,7 @@ def smoke_linux_bundles(
     expected_paths = (
         *(f"/usr/bin/{name}" for name in PROGRAMS),
         f"/usr/libexec/{HELPER_PROGRAM}",
+        "/usr/lib/systemd/user/barod.service",
         "/usr/share/applications/baro.desktop",
         "/usr/share/icons/hicolor/scalable/apps/baro.svg",
         *(f"/usr/share/doc/baro/{doc}" for doc in LINUX_DOC_FILES),
@@ -1256,6 +1272,16 @@ def smoke(root: Path, runtime: Path, version: str) -> None:
     finally:
         shutdown_pair_helper(pair_control)
     run("baro-gui", "--help")
+    service_def = run("baro", "server", "install", "--print")
+    expected_marker = (
+        "LogonTrigger"
+        if WINDOWS
+        else "com.github.mattpjohnston.barod"
+        if MAC
+        else "ExecStart="
+    )
+    if expected_marker not in service_def:
+        raise SystemExit(f"Unexpected service definition output: {service_def!r}")
     snapshot = json.loads(run("baro", "--once", "--json"))
     if not snapshot["host"]["id"]:
         raise SystemExit("Missing snapshot host")
@@ -1452,6 +1478,7 @@ def main() -> None:
             resources = tools.parent / "Resources"
             resources.mkdir()
             shutil.copy2(ASSETS / "Baro.icns", resources)
+            shutil.copy2(ASSETS / "com.github.mattpjohnston.barod.plist", resources)
             for filename in (
                 "LICENSE-MIT",
                 "LICENSE-APACHE",
@@ -1470,6 +1497,7 @@ def main() -> None:
                 output("sw_vers") + "\nSDK: " + output("xcrun", "--show-sdk-version")
             )
         elif WINDOWS:
+            shutil.copy2(ASSETS / "barod-windows-task.xml", stage)
             os_build = f"{platform.platform()} {platform.version()}"
             sdk_root = Path(os.environ["ProgramFiles(x86)"]) / "Windows Kits/10/Include"
             sdks = sorted(path.name for path in sdk_root.glob("10.*") if path.is_dir())
@@ -1477,6 +1505,7 @@ def main() -> None:
         else:
             shutil.copy2(ASSETS / "baro.desktop", stage)
             shutil.copy2(ASSETS / "baro.svg", stage)
+            shutil.copy2(ASSETS / "barod.service", stage)
             distro = platform.freedesktop_os_release()["PRETTY_NAME"]
             os_build = f"{distro} {platform.platform()}"
 

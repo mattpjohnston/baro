@@ -25,3 +25,9 @@ Scripted snapshot
 To replace or remove this build, close the clients. If the daemon is running,
 run .\baro.exe server stop before deleting the folder. Extract updates into
 a new folder. Removing the programs leaves user settings in place.
+
+Background service
+    Run .\baro.exe server install to register a non-elevated per-user Task
+    Scheduler logon task (\Baro\barod) launching baro-gui.exe --ensure-daemon
+    without a console window. Run .\baro.exe server uninstall to remove it and
+    stop barod.exe. A reference template ships as barod-windows-task.xml.

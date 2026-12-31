@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use baro_collectors::NativeCollector;
 use baro_core::settings::DaemonSettings;
 use baro_core::sim::{SimCollector, SimScenario};
-use barod::server::{DaemonConfig, DaemonServer};
+use barod::server::{DaemonConfig, DaemonServer, ShutdownHandle};
 use barod::settings;
 use clap::{Parser, ValueEnum};
 
@@ -97,6 +97,72 @@ impl PidFileGuard {
 impl Drop for PidFileGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
+    }
+}
+
+struct SignalShutdownGuard {
+    #[cfg(unix)]
+    handle: signal_hook::iterator::Handle,
+    #[cfg(unix)]
+    thread: Option<std::thread::JoinHandle<()>>,
+    #[cfg(windows)]
+    _console: baro_collectors::windows::ConsoleShutdownGuard,
+}
+
+impl SignalShutdownGuard {
+    #[cfg(unix)]
+    fn install(shutdown: ShutdownHandle) -> std::io::Result<Self> {
+        let mut signals = signal_hook::iterator::Signals::new([
+            signal_hook::consts::signal::SIGTERM,
+            signal_hook::consts::signal::SIGINT,
+        ])?;
+        let handle = signals.handle();
+        let thread = std::thread::Builder::new()
+            .name(String::from("barod-signal"))
+            .spawn(move || {
+                if signals.forever().next().is_some() {
+                    shutdown.request_shutdown();
+                }
+            })?;
+        Ok(Self {
+            handle,
+            thread: Some(thread),
+        })
+    }
+
+    #[cfg(windows)]
+    fn install(shutdown: ShutdownHandle) -> std::io::Result<Self> {
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let console = baro_collectors::windows::install_console_shutdown_handler(
+            Box::new(move || shutdown.request_shutdown()),
+            done,
+        )?;
+        Ok(Self { _console: console })
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn install(_shutdown: ShutdownHandle) -> std::io::Result<Self> {
+        Ok(Self {})
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SignalShutdownGuard {
+    fn drop(&mut self) {
+        self.handle.close();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn install_signal_guard(server: &DaemonServer) -> Option<SignalShutdownGuard> {
+    match SignalShutdownGuard::install(server.shutdown_handle()) {
+        Ok(guard) => Some(guard),
+        Err(err) => {
+            server.record_rollup_warning(&format!("OS signal shutdown handler unavailable: {err}"));
+            None
+        }
     }
 }
 
@@ -218,6 +284,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    // Install OS signal handling BEFORE binding sockets or opening SQLite so any early
+    // SIGTERM/SIGINT shuts down cleanly instead of aborting mid-startup.
+    let signal_guard = install_signal_guard(&server);
+
     let mut accept_handles = Vec::new();
     let default_sock = barod::server::default_socket_path();
     let sock_path = cli
@@ -311,6 +381,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         accept_handles,
         pair_target_guard.as_mut(),
         pid_opt,
+        signal_guard,
     )
 }
 
@@ -321,13 +392,16 @@ fn join_and_maybe_restart(
     pair_target_guard: Option<&mut PairTcpTargetGuard>,
     #[cfg(not(unix))] pid_guard: Option<PidFileGuard>,
     #[cfg(unix)] pid_guard: (),
+    signal_guard: Option<SignalShutdownGuard>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     for h in accept_handles {
         let _ = h.join();
     }
     if server.take_restart_requested() {
-        return handle_restart_after_join(cli, server, pair_target_guard, pid_guard);
+        return handle_restart_after_join(cli, server, pair_target_guard, pid_guard, signal_guard);
     }
+    drop(server);
+    drop(signal_guard);
     Ok(())
 }
 
@@ -386,11 +460,13 @@ fn handle_restart_after_join(
     mut pair_target_guard: Option<&mut PairTcpTargetGuard>,
     #[cfg(not(unix))] pid_guard: Option<PidFileGuard>,
     #[cfg(unix)] _pid_guard: (),
+    signal_guard: Option<SignalShutdownGuard>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(g) = pair_target_guard.as_deref_mut() {
         g.restarting = true;
     }
     drop(server);
+    drop(signal_guard);
     #[cfg(not(unix))]
     drop(pid_guard);
     #[cfg(unix)]

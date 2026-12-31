@@ -556,6 +556,21 @@ enum ServerAction {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
+    /// Install, enable, and start the per-user background `barod` service.
+    Install {
+        /// Print structured JSON output to stdout.
+        #[arg(long, conflicts_with = "print")]
+        json: bool,
+        /// Print the generated OS service definition to stdout without installing it.
+        #[arg(long, conflicts_with = "json")]
+        print: bool,
+    },
+    /// Disable, stop, and remove the per-user background `barod` service.
+    Uninstall {
+        /// Print structured JSON output to stdout.
+        #[arg(long)]
+        json: bool,
+    },
     /// Inspect, change, or reset persistent local or paired remote `barod` settings.
     Config {
         #[command(subcommand)]
@@ -1494,6 +1509,8 @@ fn handle_server_cmd(action: &ServerAction) -> Result<(), Box<dyn std::error::Er
             writeln!(out, "Stopped barod (pid {pid})")?;
             Ok(())
         }
+        ServerAction::Install { json, print } => handle_server_install_cmd(*json, *print, &mut out),
+        ServerAction::Uninstall { json } => handle_server_uninstall_cmd(*json, &mut out),
         ServerAction::Config { action } => handle_server_config_cmd(action, &mut out),
         ServerAction::Restart {
             host,
@@ -1501,6 +1518,61 @@ fn handle_server_cmd(action: &ServerAction) -> Result<(), Box<dyn std::error::Er
             json,
         } => handle_server_restart_cmd(host.as_deref(), *confirm_restart, *json, &mut out),
     }
+}
+
+fn handle_server_install_cmd(
+    json: bool,
+    print: bool,
+    out: &mut io::StdoutLock<'_>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if print {
+        let exec = barod::service::resolve_service_barod_binary()
+            .map_err(|err| cli_runtime_err(err.to_string()))?;
+        let rendered = barod::service::render_service_definition(&exec)
+            .map_err(|err| cli_runtime_err(err.to_string()))?;
+        write!(out, "{rendered}")?;
+        return Ok(());
+    }
+    let report = barod::service::install().map_err(|err| cli_runtime_err(err.to_string()))?;
+    if json {
+        serde_json::to_writer_pretty(&mut *out, &report)?;
+        writeln!(out)?;
+    } else {
+        writeln!(
+            out,
+            "Background service {}: {}",
+            report.status.unit_name,
+            report.status.short_label()
+        )?;
+        if let Some(ref note) = report.note {
+            writeln!(out, "{note}")?;
+        }
+    }
+    Ok(())
+}
+
+fn handle_server_uninstall_cmd(
+    json: bool,
+    out: &mut io::StdoutLock<'_>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let report = barod::service::uninstall().map_err(|err| cli_runtime_err(err.to_string()))?;
+    if json {
+        serde_json::to_writer_pretty(&mut *out, &report)?;
+        writeln!(out)?;
+    } else if report.changed {
+        writeln!(
+            out,
+            "Removed background service {}",
+            report.status.unit_name
+        )?;
+    } else {
+        writeln!(
+            out,
+            "Background service {} was not installed.",
+            report.status.unit_name
+        )?;
+    }
+    Ok(())
 }
 
 fn handle_server_status_cmd(
@@ -1542,8 +1614,10 @@ fn handle_server_status_cmd(
             cli_runtime_err("Cannot reach local barod daemon. Start it with `baro server start`.")
         }
     })?;
+    let is_default_local = socket.is_none() && tcp.is_none() && host.is_none();
+    let service_status = is_default_local.then(barod::service::status);
     if json {
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "target": "local",
             "host_id": probe.host_id.as_str(),
             "transport": probe.transport,
@@ -1553,6 +1627,9 @@ fn handle_server_status_cmd(
             "history_capacity": probe.history_capacity,
             "daemon_running": true,
         });
+        if let (Some(obj), Some(svc)) = (payload.as_object_mut(), &service_status) {
+            obj.insert(String::from("service"), serde_json::to_value(svc)?);
+        }
         serde_json::to_writer_pretty(&mut *out, &payload)?;
         writeln!(out)?;
     } else {
@@ -1565,6 +1642,14 @@ fn handle_server_status_cmd(
             probe.history_len,
             probe.history_capacity
         )?;
+        if let Some(ref svc) = service_status {
+            writeln!(
+                out,
+                "Background service: {} ({})",
+                svc.short_label(),
+                svc.detail
+            )?;
+        }
     }
     Ok(())
 }
@@ -2837,6 +2922,14 @@ impl SettingsWorker {
             .name(String::from("baro-tui-settings"))
             .spawn(move || {
                 while let Ok(req) = cmd_rx.recv() {
+                    let refresh_service = matches!(req.target, SettingsTarget::Local)
+                        && matches!(
+                            req.command,
+                            SettingsCommand::Refresh { .. }
+                                | SettingsCommand::Start { .. }
+                                | SettingsCommand::Stop
+                                | SettingsCommand::Restart { .. }
+                        );
                     let event = match &req.target {
                         SettingsTarget::Local => execute_settings_command(req.command),
                         SettingsTarget::Remote {
@@ -2864,6 +2957,18 @@ impl SettingsWorker {
                     {
                         break;
                     }
+                    if refresh_service
+                        && ev_tx
+                            .send(SettingsResponse {
+                                generation: req.generation,
+                                event: SettingsEvent::ServiceStatusUpdated(
+                                    barod::service::status(),
+                                ),
+                            })
+                            .is_err()
+                    {
+                        break;
+                    }
                 }
             })?;
         Ok(Self { cmd_tx, ev_rx })
@@ -2884,13 +2989,8 @@ fn remote_meta_from_state(state: &baro_core::protocol::RemoteConfigState) -> Rem
     }
 }
 
-fn execute_remote_settings_command(
-    target: &RemoteTarget,
-    expected_host_id: Option<&HostId>,
-    cmd: SettingsCommand,
-) -> SettingsEvent {
-    let client = PairHelperClient::from_env();
-    let map_err = |err: RemoteConfigError| match err {
+fn map_remote_config_err(err: RemoteConfigError) -> SettingsEvent {
+    match err {
         RemoteConfigError::Conflict { message, current } => SettingsEvent::RemoteConflict {
             message,
             meta: remote_meta_from_state(&current),
@@ -2918,8 +3018,15 @@ fn execute_remote_settings_command(
             message: other.to_string(),
             active: None,
         },
-    };
+    }
+}
 
+fn execute_remote_settings_command(
+    target: &RemoteTarget,
+    expected_host_id: Option<&HostId>,
+    cmd: SettingsCommand,
+) -> SettingsEvent {
+    let client = PairHelperClient::from_env();
     match cmd {
         SettingsCommand::Refresh { overwrite_draft } => match inspect_remote(&client, target) {
             Ok(RemoteConfigInspect::Authorized(state)) => SettingsEvent::RemoteRefreshed {
@@ -2947,7 +3054,7 @@ fn execute_remote_settings_command(
                 active: ActiveDaemonState::Running(active),
                 overwrite_draft,
             },
-            Err(err) => map_err(err),
+            Err(err) => map_remote_config_err(err),
         },
         SettingsCommand::Save { expected, updated } => {
             let Some(host_id) = expected_host_id else {
@@ -2962,7 +3069,7 @@ fn execute_remote_settings_command(
                     saved: state.saved,
                     active: ActiveDaemonState::Running(state.active),
                 },
-                Err(err) => map_err(err),
+                Err(err) => map_remote_config_err(err),
             }
         }
         SettingsCommand::Restart { expected } => {
@@ -2980,11 +3087,14 @@ fn execute_remote_settings_command(
                     previous_instance_id: outcome.previous_instance_id,
                     samples_resumed: outcome.samples_resumed,
                 },
-                Err(err) => map_err(err),
+                Err(err) => map_remote_config_err(err),
             }
         }
-        SettingsCommand::Start { .. } | SettingsCommand::Stop => SettingsEvent::RemoteFailed {
-            message: String::from("Start and Stop are local-only."),
+        SettingsCommand::Start { .. }
+        | SettingsCommand::Stop
+        | SettingsCommand::InstallService
+        | SettingsCommand::UninstallService => SettingsEvent::RemoteFailed {
+            message: String::from("Start, Stop, and background service controls are local-only."),
             active: None,
         },
     }
@@ -3050,6 +3160,26 @@ fn execute_settings_command(cmd: SettingsCommand) -> SettingsEvent {
             Err(err) => SettingsEvent::RestartFailed {
                 message: err.to_string(),
                 active: probe_active_daemon(),
+            },
+        },
+        SettingsCommand::InstallService => match barod::service::install() {
+            Ok(report) => SettingsEvent::ServiceInstalled {
+                report,
+                active: probe_active_daemon(),
+            },
+            Err(err) => SettingsEvent::ServiceInstallFailed {
+                message: err.to_string(),
+                service: barod::service::status(),
+            },
+        },
+        SettingsCommand::UninstallService => match barod::service::uninstall() {
+            Ok(report) => SettingsEvent::ServiceUninstalled {
+                report,
+                active: probe_active_daemon(),
+            },
+            Err(err) => SettingsEvent::ServiceUninstallFailed {
+                message: err.to_string(),
+                service: barod::service::status(),
             },
         },
     }

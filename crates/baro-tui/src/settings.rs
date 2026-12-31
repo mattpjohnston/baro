@@ -192,6 +192,8 @@ pub enum PendingSettingsOp {
     Starting,
     Stopping,
     Restarting,
+    InstallingService,
+    UninstallingService,
 }
 
 /// Pending confirmation for a local daemon lifecycle action that clears history.
@@ -199,6 +201,8 @@ pub enum PendingSettingsOp {
 pub enum ConfirmDaemonAction {
     Restart,
     Stop,
+    InstallService,
+    UninstallService,
 }
 
 /// Severity of an inline settings status or conflict banner.
@@ -267,6 +271,8 @@ pub enum SettingsCommand {
     Restart {
         expected: DaemonSettings,
     },
+    InstallService,
+    UninstallService,
 }
 
 /// Result pushed back into [`DaemonSettingsEditor`] from the background worker.
@@ -315,6 +321,23 @@ pub enum SettingsEvent {
     RestartFailed {
         message: String,
         active: ActiveDaemonState,
+    },
+    ServiceStatusUpdated(barod::service::ServiceStatus),
+    ServiceInstalled {
+        report: barod::service::ServiceActionReport,
+        active: ActiveDaemonState,
+    },
+    ServiceInstallFailed {
+        message: String,
+        service: barod::service::ServiceStatus,
+    },
+    ServiceUninstalled {
+        report: barod::service::ServiceActionReport,
+        active: ActiveDaemonState,
+    },
+    ServiceUninstallFailed {
+        message: String,
+        service: barod::service::ServiceStatus,
     },
     RemoteRefreshed {
         meta: RemoteSettingsMeta,
@@ -370,6 +393,7 @@ pub struct DaemonSettingsEditor {
     pub saved: Option<DaemonSettings>,
     pub load_error: Option<String>,
     pub active: ActiveDaemonState,
+    pub service: Option<barod::service::ServiceStatus>,
     pub pending_op: Option<PendingSettingsOp>,
     pub confirm_action: Option<ConfirmDaemonAction>,
     pub conflict: bool,
@@ -391,6 +415,7 @@ impl Default for DaemonSettingsEditor {
             saved: None,
             load_error: None,
             active: ActiveDaemonState::Unknown,
+            service: None,
             pending_op: None,
             confirm_action: None,
             conflict: false,
@@ -418,6 +443,7 @@ impl DaemonSettingsEditor {
         self.banner = None;
         self.saved = None;
         self.load_error = None;
+        self.service = None;
 
         if self.demo_mode && self.target.is_local() {
             let defaults = DaemonSettings::default();
@@ -569,6 +595,30 @@ impl DaemonSettingsEditor {
                 self.pending_op = None;
                 self.banner = Some(SettingsBanner::error(format!("Save failed: {err}")));
             }
+            SettingsEvent::Started { .. }
+            | SettingsEvent::StartConflict { .. }
+            | SettingsEvent::StartFailed { .. }
+            | SettingsEvent::Stopped
+            | SettingsEvent::StopFailed { .. }
+            | SettingsEvent::Restarted { .. }
+            | SettingsEvent::RestartConflict { .. }
+            | SettingsEvent::RestartFailed { .. } => self.apply_lifecycle_event(event),
+            SettingsEvent::ServiceStatusUpdated(_)
+            | SettingsEvent::ServiceInstalled { .. }
+            | SettingsEvent::ServiceInstallFailed { .. }
+            | SettingsEvent::ServiceUninstalled { .. }
+            | SettingsEvent::ServiceUninstallFailed { .. } => self.apply_service_event(event),
+            SettingsEvent::RemoteRefreshed { .. }
+            | SettingsEvent::RemoteSaved { .. }
+            | SettingsEvent::RemoteConflict { .. }
+            | SettingsEvent::RemoteRestarted { .. }
+            | SettingsEvent::RemoteUnknownOutcome { .. }
+            | SettingsEvent::RemoteFailed { .. } => self.apply_remote_event(event),
+        }
+    }
+
+    fn apply_lifecycle_event(&mut self, event: SettingsEvent) {
+        match event {
             SettingsEvent::Started { active } => self.apply_daemon_running(
                 active,
                 format!(
@@ -633,12 +683,51 @@ impl DaemonSettingsEditor {
                 self.active = active;
                 self.banner = Some(SettingsBanner::error(format!("Restart failed: {message}")));
             }
-            SettingsEvent::RemoteRefreshed { .. }
-            | SettingsEvent::RemoteSaved { .. }
-            | SettingsEvent::RemoteConflict { .. }
-            | SettingsEvent::RemoteRestarted { .. }
-            | SettingsEvent::RemoteUnknownOutcome { .. }
-            | SettingsEvent::RemoteFailed { .. } => self.apply_remote_event(event),
+            _ => {}
+        }
+    }
+
+    fn apply_service_event(&mut self, event: SettingsEvent) {
+        match event {
+            SettingsEvent::ServiceStatusUpdated(service) => {
+                self.service = Some(service);
+            }
+            SettingsEvent::ServiceInstalled { report, active } => {
+                self.pending_op = None;
+                self.confirm_action = None;
+                self.active = active;
+                let msg = report.note.unwrap_or_else(|| {
+                    format!("Background service {}.", report.status.short_label())
+                });
+                self.service = Some(report.status);
+                self.banner = Some(SettingsBanner::info(msg));
+            }
+            SettingsEvent::ServiceInstallFailed { message, service } => {
+                self.pending_op = None;
+                self.confirm_action = None;
+                self.service = Some(service);
+                self.banner = Some(SettingsBanner::error(format!(
+                    "Service install failed: {message}"
+                )));
+            }
+            SettingsEvent::ServiceUninstalled { report, active } => {
+                self.pending_op = None;
+                self.confirm_action = None;
+                self.active = active;
+                self.service = Some(report.status);
+                self.banner = Some(SettingsBanner::info(
+                    "Background service removed and local daemon stopped.",
+                ));
+            }
+            SettingsEvent::ServiceUninstallFailed { message, service } => {
+                self.pending_op = None;
+                self.confirm_action = None;
+                self.service = Some(service);
+                self.banner = Some(SettingsBanner::error(format!(
+                    "Service removal failed: {message}"
+                )));
+            }
+            _ => {}
         }
     }
 
@@ -960,6 +1049,14 @@ impl DaemonSettingsEditor {
                 self.request_restart();
                 SettingsKeyOutcome::Redraw
             }
+            KeyCode::Char('i' | 'I') if plain_mod && is_press => {
+                self.request_install_service();
+                SettingsKeyOutcome::Redraw
+            }
+            KeyCode::Char('u' | 'U') if plain_mod && is_press => {
+                self.request_uninstall_service();
+                SettingsKeyOutcome::Redraw
+            }
             _ => SettingsKeyOutcome::Ignore,
         }
     }
@@ -1063,6 +1160,12 @@ impl DaemonSettingsEditor {
                     }
                     ConfirmDaemonAction::Restart => String::from("Local daemon restart cancelled."),
                     ConfirmDaemonAction::Stop => String::from("Local daemon stop cancelled."),
+                    ConfirmDaemonAction::InstallService => {
+                        String::from("Background service install cancelled.")
+                    }
+                    ConfirmDaemonAction::UninstallService => {
+                        String::from("Background service removal cancelled.")
+                    }
                 };
                 self.banner = Some(SettingsBanner::info(msg));
                 SettingsKeyOutcome::Redraw
@@ -1099,6 +1202,20 @@ impl DaemonSettingsEditor {
                             self.banner = Some(SettingsBanner::info("Stopping local barod..."));
                             self.queued_command = Some(SettingsCommand::Stop);
                         }
+                    }
+                    ConfirmDaemonAction::InstallService => {
+                        self.pending_op = Some(PendingSettingsOp::InstallingService);
+                        self.banner = Some(SettingsBanner::info(
+                            "Installing and starting background service...",
+                        ));
+                        self.queued_command = Some(SettingsCommand::InstallService);
+                    }
+                    ConfirmDaemonAction::UninstallService => {
+                        self.pending_op = Some(PendingSettingsOp::UninstallingService);
+                        self.banner = Some(SettingsBanner::info(
+                            "Removing background service and stopping local barod...",
+                        ));
+                        self.queued_command = Some(SettingsCommand::UninstallService);
                     }
                 }
                 SettingsKeyOutcome::Redraw
@@ -1278,6 +1395,42 @@ impl DaemonSettingsEditor {
             return;
         }
         self.confirm_action = Some(ConfirmDaemonAction::Restart);
+        self.banner = None;
+    }
+
+    fn request_install_service(&mut self) {
+        if self.target.is_remote() {
+            self.banner = Some(SettingsBanner::info(
+                "Background service install is local-only.",
+            ));
+            return;
+        }
+        if self.saved.is_none() {
+            self.banner = Some(SettingsBanner::error(
+                "Cannot enable background service until saved settings load cleanly.",
+            ));
+            return;
+        }
+        if matches!(self.active, ActiveDaemonState::Running(_)) {
+            self.confirm_action = Some(ConfirmDaemonAction::InstallService);
+            self.banner = None;
+            return;
+        }
+        self.pending_op = Some(PendingSettingsOp::InstallingService);
+        self.banner = Some(SettingsBanner::info(
+            "Installing and starting background service...",
+        ));
+        self.queued_command = Some(SettingsCommand::InstallService);
+    }
+
+    fn request_uninstall_service(&mut self) {
+        if self.target.is_remote() {
+            self.banner = Some(SettingsBanner::info(
+                "Background service removal is local-only.",
+            ));
+            return;
+        }
+        self.confirm_action = Some(ConfirmDaemonAction::UninstallService);
         self.banner = None;
     }
 }
@@ -1498,5 +1651,73 @@ mod tests {
 
         let _ = modal.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(modal.take_command().is_none());
+    }
+
+    #[test]
+    fn service_keybindings_respect_ctrl_u_and_remote_target_guard() {
+        let mut modal = DaemonSettingsEditor::default();
+        modal.open_for_target(SettingsTarget::Local);
+        let _ = modal.take_command();
+        modal.apply_event(SettingsEvent::Refreshed {
+            saved: Ok(DaemonSettings::default()),
+            active: ActiveDaemonState::Running(DaemonSettings::default()),
+            overwrite_draft: true,
+        });
+
+        // Ctrl+U must clear the focused draft instead of triggering uninstall confirmation.
+        let _ = modal.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(modal.tick_draft, "");
+        assert_eq!(modal.confirm_action, None);
+
+        // Plain `i` while running asks for confirmation; `n` cancels, `y` queues InstallService.
+        let _ = modal.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        assert_eq!(
+            modal.confirm_action,
+            Some(ConfirmDaemonAction::InstallService)
+        );
+        assert!(modal.take_command().is_none());
+        let _ = modal.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert_eq!(modal.confirm_action, None);
+        let _ = modal.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        let _ = modal.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert_eq!(modal.take_command(), Some(SettingsCommand::InstallService));
+        modal.pending_op = None;
+
+        // Plain `i` while offline queues InstallService immediately without confirmation.
+        modal.active = ActiveDaemonState::Offline(String::from("stopped"));
+        let _ = modal.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        assert_eq!(modal.confirm_action, None);
+        assert_eq!(modal.take_command(), Some(SettingsCommand::InstallService));
+        modal.pending_op = None;
+
+        // Plain `u` asks for confirmation; `n` cancels, `y` queues UninstallService.
+        let _ = modal.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+        assert_eq!(
+            modal.confirm_action,
+            Some(ConfirmDaemonAction::UninstallService)
+        );
+        let _ = modal.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert_eq!(modal.confirm_action, None);
+        assert!(modal.take_command().is_none());
+
+        let _ = modal.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+        let _ = modal.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert_eq!(
+            modal.take_command(),
+            Some(SettingsCommand::UninstallService)
+        );
+
+        // Remote targets must refuse local service commands.
+        let mut remote = DaemonSettingsEditor::default();
+        remote.open_for_target(SettingsTarget::UnsupportedRemote {
+            label: String::from("lab"),
+            transport: String::from("tcp"),
+            reason: String::from("read-only"),
+        });
+        let _ = remote.take_command();
+        let _ = remote.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        assert!(remote.take_command().is_none());
+        let _ = remote.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+        assert_eq!(remote.confirm_action, None);
     }
 }

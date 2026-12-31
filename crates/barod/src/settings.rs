@@ -86,9 +86,13 @@ pub fn restart(expected: DaemonSettings) -> io::Result<DaemonSettings> {
     let _lock = check_current(&default_path(), expected)?;
     let socket = default_socket_path();
     active()?;
-    stop_local_daemon(&socket)?;
-    ensure_local_daemon(&socket, true)
-        .map_err(|e| io::Error::other(format!("daemon stopped but could not restart: {e}")))?;
+    if let Some(res) = crate::service::try_restart_via_service() {
+        res?;
+    } else {
+        stop_local_daemon(&socket)?;
+        ensure_local_daemon(&socket, true)
+            .map_err(|e| io::Error::other(format!("daemon stopped but could not restart: {e}")))?;
+    }
     let observed = active()?;
     if observed != expected {
         return Err(io::Error::other(

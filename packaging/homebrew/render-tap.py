@@ -130,15 +130,22 @@ def render_cask_ruby(version: str, tag: str, checksums: dict[str, str]) -> str:
   binary "#{{appdir}}/Baro.app/Contents/MacOS/baro"
   binary "#{{appdir}}/Baro.app/Contents/MacOS/barod"
 
-  uninstall quit: "com.github.mattpjohnston.baro"
+  uninstall quit: "com.github.mattpjohnston.baro",
+            launchctl: "com.github.mattpjohnston.barod"
 
   caveats <<~EOS
     macOS builds are currently ad hoc signed and unnotarized. Before the first launch, clear Gatekeeper quarantine:
       xattr -dr com.apple.quarantine #{{appdir}}/Baro.app
+
+    To keep continuous 30-day history running across logins, enable the LaunchAgent:
+      baro server install
   EOS
 
   zap trash: [
     "~/.config/baro",
+    "~/Library/LaunchAgents/com.github.mattpjohnston.barod.plist",
+    "~/Library/Logs/Baro",
+    "~/.local/share/baro",
   ]
 end
 '''
@@ -161,6 +168,14 @@ def render_formula_ruby(version: str, tag: str, checksums: dict[str, str]) -> st
   def install
     bin.install "baro", "barod", "baro-gui"
     libexec.install "baro-net-pair"
+    pkgshare.install "barod.service"
+  end
+
+  def caveats
+    <<~EOS
+      To keep continuous 30-day history running across logins via systemd --user:
+        baro server install
+    EOS
   end
 
   test do

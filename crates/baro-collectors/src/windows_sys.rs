@@ -35,6 +35,10 @@ use windows::Win32::NetworkManagement::IpHelper::{
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType};
 use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Console::{
+    CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
+    SetConsoleCtrlHandler,
+};
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Environment::GetCommandLineW;
 use windows::Win32::System::LibraryLoader::{
@@ -276,6 +280,101 @@ pub fn prevent_stdio_handle_inheritance() -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+type ConsoleShutdownEntry = (Box<dyn Fn() + Send + Sync>, Arc<AtomicBool>);
+
+static CONSOLE_SHUTDOWN_SLOT: Mutex<Option<ConsoleShutdownEntry>> = Mutex::new(None);
+
+/// Guard that unregisters the Windows console control shutdown handler when dropped.
+pub struct ConsoleShutdownGuard {
+    shutdown_done: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for ConsoleShutdownGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConsoleShutdownGuard")
+            .field("shutdown_done", &self.shutdown_done.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl Drop for ConsoleShutdownGuard {
+    fn drop(&mut self) {
+        self.shutdown_done.store(true, Ordering::Release);
+        // SAFETY: Matches the `Some(console_ctrl_handler)` function pointer registered on install.
+        let _ = unsafe { SetConsoleCtrlHandler(Some(console_ctrl_handler), false) };
+        if let Ok(mut slot) = CONSOLE_SHUTDOWN_SLOT.lock() {
+            *slot = None;
+        }
+    }
+}
+
+// SAFETY: `SetConsoleCtrlHandler` invokes this callback on an OS-created control thread; all
+// shared state lives behind `CONSOLE_SHUTDOWN_SLOT` (`Mutex`) and `AtomicBool`.
+unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> BOOL {
+    if !matches!(
+        ctrl_type,
+        CTRL_C_EVENT
+            | CTRL_BREAK_EVENT
+            | CTRL_CLOSE_EVENT
+            | CTRL_LOGOFF_EVENT
+            | CTRL_SHUTDOWN_EVENT
+    ) {
+        return BOOL(0);
+    }
+    let done = {
+        let Ok(slot) = CONSOLE_SHUTDOWN_SLOT.lock() else {
+            return BOOL(0);
+        };
+        let Some((cb, done)) = slot.as_ref() else {
+            return BOOL(0);
+        };
+        cb();
+        Arc::clone(done)
+    };
+    if matches!(
+        ctrl_type,
+        CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !done.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+    BOOL(1)
+}
+
+/// Registers a Windows console control handler (`Ctrl+C`, `Ctrl+Break`, `Close`) that triggers
+/// `on_shutdown`. Note: Windows does not deliver `CTRL_LOGOFF_EVENT` or `CTRL_SHUTDOWN_EVENT` to
+/// console processes that load `user32.dll`.
+///
+/// # Errors
+/// Returns an `io::Error` if `SetConsoleCtrlHandler` fails or another handler is already installed.
+pub fn install_console_shutdown_handler(
+    on_shutdown: Box<dyn Fn() + Send + Sync>,
+    shutdown_done: Arc<AtomicBool>,
+) -> std::io::Result<ConsoleShutdownGuard> {
+    {
+        let mut slot = CONSOLE_SHUTDOWN_SLOT
+            .lock()
+            .map_err(|_| std::io::Error::other("console shutdown slot poisoned"))?;
+        if slot.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "console shutdown handler already installed",
+            ));
+        }
+        *slot = Some((on_shutdown, Arc::clone(&shutdown_done)));
+    }
+    // SAFETY: `console_ctrl_handler` matches `PHANDLER_ROUTINE` and only accesses static synchronized state.
+    if let Err(err) = unsafe { SetConsoleCtrlHandler(Some(console_ctrl_handler), true) } {
+        if let Ok(mut slot) = CONSOLE_SHUTDOWN_SLOT.lock() {
+            *slot = None;
+        }
+        return Err(std::io::Error::other(err.to_string()));
+    }
+    Ok(ConsoleShutdownGuard { shutdown_done })
 }
 
 /// Returns the current system wall-clock time as Windows 100-ns FILETIME ticks.

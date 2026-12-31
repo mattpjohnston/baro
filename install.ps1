@@ -196,6 +196,11 @@
         $VersionOutput = & (Join-Path $InstallDir "baro.exe") --version
         Write-Host "Installed $VersionOutput to $InstallDir"
         Write-Host "Note: Windows builds are currently unsigned. SmartScreen may warn on first launch."
+        if ($env:BARO_INSTALL_SERVICE -eq "1") {
+            & (Join-Path $InstallDir "baro.exe") server install
+        } else {
+            Write-Host "To keep 30-day history running across logins, run: baro.exe server install"
+        }
     } finally {
         if (Test-Path $TempDir) {
             Remove-Item -Path $TempDir -Recurse -Force -ErrorAction SilentlyContinue

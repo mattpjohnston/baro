@@ -930,6 +930,7 @@ fn gui_remote_outcome(
             can_restart: editable,
             read_only_reason: (!editable).then(|| String::from("read-only grant")),
         }),
+        service: None,
         notice: None,
     }
 }

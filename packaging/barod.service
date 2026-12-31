@@ -1,0 +1,19 @@
+[Unit]
+Description=Baro local system telemetry daemon
+Documentation=https://github.com/mattpjohnston/baro
+After=default.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/barod
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=15s
+KillMode=process
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target
