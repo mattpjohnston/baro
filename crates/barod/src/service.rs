@@ -281,6 +281,10 @@ fn validate_service_path_str(path: &Path) -> io::Result<String> {
             "path must be non-empty and free of control characters",
         ));
     }
+    // Preserve POSIX absolute paths verbatim when systemd/launchd renderers are called on Windows.
+    if raw.starts_with('/') {
+        return Ok(raw.to_owned());
+    }
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {

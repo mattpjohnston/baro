@@ -43,7 +43,9 @@ fn unique_tmp_dir(tag: &str) -> std::path::PathBuf {
 fn systemd_unit_escaping_and_packaged_asset_match() {
     let simple = render_systemd_unit(Path::new("/usr/bin/barod")).expect("render simple");
     let asset_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/barod.service");
-    let asset = fs::read_to_string(asset_path).expect("read packaging/barod.service");
+    let asset = fs::read_to_string(asset_path)
+        .expect("read packaging/barod.service")
+        .replace("\r\n", "\n");
     assert_eq!(simple, asset);
     assert!(simple.contains("NoNewPrivileges=yes\n"));
     assert!(simple.contains("UMask=0077\n"));
@@ -73,7 +75,9 @@ fn launchd_plist_and_windows_task_xml_escape_and_match_assets() {
 
     let plist_asset = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../packaging/com.github.mattpjohnston.barod.plist");
-    let plist_disk = fs::read_to_string(plist_asset).expect("read plist asset");
+    let plist_disk = fs::read_to_string(plist_asset)
+        .expect("read plist asset")
+        .replace("\r\n", "\n");
     assert_eq!(
         plist_disk,
         render_launchd_plist(
@@ -103,7 +107,9 @@ fn launchd_plist_and_windows_task_xml_escape_and_match_assets() {
 
     let xml_asset =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/barod-windows-task.xml");
-    let xml_disk = fs::read_to_string(xml_asset).expect("read windows xml asset");
+    let xml_disk = fs::read_to_string(xml_asset)
+        .expect("read windows xml asset")
+        .replace("\r\n", "\n");
     assert_eq!(
         xml_disk,
         render_windows_task_xml(
