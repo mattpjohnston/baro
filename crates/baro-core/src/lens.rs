@@ -59,8 +59,8 @@ impl ExtraWorkloadColumn {
     }
 }
 
-pub(crate) const MEMORY_WARNING: u8 = 65;
-pub(crate) const CPU_PSI_WARNING: u8 = 20;
+pub const MEMORY_WARNING: u8 = 65;
+pub const CPU_PSI_WARNING: u8 = 20;
 
 /// Derived lens resolution, health verdict, subsystem states, and diagnostic banner.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

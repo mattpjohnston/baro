@@ -2107,28 +2107,38 @@ struct SnapshotFleetEval {
 
 fn evaluate_snapshot_for_fleet(snapshot: &SystemSnapshot) -> SnapshotFleetEval {
     let ev = evaluate(snapshot, Lens::General);
-    if let Some(anomaly) = ev.anomaly {
+    if ev.health != HealthState::Healthy {
+        let banner = crate::explain::banner_verdict(&ev);
         let domain = if evaluate_frame_health(snapshot) == HealthState::Healthy {
             match ev.pressure_context.domain {
                 PressureDomain::Cpu => FleetPressureDomain::Cpu,
                 PressureDomain::Memory => FleetPressureDomain::Memory,
                 PressureDomain::Gpu => FleetPressureDomain::Gpu,
                 PressureDomain::Io => FleetPressureDomain::Storage,
-                PressureDomain::None => {
-                    if ev.subsystems.network != HealthState::Healthy {
-                        FleetPressureDomain::Network
-                    } else if ev.subsystems.gpu != HealthState::Healthy {
-                        FleetPressureDomain::Gpu
-                    } else if ev.subsystems.memory != HealthState::Healthy {
-                        FleetPressureDomain::Memory
-                    } else if ev.subsystems.storage != HealthState::Healthy {
+                PressureDomain::None => match ev.verdict.kind {
+                    crate::explain::BottleneckKind::OomKill
+                    | crate::explain::BottleneckKind::MemoryPressure => FleetPressureDomain::Memory,
+                    crate::explain::BottleneckKind::StorageSaturation => {
                         FleetPressureDomain::Storage
-                    } else if ev.subsystems.cpu != HealthState::Healthy {
-                        FleetPressureDomain::Cpu
-                    } else {
-                        FleetPressureDomain::None
                     }
-                }
+                    crate::explain::BottleneckKind::CpuSaturation => FleetPressureDomain::Cpu,
+                    crate::explain::BottleneckKind::GpuBottleneck => FleetPressureDomain::Gpu,
+                    crate::explain::BottleneckKind::HealthyHeadroom => {
+                        if ev.subsystems.network != HealthState::Healthy {
+                            FleetPressureDomain::Network
+                        } else if ev.subsystems.gpu != HealthState::Healthy {
+                            FleetPressureDomain::Gpu
+                        } else if ev.subsystems.memory != HealthState::Healthy {
+                            FleetPressureDomain::Memory
+                        } else if ev.subsystems.storage != HealthState::Healthy {
+                            FleetPressureDomain::Storage
+                        } else if ev.subsystems.cpu != HealthState::Healthy {
+                            FleetPressureDomain::Cpu
+                        } else {
+                            FleetPressureDomain::None
+                        }
+                    }
+                },
             }
         } else {
             FleetPressureDomain::Frame
@@ -2139,14 +2149,16 @@ fn evaluate_snapshot_for_fleet(snapshot: &SystemSnapshot) -> SnapshotFleetEval {
             HealthState::Notice => FleetState::Notice,
             HealthState::Healthy => FleetState::Healthy,
         };
-        let compact = compact_pressure_summary(snapshot, domain, &anomaly.title);
+        let title = banner.title.to_owned();
+        let detail = banner.detail.to_owned();
+        let compact = compact_pressure_summary(snapshot, domain, &title);
         return SnapshotFleetEval {
             health: ev.health,
             state,
             pressure: FleetPressureSummary {
                 domain,
-                title: anomaly.title,
-                detail: anomaly.detail,
+                title,
+                detail,
                 compact,
             },
             power_w: ev.total_power_w,

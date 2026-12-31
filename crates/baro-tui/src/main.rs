@@ -2950,8 +2950,9 @@ fn emit_once(snapshot: &SystemSnapshot, json: bool) -> Result<(), Box<dyn std::e
         if let Some(cg) = baro_core::presentation::top_active_cgroup_summary(&snapshot.cgroups) {
             write!(out, "  Top host cgroup {cg}")?;
         }
-        if let Some(alert) = view.anomaly {
-            write!(out, "  {}  {}", alert.title, alert.detail)?;
+        let banner = baro_core::explain::banner_verdict(&view);
+        if banner.state != baro_core::types::HealthState::Healthy {
+            write!(out, "  {}  {}", banner.title, banner.detail)?;
         }
         writeln!(out)?;
     }

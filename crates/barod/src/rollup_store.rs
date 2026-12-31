@@ -591,14 +591,28 @@ impl RollupAggregator {
         let eval = evaluate(snap, Lens::General);
         let is_stalled = eval.health == HealthState::Stalled;
         if is_stalled && !self.was_stalled && host_oom == 0 {
-            let detail = eval
-                .anomaly
-                .map_or_else(|| String::from("Host entered Stalled state"), |a| a.detail);
+            let banner = baro_core::explain::banner_verdict(&eval);
+            let detail = if banner.state != HealthState::Healthy && !banner.detail.is_empty() {
+                banner.detail.to_owned()
+            } else if banner.state != HealthState::Healthy {
+                banner.title.to_owned()
+            } else {
+                String::from("Host entered Stalled state")
+            };
+            let cgroup_path = (banner.title == eval.verdict.headline
+                && eval.verdict.scope == baro_core::explain::VerdictScope::Cgroup)
+                .then(|| {
+                    eval.verdict
+                        .culprit
+                        .as_ref()
+                        .and_then(|c| c.cgroup_path.clone())
+                })
+                .flatten();
             self.pending_events.push(RollupEvent {
                 ts_ms: snap.timestamp_ms,
                 kind: String::from("stalled"),
                 severity: String::from("stalled"),
-                cgroup_path: None,
+                cgroup_path,
                 detail,
             });
         }

@@ -434,3 +434,76 @@ fn multi_gpu_macos_swap_unit_and_agents_one_line_parity() {
         "must not duplicate line 1:\n{rendered}"
     );
 }
+
+#[test]
+fn cgroup_only_stall_flows_through_fleet_comparison_and_redacted_report() {
+    use baro_core::comparison::compare;
+    use baro_core::fleet::{
+        FleetConnection, FleetConnectionKind, FleetHostRow, FleetPressureDomain, FleetRowInput,
+        FleetState,
+    };
+    use baro_core::report::{HostAlias, IncidentReport, ReplaySourceKind, ReportBuildOptions};
+    use baro_core::types::HostId;
+
+    let before = healthy_linux_snapshot();
+    let mut after = before.clone();
+    after.timestamp_ms += 1_000;
+    let mut cg = leaf_cgroup("/user.slice/job-token=secret123.scope");
+    cg.memory_psi = Some(PsiMetric::new(Percent::new(12.0), Percent::new(6.0)));
+    cg.memory_max_events_delta = 1;
+    after.cgroups.push(cg);
+
+    let row = FleetHostRow::from_observation(FleetRowInput {
+        origin_key: String::from("local"),
+        label: HostId::new("linux-ml").expect("host id"),
+        endpoint_fingerprint: None,
+        connection: FleetConnection {
+            kind: FleetConnectionKind::Local,
+            transport: None,
+            rtt_ms: None,
+            detail: None,
+        },
+        snapshot: Some(&after),
+        sample_age_ms: Some(0),
+        stale_after_ms: 10_000,
+        history_frames: Some(2),
+        openable: true,
+    });
+    assert_eq!(row.state, FleetState::Stalled);
+    assert_eq!(row.health, Some(HealthState::Stalled));
+    assert_eq!(row.pressure.domain, FleetPressureDomain::Memory);
+    assert_eq!(row.pressure.title, "Cgroup memory pressure");
+
+    let cmp = compare(&before, &after).expect("comparison");
+    assert_eq!(cmp.before_health, HealthState::Healthy);
+    assert_eq!(cmp.after_health, HealthState::Stalled);
+    assert_eq!(cmp.before_reason, None);
+    assert_eq!(cmp.after_reason.as_deref(), Some("Cgroup memory pressure"));
+
+    let report = IncidentReport::from_snapshots(
+        &[before, after.clone()],
+        None,
+        ReportBuildOptions {
+            host_alias: HostAlias::new("ml-box-1").expect("alias"),
+            requested_lens: Lens::General,
+            source_kind: ReplaySourceKind::DemoSimulation,
+            target_ms: Some(after.timestamp_ms),
+            ..ReportBuildOptions::default()
+        },
+    )
+    .expect("redacted incident report");
+    let target = report
+        .target_measurements
+        .as_ref()
+        .expect("target measurements");
+    assert_eq!(target.health, HealthState::Stalled);
+    assert_eq!(
+        target.anomaly_title.as_deref(),
+        Some("Cgroup memory pressure")
+    );
+    let detail = target.anomaly_detail.as_deref().unwrap_or_default();
+    assert!(
+        !detail.contains("secret123"),
+        "private token must be redacted in report detail: {detail}"
+    );
+}
