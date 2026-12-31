@@ -227,3 +227,67 @@ fn mcp_modal_scrolls_selected_grant_into_view_when_list_overflows()
     vcx.run_until_parked();
     Ok(())
 }
+
+#[test]
+fn mcp_modal_live_revoke_keeps_scroll_position_stable() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = temp_dir("live-revoke-scroll");
+    let grants_path = dir.join("mcp_grants.json");
+    let now = baro_core::diagnostics::now_unix_ms();
+    for idx in 0..12 {
+        let _ = barod::mcp::create_grant(
+            &grants_path,
+            &format!("agent-{idx:02}"),
+            McpTool::ALL.to_vec(),
+            None,
+            now,
+        )?;
+    }
+
+    let (view, mut vcx) = spawn_demo_view()?;
+    view.update(&mut vcx, |v, cx| {
+        v.mcp.grants_path_override = Some(grants_path.clone());
+        v.mcp.open_live();
+        cx.notify();
+    });
+    vcx.refresh()?;
+    vcx.run_until_parked();
+    assert_eq!(vcx.read_entity(&view, |v, _| v.mcp.selected), 0);
+
+    let last_id = vcx
+        .read_entity(&view, |v, _| v.mcp.grants.last().map(|g| g.id.clone()))
+        .unwrap_or_default();
+    assert_ne!(last_id, "");
+
+    view.update(&mut vcx, |v, cx| {
+        v.mcp.grants_scroll.scroll_to_item(11);
+        cx.notify();
+    });
+    vcx.refresh()?;
+    vcx.run_until_parked();
+    let before = vcx.read_entity(&view, |v, _| v.mcp.grants_scroll.offset().y);
+    assert!(
+        before < px(0.0),
+        "expected list to be scrolled down before revoke, got {before:?}"
+    );
+
+    view.update(&mut vcx, |v, cx| {
+        v.mcp.revoke_grant(&last_id);
+        cx.notify();
+    });
+    vcx.refresh()?;
+    vcx.run_until_parked();
+    let after = vcx.read_entity(&view, |v, _| v.mcp.grants_scroll.offset().y);
+    assert_eq!(
+        after, before,
+        "live revoke must not snap scrolled grant list back to selected row 0"
+    );
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.mcp.grants.last().map(|g| g.status)),
+        Some(McpGrantStatus::Revoked)
+    );
+
+    vcx.update(|window, _| window.remove_window());
+    vcx.run_until_parked();
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

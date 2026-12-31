@@ -91,7 +91,7 @@ impl McpModalState {
         self.revealed = None;
         self.notice = None;
         self.grants_scroll = ScrollHandle::new();
-        self.refresh();
+        self.refresh_and_scroll();
     }
 
     /// Opens the dialog in memory-only demo mode (writes zero files to disk).
@@ -104,7 +104,7 @@ impl McpModalState {
         self.revealed = None;
         self.notice = None;
         self.grants_scroll = ScrollHandle::new();
-        self.refresh();
+        self.refresh_and_scroll();
     }
 
     /// Closes the dialog and wipes any one-time revealed bearer token from memory.
@@ -114,20 +114,18 @@ impl McpModalState {
         self.revealed = None;
     }
 
-    /// Reloads grant summaries from memory (demo) or `mcp_grants.json`.
+    /// Reloads grant summaries from memory (demo) or `mcp_grants.json` without moving scroll.
     pub fn refresh(&mut self) {
         let now_ms = now_unix_ms();
         if let Some(store) = &self.demo_store {
             self.grants = store.summaries(now_ms);
             self.clamp_selection();
-            self.scroll_selected_into_view();
             return;
         }
         match load_grants(&self.resolved_path()) {
             Ok(store) => {
                 self.grants = store.summaries(now_ms);
                 self.clamp_selection();
-                self.scroll_selected_into_view();
             }
             Err(err) => {
                 self.grants.clear();
@@ -135,6 +133,12 @@ impl McpModalState {
                 self.notice = Some((err.to_string(), true));
             }
         }
+    }
+
+    /// Reloads grant summaries and scrolls the selected row into view (used on open and explicit refresh).
+    pub fn refresh_and_scroll(&mut self) {
+        self.refresh();
+        self.scroll_selected_into_view();
     }
 
     fn clamp_selection(&mut self) {
@@ -340,6 +344,7 @@ impl McpModalState {
             Ok(count) => {
                 self.notice = Some((format!("Pruned {count} inactive grant(s)."), false));
                 self.refresh();
+                self.scroll_selected_into_view();
             }
             Err(err) => self.notice = Some((err.to_string(), true)),
         }
@@ -454,7 +459,7 @@ fn render_header(
                     pal,
                     radius,
                     cx.listener(|this, _, _, cx| {
-                        this.mcp.refresh();
+                        this.mcp.refresh_and_scroll();
                         cx.notify();
                     }),
                 ))

@@ -2966,7 +2966,7 @@ impl BaroGuiView {
             "x" => self.mcp.revoke_selected(),
             "X" => self.mcp.revoke_all(),
             "p" => self.mcp.prune_inactive(),
-            "r" => self.mcp.refresh(),
+            "r" => self.mcp.refresh_and_scroll(),
             _ => return,
         }
         cx.notify();
@@ -12494,5 +12494,30 @@ mod prefs_view_tests {
         vcx.run_until_parked();
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn mcp_key_normalization_preserves_workspace_c_and_x() {
+        let ks = |key: &str, shift: bool, key_char: Option<&str>| gpui::Keystroke {
+            modifiers: gpui::Modifiers {
+                shift,
+                ..gpui::Modifiers::default()
+            },
+            key: key.to_owned(),
+            key_char: key_char.map(str::to_owned),
+        };
+        assert_eq!(effective_workspace_mcp_key(&ks("m", true, None)), "M");
+        assert_eq!(effective_workspace_mcp_key(&ks("m", false, Some("M"))), "M");
+        assert_eq!(effective_workspace_mcp_key(&ks("m", false, Some("m"))), "m");
+        assert_eq!(effective_workspace_mcp_key(&ks("c", true, Some("C"))), "c");
+        assert_eq!(effective_workspace_mcp_key(&ks("x", true, Some("X"))), "x");
+
+        assert_eq!(effective_mcp_modal_key(&ks("m", true, None)), "M");
+        assert_eq!(effective_mcp_modal_key(&ks("c", true, Some("C"))), "C");
+        assert_eq!(effective_mcp_modal_key(&ks("c", false, Some("C"))), "C");
+        assert_eq!(effective_mcp_modal_key(&ks("x", true, Some("X"))), "X");
+        assert_eq!(effective_mcp_modal_key(&ks("x", false, Some("X"))), "X");
+        assert_eq!(effective_mcp_modal_key(&ks("c", false, Some("c"))), "c");
+        assert_eq!(effective_mcp_modal_key(&ks("x", false, Some("x"))), "x");
     }
 }
