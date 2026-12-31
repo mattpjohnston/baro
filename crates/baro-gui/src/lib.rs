@@ -19,7 +19,6 @@ pub mod sizing_modal;
 pub mod state;
 pub mod theme;
 pub mod tray;
-mod tray_sys;
 pub mod view;
 
 /// Records startup display environment variables before GPUI initializes platform sockets.

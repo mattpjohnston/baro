@@ -3,7 +3,10 @@
 
 use std::fmt;
 
-use crate::tray::{TrayEventQueue, TraySnapshot};
+use crate::model::{TrayEventQueue, TraySnapshot};
+
+#[cfg(target_os = "macos")]
+pub use macos::run_macos_tray_app;
 
 /// Platform-native system tray / menu bar handle owned by the foreground GPUI runtime.
 pub struct NativeTrayHandle {
@@ -68,7 +71,7 @@ mod linux {
     use zbus::names::BusName;
     use zbus::{Connection, OwnedObjectPath, OwnedVariant, Str, Structure, Variant, interface};
 
-    use crate::tray::{
+    use crate::model::{
         TrayAnchorPoint, TrayEvent, TrayEventQueue, TrayHealthBadge, TrayMenuCommand, TrayMenuItem,
         TrayMenuRegistry, TraySnapshot, id_to_command, is_host_menu_id,
         render_tray_icon_rgba_outlined, rgba_to_argb32_be,
@@ -661,17 +664,18 @@ mod macos {
     };
     use objc2_app_kit::{
         NSAppearanceCustomization as _, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
-        NSApplication, NSCellImagePosition, NSControlStateValueOff, NSControlStateValueOn,
-        NSEventMask, NSEventModifierFlags, NSEventType, NSImage, NSImageScaling, NSMenu,
-        NSMenuItem, NSScreen, NSStatusBar, NSStatusBarButton, NSStatusItem,
+        NSApplication, NSApplicationActivationPolicy, NSCellImagePosition, NSControlStateValueOff,
+        NSControlStateValueOn, NSEventMask, NSEventModifierFlags, NSEventType, NSImage,
+        NSImageScaling, NSMenu, NSMenuItem, NSScreen, NSStatusBar, NSStatusBarButton, NSStatusItem,
         NSVariableStatusItemLength, NSView,
     };
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     use objc2_foundation::{
-        NSArray, NSData, NSInteger, NSNumber, NSObject, NSObjectProtocol, NSString,
+        NSArray, NSData, NSDate, NSDefaultRunLoopMode, NSInteger, NSNumber, NSObject,
+        NSObjectProtocol, NSString,
     };
 
-    use crate::tray::{
+    use crate::model::{
         TrayAnchorPoint, TrayEvent, TrayEventQueue, TrayHealthBadge, TrayMenuItem,
         TrayMenuRegistry, TraySnapshot, encode_rgba_png, render_tray_icon_rgba,
     };
@@ -970,6 +974,53 @@ mod macos {
             queue.push(TrayEvent::ToggleQuickGlance(anchor));
         });
     }
+
+    /// Runs a standalone accessory-mode `AppKit` event loop hosting the macOS menu bar item.
+    pub fn run_macos_tray_app(
+        initial: TraySnapshot,
+        queue: TrayEventQueue,
+        mut step: impl FnMut(&mut dyn FnMut(TraySnapshot)) -> bool,
+    ) -> bool {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return false;
+        };
+        let app = NSApplication::sharedApplication(mtm);
+        let _ = app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        let Some(handle) = MacTrayHandle::start(initial, queue) else {
+            return false;
+        };
+        app.finishLaunching();
+
+        // SAFETY: `NSDefaultRunLoopMode` is a static immutable Foundation string constant.
+        let run_mode = unsafe { NSDefaultRunLoopMode };
+        let mut update = |next: TraySnapshot| handle.update(next);
+        loop {
+            let keep_running = autoreleasepool(|_| {
+                let until = NSDate::dateWithTimeIntervalSinceNow(0.15);
+                if let Some(event) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                    NSEventMask::Any,
+                    Some(&until),
+                    run_mode,
+                    true,
+                ) {
+                    app.sendEvent(&event);
+                    while let Some(next_event) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                        NSEventMask::Any,
+                        None,
+                        run_mode,
+                        true,
+                    ) {
+                        app.sendEvent(&next_event);
+                    }
+                }
+                step(&mut update)
+            });
+            if !keep_running {
+                break;
+            }
+        }
+        true
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -1005,9 +1056,9 @@ mod windows_tray {
     };
     use windows::core::{PCWSTR, w};
 
-    use crate::tray::{
-        TrayAnchorPoint, TrayEvent, TrayEventQueue, TrayHealthBadge, TrayMenuItem,
-        TrayMenuRegistry, TrayReadoutMode, TraySnapshot, render_tray_icon_rgba, rgba_to_bgra,
+    use crate::model::{
+        TrayAnchorPoint, TrayEvent, TrayEventQueue, TrayMenuItem, TrayMenuRegistry, TraySnapshot,
+        render_tray_icon_rgba, rgba_to_bgra,
     };
 
     const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
@@ -1018,18 +1069,10 @@ mod windows_tray {
         (TRAY_ICON_SIZE as usize).div_ceil(16) * 2 * (TRAY_ICON_SIZE as usize);
 
     fn clone_snapshot(shared: &Arc<Mutex<TraySnapshot>>) -> TraySnapshot {
-        shared.lock().map_or_else(
-            |_| TraySnapshot {
-                badge: TrayHealthBadge::Healthy,
-                readout_mode: TrayReadoutMode::Off,
-                menu_bar_title: String::new(),
-                tooltip: String::from("Baro"),
-                hud_active: false,
-                dark_panel: true,
-                peers: Vec::new(),
-            },
-            |g| g.clone(),
-        )
+        shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn win32_monitor_metrics_at(pt: POINT) -> (f32, Option<u64>) {

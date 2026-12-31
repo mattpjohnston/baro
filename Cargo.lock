@@ -644,6 +644,7 @@ version = "0.1.0-alpha.11"
 dependencies = [
  "accesskit",
  "baro-core",
+ "baro-tray",
  "barod",
  "clap",
  "embed-resource",
@@ -651,13 +652,30 @@ dependencies = [
  "gpui_platform",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
- "objc2-core-foundation",
- "objc2-foundation 0.3.2",
  "raw-window-handle",
  "serde_json",
  "wayland-client",
  "windows 0.101.0",
  "x11rb 0.14.0",
+ "zbus 6.11.0",
+]
+
+[[package]]
+name = "baro-tray"
+version = "0.1.0-alpha.11"
+dependencies = [
+ "baro-core",
+ "barod",
+ "clap",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
+ "rustix",
+ "serde",
+ "serde_json",
+ "signal-hook",
+ "windows 0.101.0",
  "zbus 6.11.0",
 ]
 

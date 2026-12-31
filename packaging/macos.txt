@@ -8,7 +8,8 @@ automatically when pairing or paired peers are active.
 Run shasum -a 256 -c <image>.dmg.sha256 before opening the disk image.
 
 Desktop
-    Open Baro in Finder.
+    Open Baro in Finder, or run /Applications/Baro.app/Contents/MacOS/baro-tray
+    for the lightweight menu-bar helper.
 
 Interactive terminal
     Run /Applications/Baro.app/Contents/MacOS/baro

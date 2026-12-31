@@ -1,6 +1,6 @@
 Baro preview for Windows 11 x64
 
-Extract the whole ZIP before launching. Keep all four programs together.
+Extract the whole ZIP before launching. Keep all five programs together.
 This build has no publisher signature. Windows may warn or block launch.
 The desktop requires Direct3D 11. The MSVC runtime is linked statically.
 NVML and PresentMon are optional. This ZIP includes neither.
@@ -13,7 +13,8 @@ Bundled pairing helper
     barod.exe only when pairing or a paired peer is active. Do not delete it.
 
 Desktop
-    Open baro-gui.exe in Explorer.
+    Open baro-gui.exe in Explorer, or baro-tray.exe for the lightweight
+    ambient system-tray helper.
 
 Interactive terminal
     Open PowerShell in the extracted folder and run .\baro.exe

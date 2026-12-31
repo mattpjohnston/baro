@@ -4,6 +4,7 @@ members = [
   "crates/baro-collectors",
   "crates/baro-tui",
   "crates/baro-gui",
+  "crates/baro-tray",
   "crates/barod",
 ]
 exclude = ["vendor/gpui_platform_linux"]
@@ -21,6 +22,7 @@ repository = "https://github.com/mattpjohnston/baro"
 [workspace.dependencies]
 baro-core = { path = "crates/baro-core" }
 baro-collectors = { path = "crates/baro-collectors" }
+baro-tray = { path = "crates/baro-tray" }
 barod = { path = "crates/barod" }
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.29"
@@ -35,7 +37,7 @@ proptest = "1"
 ratatui = { version = "0.30", features = ["crossterm_0_29"] }
 raw-window-handle = "0.6"
 rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
-rustix = { version = "1.1", features = ["event", "process"] }
+rustix = { version = "1.1", features = ["event", "fs", "process"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 signal-hook = { version = "0.3", default-features = false, features = ["iterator"] }

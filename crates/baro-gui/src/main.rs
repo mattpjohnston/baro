@@ -158,6 +158,10 @@ struct Cli {
     /// Internal flag used by the Windows logon task to start `barod` without opening a window.
     #[arg(long, hide = true)]
     ensure_daemon: bool,
+
+    /// Internal flag used by `baro-tray` to forward focus, HUD, host, and quit commands over stdin.
+    #[arg(long, hide = true, conflicts_with_all = ["debug_state", "open_report"])]
+    tray_control_stdin: bool,
 }
 
 fn load_custom_tokens(cli: &Cli) -> Result<Option<BaroThemeTokens>, Box<dyn std::error::Error>> {
@@ -495,6 +499,9 @@ struct AppRuntime {
     view: Option<Entity<BaroGuiView>>,
     tray: Option<NativeTrayHandle>,
     tray_queue: Option<TrayEventQueue>,
+    ctl_queue: Option<TrayEventQueue>,
+    ctl_obs: Option<Subscription>,
+    last_reported_hud: Option<bool>,
     url_queue: Option<HandoffUrlQueue>,
     fatal_error_slot: Option<Arc<Mutex<Option<String>>>>,
     pending_handoff_urls: Vec<String>,
@@ -564,20 +571,26 @@ fn quit_app_with_flush(
 ) {
     runtime.borrow_mut().quitting = true;
     flush_view_preferences(runtime, std::time::Duration::from_millis(1_500), cx);
-    let (tray_queue, url_queue, view_opt, obs, fatal_error_slot) = {
+    let (tray_queue, ctl_queue, url_queue, view_opt, obs, ctl_obs, fatal_error_slot) = {
         let mut rt = runtime.borrow_mut();
         rt.tray = None;
         rt.main_window = None;
         (
             rt.tray_queue.take(),
+            rt.ctl_queue.take(),
             rt.url_queue.take(),
             rt.view.take(),
             rt.view_obs.take(),
+            rt.ctl_obs.take(),
             rt.fatal_error_slot.clone(),
         )
     };
     drop(obs);
+    drop(ctl_obs);
     if let Some(queue) = tray_queue {
+        queue.close();
+    }
+    if let Some(queue) = ctl_queue {
         queue.close();
     }
     if let Some(queue) = url_queue {
@@ -596,12 +609,113 @@ fn quit_app_with_flush(
     finish_app_exit(has_fatal_error, cx);
 }
 
-fn startup_overlay_flags(cli: &Cli) -> (bool, bool) {
+fn startup_overlay_flags_with(cli: &Cli, tray_helper_running: bool) -> (bool, bool) {
     let is_offline = cli.open_report.is_some();
     (
         cli.hud && !is_offline && !cli.debug_state,
-        cli.no_tray || is_offline || cli.debug_state,
+        cli.no_tray
+            || cli.tray_control_stdin
+            || is_offline
+            || cli.debug_state
+            || tray_helper_running,
     )
+}
+
+fn spawn_tray_control_reader(queue: TrayEventQueue) {
+    let _ = std::thread::Builder::new()
+        .name(String::from("baro-tray-ctl"))
+        .spawn(move || {
+            let stdin = std::io::stdin();
+            let mut reader = std::io::BufReader::new(stdin.lock());
+            while let Ok(Some(maybe_line)) = baro_tray::control::read_bounded_line(&mut reader) {
+                let Some(line) = maybe_line else {
+                    continue;
+                };
+                if let Ok(cmd) = baro_tray::control::decode_control_command(&line)
+                    && let Some(event) = cmd.into_tray_event()
+                {
+                    queue.push(event);
+                }
+            }
+            queue.close();
+        });
+}
+
+fn emit_tray_control_hud_status(runtime: &Rc<RefCell<AppRuntime>>, active: bool) {
+    {
+        let mut rt = runtime.borrow_mut();
+        if rt.ctl_queue.is_none() || rt.last_reported_hud == Some(active) {
+            return;
+        }
+        rt.last_reported_hud = Some(active);
+    }
+    let status = baro_tray::control::TrayControlStatus::HudActive { active };
+    if let Ok(line) = baro_tray::control::encode_control_status(&status) {
+        let mut stdout = std::io::stdout().lock();
+        let _ = std::io::Write::write_all(&mut stdout, line.as_bytes());
+        let _ = std::io::Write::flush(&mut stdout);
+    }
+}
+
+fn install_control_and_url_listeners(
+    runtime: &Rc<RefCell<AppRuntime>>,
+    url_queue: Option<HandoffUrlQueue>,
+    ctl_queue: Option<TrayEventQueue>,
+    cx: &mut gpui::App,
+) {
+    if let Some(url_rx) = url_queue {
+        let rt_urls = Rc::clone(runtime);
+        cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+            while let Some(raw_url) = url_rx.recv().await {
+                let keep = cx.update(|cx| {
+                    dispatch_handoff_url(&rt_urls, &raw_url, cx);
+                    !rt_urls.borrow().quitting
+                });
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+    if let Some(ctl_rx) = ctl_queue {
+        let rt_ctl = Rc::clone(runtime);
+        cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+            while let Some(ev) = ctl_rx.recv().await {
+                let keep = cx.update(|cx| {
+                    dispatch_tray_event(&rt_ctl, ev, cx);
+                    !rt_ctl.borrow().quitting
+                });
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+}
+
+fn install_tray_control_observer(
+    runtime: &Rc<RefCell<AppRuntime>>,
+    view: &Entity<BaroGuiView>,
+    cx: &mut gpui::App,
+) {
+    if runtime.borrow().ctl_queue.is_none() {
+        return;
+    }
+    let initial_hud = view.read_with(cx, |gui, _| gui.is_hud_active());
+    emit_tray_control_hud_status(runtime, initial_hud);
+    let rt_obs = Rc::clone(runtime);
+    let ctl_obs = cx.observe(view, move |view, cx| {
+        let active = view.read_with(cx, |gui, _| gui.is_hud_active());
+        emit_tray_control_hud_status(&rt_obs, active);
+    });
+    runtime.borrow_mut().ctl_obs = Some(ctl_obs);
+}
+
+#[cfg(test)]
+fn startup_overlay_flags(cli: &Cli) -> (bool, bool) {
+    startup_overlay_flags_with(cli, false)
 }
 
 fn debug_state_config_for_cli(
@@ -1107,7 +1221,7 @@ fn attach_tray(
 fn install_app_lifecycle_hooks(runtime: &Rc<RefCell<AppRuntime>>, cx: &mut gpui::App) {
     let rt_exit = Rc::clone(runtime);
     cx.on_app_quit(move |cx| {
-        let (queue, url_queue, view_opt, obs, already_flushed) = {
+        let (queue, ctl_queue, url_queue, view_opt, obs, ctl_obs, already_flushed) = {
             let mut rt = rt_exit.borrow_mut();
             let already = rt.prefs_flushed_for_quit;
             rt.quitting = true;
@@ -1116,14 +1230,20 @@ fn install_app_lifecycle_hooks(runtime: &Rc<RefCell<AppRuntime>>, cx: &mut gpui:
             rt.main_window = None;
             (
                 rt.tray_queue.take(),
+                rt.ctl_queue.take(),
                 rt.url_queue.take(),
                 rt.view.take(),
                 rt.view_obs.take(),
+                rt.ctl_obs.take(),
                 already,
             )
         };
         drop(obs);
+        drop(ctl_obs);
         if let Some(q) = queue {
+            q.close();
+        }
+        if let Some(q) = ctl_queue {
             q.close();
         }
         if let Some(q) = url_queue {
@@ -1267,6 +1387,7 @@ fn open_initial_main_window(
                     std::mem::take(&mut rt.pending_handoff_urls)
                 };
                 install_tray_and_callbacks(&rt_open, &view, no_tray, cx);
+                install_tray_control_observer(&rt_open, &view, cx);
                 for url in pending_urls {
                     dispatch_handoff_url(&rt_open, &url, cx);
                 }
@@ -1358,7 +1479,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         not(target_env = "ohos")
     ))]
     ensure_graphical_display()?;
-    let (open_hud, no_tray) = startup_overlay_flags(&cli);
+    let (open_hud, no_tray) = startup_overlay_flags_with(&cli, baro_tray::is_tray_helper_running());
     let mut plan_opt = Some(launch_plan);
     let startup_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let startup_err_handle = Arc::clone(&startup_error);
@@ -1366,6 +1487,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     baro_gui::init_overlay_platform_env();
     let (runtime, url_queue) = build_app_runtime(is_offline_report, Arc::clone(&startup_error));
+    let ctl_queue = (cli.tray_control_stdin && !is_offline_report).then(|| {
+        let q = TrayEventQueue::new();
+        runtime.borrow_mut().ctl_queue = Some(q.clone());
+        spawn_tray_control_reader(q.clone());
+        q
+    });
     let rt_reopen = Rc::clone(&runtime);
     let app = create_application();
     app.text_system().add_fonts(vec![
@@ -1390,21 +1517,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .detach();
         configure_global_actions_and_menus(&runtime, is_offline_report, cx);
         install_app_lifecycle_hooks(&runtime, cx);
-        if let Some(url_rx) = url_queue {
-            let rt_urls = Rc::clone(&runtime);
-            cx.spawn(async move |cx: &mut gpui::AsyncApp| {
-                while let Some(raw_url) = url_rx.recv().await {
-                    let keep = cx.update(|cx| {
-                        dispatch_handoff_url(&rt_urls, &raw_url, cx);
-                        !rt_urls.borrow().quitting
-                    });
-                    if !keep {
-                        break;
-                    }
-                }
-            })
-            .detach();
-        }
+        install_control_and_url_listeners(&runtime, url_queue, ctl_queue, cx);
         if let Some(plan) = plan_opt.take() {
             open_initial_main_window(
                 &runtime,
@@ -1654,6 +1767,28 @@ mod tests {
         assert_eq!(power_cli.tray_readout, TrayReadoutMode::PowerWatts);
         let power_plan = build_launch_plan(&power_cli, &registry, None).expect("power tray plan");
         assert_eq!(power_plan.state.tray_readout, TrayReadoutMode::PowerWatts);
+
+        let hud_cli = Cli::try_parse_from(["baro-gui", "--demo", "--hud"]).expect("hud cli");
+        assert_eq!(startup_overlay_flags_with(&hud_cli, false), (true, false));
+        assert_eq!(startup_overlay_flags_with(&hud_cli, true), (true, true));
+
+        let ctl_cli =
+            Cli::try_parse_from(["baro-gui", "--demo", "--tray-control-stdin"]).expect("ctl cli");
+        assert_eq!(startup_overlay_flags_with(&ctl_cli, false), (false, true));
+        assert!(
+            Cli::try_parse_from(["baro-gui", "--debug-state", "--tray-control-stdin"]).is_err(),
+            "--tray-control-stdin must conflict with --debug-state"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "baro-gui",
+                "--open-report",
+                "/tmp/report.json",
+                "--tray-control-stdin",
+            ])
+            .is_err(),
+            "--tray-control-stdin must conflict with --open-report"
+        );
     }
 
     #[test]

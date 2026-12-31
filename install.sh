@@ -106,6 +106,7 @@ mount_point=""
 staged_baro=""
 staged_barod=""
 staged_gui=""
+staged_tray=""
 staged_pair=""
 staged_desktop=""
 staged_icon=""
@@ -116,7 +117,7 @@ cleanup() {
   if [ -n "${mount_point:-}" ] && [ -d "$mount_point" ]; then
     hdiutil detach "$mount_point" >/dev/null 2>&1 || hdiutil detach -force "$mount_point" >/dev/null 2>&1 || true
   fi
-  for tmp_item in "$staged_baro" "$staged_barod" "$staged_gui" "$staged_pair" "$staged_desktop" "$staged_icon"; do
+  for tmp_item in "$staged_baro" "$staged_barod" "$staged_gui" "$staged_tray" "$staged_pair" "$staged_desktop" "$staged_icon"; do
     if [ -n "$tmp_item" ] && [ -e "$tmp_item" ]; then
       rm -f "$tmp_item" || true
     fi
@@ -224,6 +225,14 @@ if [ "$os" = "Linux" ]; then
       exit 1
     fi
   done
+  has_tray_helper=0
+  if [ -e "${pkg_dir}/baro-tray" ] || [ -L "${pkg_dir}/baro-tray" ]; then
+    if [ -L "${pkg_dir}/baro-tray" ] || [ ! -f "${pkg_dir}/baro-tray" ]; then
+      printf "error: extracted archive contains invalid 'baro-tray' entry\n" >&2
+      exit 1
+    fi
+    has_tray_helper=1
+  fi
   has_pair_helper=0
   if [ -e "${pkg_dir}/baro-net-pair" ] || [ -L "${pkg_dir}/baro-net-pair" ]; then
     if [ -L "${pkg_dir}/baro-net-pair" ] || [ ! -f "${pkg_dir}/baro-net-pair" ]; then
@@ -239,6 +248,10 @@ if [ "$os" = "Linux" ]; then
   cp "${pkg_dir}/baro" "$staged_baro" && chmod 755 "$staged_baro"
   cp "${pkg_dir}/barod" "$staged_barod" && chmod 755 "$staged_barod"
   cp "${pkg_dir}/baro-gui" "$staged_gui" && chmod 755 "$staged_gui"
+  if [ "$has_tray_helper" -eq 1 ]; then
+    staged_tray="$(mktemp "${INSTALL_DIR}/.baro-tray.tmp.XXXXXX")"
+    cp "${pkg_dir}/baro-tray" "$staged_tray" && chmod 755 "$staged_tray"
+  fi
   if [ "$has_pair_helper" -eq 1 ]; then
     staged_pair="$(mktemp "${INSTALL_DIR}/.baro-net-pair.tmp.XXXXXX")"
     cp "${pkg_dir}/baro-net-pair" "$staged_pair" && chmod 755 "$staged_pair"
@@ -247,6 +260,9 @@ if [ "$os" = "Linux" ]; then
   mv -f "$staged_baro" "${INSTALL_DIR}/baro" && staged_baro=""
   mv -f "$staged_barod" "${INSTALL_DIR}/barod" && staged_barod=""
   mv -f "$staged_gui" "${INSTALL_DIR}/baro-gui" && staged_gui=""
+  if [ "$has_tray_helper" -eq 1 ]; then
+    mv -f "$staged_tray" "${INSTALL_DIR}/baro-tray" && staged_tray=""
+  fi
   if [ "$has_pair_helper" -eq 1 ]; then
     mv -f "$staged_pair" "${INSTALL_DIR}/baro-net-pair" && staged_pair=""
   fi
@@ -272,11 +288,14 @@ if [ "$os" = "Linux" ]; then
   fi
 
   installed_ver="$("${INSTALL_DIR}/baro" --version)"
-  if [ "$has_pair_helper" -eq 1 ]; then
-    printf 'Installed %s (baro, barod, baro-gui, baro-net-pair) to %s\n' "$installed_ver" "$INSTALL_DIR"
-  else
-    printf 'Installed %s (baro, barod, baro-gui) to %s\n' "$installed_ver" "$INSTALL_DIR"
+  installed_bins="baro, barod, baro-gui"
+  if [ "$has_tray_helper" -eq 1 ]; then
+    installed_bins="${installed_bins}, baro-tray"
   fi
+  if [ "$has_pair_helper" -eq 1 ]; then
+    installed_bins="${installed_bins}, baro-net-pair"
+  fi
+  printf 'Installed %s (%s) to %s\n' "$installed_ver" "$installed_bins" "$INSTALL_DIR"
   if [ "$INSTALL_SERVICE" -eq 1 ]; then
     "${INSTALL_DIR}/baro" server install
   else
@@ -289,6 +308,14 @@ else
   if [ -L "${mount_point}/Baro.app" ] || [ ! -d "${mount_point}/Baro.app" ]; then
     printf 'error: Baro.app directory not found in disk image\n' >&2
     exit 1
+  fi
+  has_mac_tray=0
+  if [ -e "${mount_point}/Baro.app/Contents/MacOS/baro-tray" ] || [ -L "${mount_point}/Baro.app/Contents/MacOS/baro-tray" ]; then
+    if [ -L "${mount_point}/Baro.app/Contents/MacOS/baro-tray" ] || [ ! -f "${mount_point}/Baro.app/Contents/MacOS/baro-tray" ]; then
+      printf 'error: Baro.app contains invalid baro-tray entry\n' >&2
+      exit 1
+    fi
+    has_mac_tray=1
   fi
   if [ -e "${mount_point}/Baro.app/Contents/MacOS/baro-net-pair" ] || [ -L "${mount_point}/Baro.app/Contents/MacOS/baro-net-pair" ]; then
     if [ -L "${mount_point}/Baro.app/Contents/MacOS/baro-net-pair" ] || [ ! -f "${mount_point}/Baro.app/Contents/MacOS/baro-net-pair" ]; then
@@ -327,9 +354,14 @@ else
 
   ln -sf "${app_dir}/Baro.app/Contents/MacOS/baro" "${INSTALL_DIR}/baro"
   ln -sf "${app_dir}/Baro.app/Contents/MacOS/barod" "${INSTALL_DIR}/barod"
+  linked_bins="baro, barod"
+  if [ "$has_mac_tray" -eq 1 ]; then
+    ln -sf "${app_dir}/Baro.app/Contents/MacOS/baro-tray" "${INSTALL_DIR}/baro-tray"
+    linked_bins="baro, barod, baro-tray"
+  fi
 
   installed_ver="$("${INSTALL_DIR}/baro" --version)"
-  printf 'Installed %s to %s/Baro.app and linked baro, barod in %s\n' "$installed_ver" "$app_dir" "$INSTALL_DIR"
+  printf 'Installed %s to %s/Baro.app and linked %s in %s\n' "$installed_ver" "$app_dir" "$linked_bins" "$INSTALL_DIR"
   printf 'Note: macOS builds are currently ad hoc signed. Run this once before first Finder launch:\n'
   printf '  xattr -dr com.apple.quarantine "%s/Baro.app"\n' "$app_dir"
   if [ "$INSTALL_SERVICE" -eq 1 ]; then

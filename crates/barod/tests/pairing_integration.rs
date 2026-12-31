@@ -402,6 +402,7 @@ fn supervisor_recovers_after_suspend_wake_with_explicit_gap_and_upgrades_route()
             upgrade_probe_interval: Duration::from_millis(150),
             gap_threshold_ms: 3_000,
             always_on: false,
+            latest_only: false,
         },
     );
 

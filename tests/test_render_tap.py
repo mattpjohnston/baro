@@ -117,6 +117,7 @@ class RenderTapTests(unittest.TestCase):
             self.assertIn('version "0.1.0-alpha.5"', cask)
             self.assertIn(f'sha256 "{"a" * 64}"', cask)
             self.assertIn('binary "#{appdir}/Baro.app/Contents/MacOS/barod"', cask)
+            self.assertIn('binary "#{appdir}/Baro.app/Contents/MacOS/baro-tray"', cask)
             self.assertIn('launchctl: "com.github.mattpjohnston.barod"', cask)
             self.assertIn(
                 '"~/Library/LaunchAgents/com.github.mattpjohnston.barod.plist"', cask
@@ -129,7 +130,7 @@ class RenderTapTests(unittest.TestCase):
             )
             self.assertNotIn('\n  version "0.1.0-alpha.5"', formula)
             self.assertIn(f'sha256 "{"c" * 64}"', formula)
-            self.assertIn('bin.install "baro", "barod", "baro-gui"', formula)
+            self.assertIn('bin.install "baro", "barod", "baro-gui", "baro-tray"', formula)
             self.assertIn('libexec.install "baro-net-pair"', formula)
             self.assertIn('pkgshare.install "barod.service"', formula)
             self.assertIn("baro server install", formula)

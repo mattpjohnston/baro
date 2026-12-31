@@ -300,13 +300,14 @@ ALLOWED_UNSAFE_FILES = {
     'crates/baro-collectors/src/macos_sys.rs',
     'crates/baro-collectors/src/windows_sys.rs',
     'crates/baro-gui/src/overlay_sys.rs',
-    'crates/baro-gui/src/tray_sys.rs',
+    'crates/baro-tray/src/tray_sys.rs',
 }
 FORBID_UNSAFE_CRATE_ROOTS = [
     'crates/baro-core/src/lib.rs',
     'crates/baro-tui/src/lib.rs',
     'crates/baro-tui/src/main.rs',
     'crates/baro-gui/src/main.rs',
+    'crates/baro-tray/src/main.rs',
     'crates/barod/src/lib.rs',
     'crates/barod/src/main.rs',
 ]
@@ -537,7 +538,7 @@ def check_forbidden_pattern(
 
 check_forbidden_pattern(
     "verifying kernel path reads stay inside baro-collectors...",
-    ["crates/baro-core/src", "crates/baro-tui/src", "crates/baro-gui/src", "crates/barod/src"],
+    ["crates/baro-core/src", "crates/baro-tui/src", "crates/baro-gui/src", "crates/baro-tray/src", "crates/barod/src"],
     r'"/proc|"/sys',
     "kernel path read detected outside baro-collectors in {dir}",
 )
@@ -2455,11 +2456,12 @@ def normal_direct_deps(pkg_name: str) -> set[str]:
     return {d['name'] for d in pkg.get('dependencies', []) if d.get('kind') is None}
 
 transitive_forbidden = {
-    'baro-core': {'baro-collectors', 'baro-tui', 'baro-gui', 'barod', 'ratatui', 'crossterm', 'gpui', 'tokio', 'libc', 'nix'},
-    'baro-collectors': {'baro-tui', 'baro-gui', 'barod', 'ratatui', 'crossterm', 'gpui'},
-    'baro-tui': {'baro-gui', 'gpui'},
+    'baro-core': {'baro-collectors', 'baro-tui', 'baro-gui', 'baro-tray', 'barod', 'ratatui', 'crossterm', 'gpui', 'tokio', 'libc', 'nix'},
+    'baro-collectors': {'baro-tui', 'baro-gui', 'baro-tray', 'barod', 'ratatui', 'crossterm', 'gpui'},
+    'baro-tui': {'baro-gui', 'baro-tray', 'gpui'},
     'baro-gui': {'baro-tui', 'ratatui', 'crossterm'},
-    'barod': {'baro-tui', 'baro-gui', 'ratatui', 'crossterm', 'gpui', 'tokio'},
+    'baro-tray': {'baro-tui', 'baro-gui', 'gpui', 'gpui_platform', 'ratatui', 'crossterm', 'wayland-client', 'x11rb', 'accesskit', 'raw-window-handle'},
+    'barod': {'baro-tui', 'baro-gui', 'baro-tray', 'ratatui', 'crossterm', 'gpui', 'tokio'},
 }
 for pkg_name, forbidden in transitive_forbidden.items():
     found = sorted(normal_transitive_deps(pkg_name) & forbidden)
@@ -2470,6 +2472,7 @@ for pkg_name, forbidden in transitive_forbidden.items():
 direct_forbidden = {
     'baro-tui': {'libc', 'nix', 'nvml-wrapper'},
     'baro-gui': {'baro-collectors', 'libc', 'nix', 'nvml-wrapper', 'tokio'},
+    'baro-tray': {'baro-collectors', 'libc', 'nix', 'nvml-wrapper', 'tokio', 'rusqlite'},
 }
 for pkg_name, forbidden in direct_forbidden.items():
     found = sorted(normal_direct_deps(pkg_name) & forbidden)

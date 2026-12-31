@@ -12,8 +12,8 @@
     {
       "hash": "c8ba0385784caeb5a9c4adb355be4ed89b6e1cb861473500025237777a020865",
       "files": [
-        "crates/baro-gui/src/tray.rs",
-        "crates/baro-gui/tests/gui_state.rs"
+        "crates/baro-gui/tests/gui_state.rs",
+        "crates/baro-tray/src/model.rs"
       ],
       "note": "crc32_ieee / test_crc32"
     },

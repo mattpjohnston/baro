@@ -199,7 +199,7 @@ jobs:
         run: cargo check -p baro-gui --no-default-features --locked
       - name: Run platform-native tests (PR)
         if: github.event_name == 'pull_request'
-        run: cargo test -p baro-collectors -p barod --locked
+        run: cargo test -p baro-collectors -p barod -p baro-tray --locked
       - name: Run native GUI tests (PR)
         if: >-
           github.event_name == 'pull_request' && (

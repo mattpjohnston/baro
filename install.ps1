@@ -140,6 +140,10 @@
                 throw "Extracted package is missing $exe."
             }
         }
+        $TrayHelperPath = Join-Path $PkgDir "baro-tray.exe"
+        if ((Test-Path $TrayHelperPath) -and -not (Test-Path $TrayHelperPath -PathType Leaf)) {
+            throw "Extracted package contains invalid baro-tray.exe entry."
+        }
         $PairHelperPath = Join-Path $PkgDir "baro-net-pair.exe"
         if ((Test-Path $PairHelperPath) -and -not (Test-Path $PairHelperPath -PathType Leaf)) {
             throw "Extracted package contains invalid baro-net-pair.exe entry."
