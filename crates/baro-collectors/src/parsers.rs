@@ -1032,6 +1032,37 @@ pub fn macos_storage_busy_pct(total_time_ns: u64, dt_secs: f64) -> Percent {
     }
 }
 
+/// Converts per-process macOS `rusage_info_v4.ri_runnable_time` and CPU tick deltas over `dt_ns`
+/// into an average runnable thread count using the Mach `timebase` ratio `(numer, denom)`.
+///
+/// Floors the runnable tick delta at `cur_cpu_ticks.saturating_sub(prev_cpu_ticks)` so kernels
+/// reporting zero `ri_runnable_time` still count actively executing threads.
+#[must_use]
+pub fn compute_macos_runnable_threads_avg(
+    prev_runnable_ticks: u64,
+    cur_runnable_ticks: u64,
+    prev_cpu_ticks: u64,
+    cur_cpu_ticks: u64,
+    dt_ns: f64,
+    timebase: (u32, u32),
+) -> f64 {
+    if !dt_ns.is_finite() || dt_ns <= 1_000_000.0 {
+        return 0.0;
+    }
+    let d_run = cur_runnable_ticks.saturating_sub(prev_runnable_ticks);
+    let d_cpu = cur_cpu_ticks.saturating_sub(prev_cpu_ticks);
+    let effective_ticks = d_run.max(d_cpu);
+    let numer = f64::from(timebase.0.max(1));
+    let denom = f64::from(timebase.1.max(1));
+    let run_ns = (effective_ticks as f64) * numer / denom;
+    let avg = run_ns / dt_ns;
+    if avg.is_finite() && avg > 0.0 {
+        avg
+    } else {
+        0.0
+    }
+}
+
 /// Darwin `if_msghdr2` routing structure size and field offsets for `NET_RT_IFLIST2` parsing.
 pub mod macos_iflist2_abi {
     pub const IF_MSGHDR2_SIZE: usize = 160;

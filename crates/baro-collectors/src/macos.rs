@@ -1,7 +1,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use baro_core::collector::{CollectError, Collector};
 use baro_core::types::{
@@ -10,14 +10,24 @@ use baro_core::types::{
 };
 
 use crate::macos_sys::{
-    self, HidTempSampler, IoReportSampler, MachHostPort, MacosBlockDevRaw, MacosCpuTicksRaw,
-    MacosGpuRaw, MacosProcRaw, SmcSampler,
+    self, GpuAcceleratorCache, HidTempSampler, IoReportSampler, MachHostPort, MacosBlockDevRaw,
+    MacosCpuTicksRaw, MacosGpuRaw, MacosProcBsdLite, MacosProcProbe, MacosProcRaw, MacosProcRusage,
+    SmcSampler, StorageDriverCache, SysctlMib,
 };
 use crate::parsers::{
     CpuStatRaw, CpuTicks, NetIfaceRaw, compute_macos_memory_breakdown,
-    compute_macos_memory_pressure, macos_storage_busy_pct, resolve_macos_cpu_power_w,
-    usable_ioreport_cpu_power_w,
+    compute_macos_memory_pressure, compute_macos_runnable_threads_avg, macos_storage_busy_pct,
+    resolve_macos_cpu_power_w, usable_ioreport_cpu_power_w,
 };
+
+const THERMAL_FAN_POLL_INTERVAL: Duration = Duration::from_millis(3_850);
+const POWER_FALLBACK_POLL_INTERVAL: Duration = Duration::from_millis(2_850);
+const WARM_BSD_REFRESH_TICKS: u64 = 30;
+const DENIED_RECHECK_TICKS: u64 = 30;
+const IDLE_STREAK_THRESHOLD: u8 = 2;
+const IDLE_RUSAGE_STAGGER_TICKS: u64 = 4;
+const ACTIVE_CWD_REFRESH_TICKS: u64 = 15;
+const IDLE_CWD_REFRESH_TICKS: u64 = 30;
 
 #[derive(Debug, Clone)]
 struct CachedMacosProcMeta {
@@ -25,8 +35,41 @@ struct CachedMacosProcMeta {
     cmdline: Arc<str>,
     cwd: Option<Arc<str>>,
     session_tag: Option<Arc<str>>,
+    uuid: Option<[u8; 16]>,
     cwd_denied: bool,
     last_refresh_tick: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CachedMacosProcIdent {
+    pid: u32,
+    ppid: u32,
+    start_tvsec: u64,
+    start_tvusec: u64,
+    start_abstime: u64,
+    uuid: [u8; 16],
+    name_buf: [u8; 32],
+    name_len: u8,
+    last_rss_bytes: u64,
+    idle_streak: u8,
+    next_idle_poll_tick: u64,
+    next_bsd_refresh_tick: u64,
+}
+
+#[derive(Debug, Clone)]
+enum DeniedMacosPid {
+    Unreadable {
+        next_recheck_tick: u64,
+    },
+    BsdOnly {
+        raw: MacosProcRaw,
+        next_recheck_tick: u64,
+    },
+}
+
+fn staggered_tick(now_tick: u64, interval: u64, pid: u32) -> u64 {
+    let spread = u64::from(pid) % interval.max(1);
+    now_tick.saturating_add(interval).saturating_add(spread)
 }
 
 type ProcKey = (u32, u64, u64);
@@ -61,6 +104,11 @@ pub struct MacosCollector {
     ioreport: LazyProbe<IoReportSampler>,
     hid_temps: LazyProbe<HidTempSampler>,
     smc: LazyProbe<SmcSampler>,
+    storage_cache: StorageDriverCache,
+    gpu_cache: GpuAcceleratorCache,
+    memstatus_mib: Option<SysctlMib>,
+    vm_pressure_mib: Option<SysctlMib>,
+    boottime_secs: Option<u64>,
     timebase: (u32, u32),
     page_size_bytes: u64,
     total_mem_bytes: u64,
@@ -72,10 +120,18 @@ pub struct MacosCollector {
     prev_disks: Option<(HashMap<u64, MacosBlockDevRaw>, Instant)>,
     prev_net: Option<(HashMap<String, NetIfaceRaw>, Instant)>,
     network_tracker: baro_core::network::NetworkTracker,
+    cached_thermals: Option<(macos_sys::MacosTempsRaw, Option<u32>, Instant)>,
+    cached_smc_cpu_power: Option<(Option<(f32, crate::parsers::MacosSmcPowerDomain)>, Instant)>,
     prev_proc_cpu: HashMap<ProcKey, (u64, Instant)>,
     prev_proc_io: HashMap<ProcKey, (u64, Instant)>,
+    prev_proc_runnable: HashMap<ProcKey, (u64, Instant)>,
+    proc_ident: HashMap<i32, CachedMacosProcIdent>,
     proc_meta: HashMap<ProcKey, CachedMacosProcMeta>,
-    denied_pids: HashSet<i32>,
+    denied_pids: HashMap<i32, DeniedMacosPid>,
+    pids_scratch: Vec<i32>,
+    seen_pids_scratch: HashSet<i32>,
+    live_keys_scratch: HashSet<ProcKey>,
+    net_scratch: Vec<u8>,
     procargs_scratch: Vec<u8>,
     last_cpu_power_outcome: crate::MacosPowerOutcome,
 }
@@ -87,7 +143,7 @@ const _: fn() = || {
 
 impl MacosCollector {
     fn collect_network(&mut self, start: Instant) -> NetworkMetrics {
-        let net_raw = macos_sys::read_net_ifaces();
+        let net_raw = macos_sys::read_net_ifaces_with_scratch(&mut self.net_scratch);
         let (mut network, next_net) = compute_net_deltas(self.prev_net.as_ref(), &net_raw, start);
         network.evidence = if let Some((previous, time)) = &self.prev_net {
             self.network_tracker.observe(
@@ -104,7 +160,7 @@ impl MacosCollector {
         network
     }
 
-    /// Initializes fast macOS hardware metadata (`timebase`, `pagesize`, `hw.memsize`).
+    /// Initializes fast macOS hardware metadata (`timebase`, `pagesize`, `hw.memsize`, `KERN_BOOTTIME`).
     #[must_use]
     pub fn new() -> Self {
         let timebase = macos_sys::mach_timebase();
@@ -126,6 +182,11 @@ impl MacosCollector {
             ioreport: LazyProbe::Unprobed,
             hid_temps: LazyProbe::Unprobed,
             smc: LazyProbe::Unprobed,
+            storage_cache: StorageDriverCache::default(),
+            gpu_cache: GpuAcceleratorCache::default(),
+            memstatus_mib: SysctlMib::resolve(c"kern.memorystatus_level"),
+            vm_pressure_mib: SysctlMib::resolve(c"kern.memorystatus_vm_pressure_level"),
+            boottime_secs: macos_sys::sysctl_boottime_secs(),
             timebase,
             page_size_bytes,
             total_mem_bytes,
@@ -137,10 +198,18 @@ impl MacosCollector {
             prev_disks: None,
             prev_net: None,
             network_tracker: baro_core::network::NetworkTracker::default(),
+            cached_thermals: None,
+            cached_smc_cpu_power: None,
             prev_proc_cpu: HashMap::with_capacity(256),
             prev_proc_io: HashMap::with_capacity(256),
+            prev_proc_runnable: HashMap::with_capacity(256),
+            proc_ident: HashMap::with_capacity(512),
             proc_meta: HashMap::with_capacity(256),
-            denied_pids: HashSet::with_capacity(256),
+            denied_pids: HashMap::with_capacity(256),
+            pids_scratch: Vec::with_capacity(1024),
+            seen_pids_scratch: HashSet::with_capacity(1024),
+            live_keys_scratch: HashSet::with_capacity(512),
+            net_scratch: Vec::with_capacity(16_384),
             procargs_scratch: Vec::with_capacity(16_384),
             last_cpu_power_outcome: crate::MacosPowerOutcome::Priming,
         }
@@ -190,8 +259,8 @@ impl MacosCollector {
             now,
         );
         let (swap_total, swap_used) = macos_sys::sysctl_swap_usage().unwrap_or((0, 0));
-        let memstatus = macos_sys::sysctl_i32(c"kern.memorystatus_level");
-        let vm_press = macos_sys::sysctl_i32(c"kern.memorystatus_vm_pressure_level");
+        let memstatus = self.memstatus_mib.as_ref().and_then(SysctlMib::read_i32);
+        let vm_press = self.vm_pressure_mib.as_ref().and_then(SysctlMib::read_i32);
         let pressure_pct = compute_macos_memory_pressure(
             memstatus,
             vm_press,
@@ -223,44 +292,81 @@ impl MacosCollector {
         macos_sys::MacosTempsRaw,
         Option<u32>,
     ) {
-        let power_raw = self
-            .ioreport
-            .get_mut_or_init(IoReportSampler::try_new)
-            .map_or_default(|sampler| sampler.sample_watts(now));
+        let (ioreport_state, power_raw) =
+            match self.ioreport.get_mut_or_init(IoReportSampler::try_new) {
+                Some(sampler) => {
+                    let (raw, refreshed) = sampler.sample_watts(now);
+                    let state = if raw.priming {
+                        IoReportPowerState::Priming
+                    } else if usable_ioreport_cpu_power_w(raw.cpu_w, raw.cpu_alive).is_some() {
+                        IoReportPowerState::ActiveCpu
+                    } else {
+                        IoReportPowerState::ActiveNoCpu { refreshed }
+                    };
+                    (state, raw)
+                }
+                None => (
+                    IoReportPowerState::Unavailable,
+                    macos_sys::MacosPowerRaw::default(),
+                ),
+            };
 
-        let mut temps = macos_sys::MacosTempsRaw::default();
-        let mut smc_cpu_power = None;
-        let fan_rpm = if let Some(smc) = self.smc.get_mut_or_init(SmcSampler::try_new) {
-            temps.cpu_celsius = smc.read_cpu_temp_c();
-            if let Some((avg_gpu, max_gpu)) = smc.read_gpu_temp_c() {
-                temps.gpu_celsius = Some(avg_gpu);
-                temps.gpu_junction = Some(max_gpu);
+        let plan = plan_power_and_thermals(
+            now,
+            self.cached_thermals.as_ref().map(|&(_, _, at)| at),
+            self.cached_smc_cpu_power.as_ref().map(|&(_, at)| at),
+            ioreport_state,
+        );
+
+        let (temps, fan_rpm) = if plan.refresh_thermals {
+            let mut temps = macos_sys::MacosTempsRaw::default();
+            let fan_rpm = if let Some(smc) = self.smc.get_mut_or_init(SmcSampler::try_new) {
+                temps.cpu_celsius = smc.read_cpu_temp_c();
+                if let Some((avg_gpu, max_gpu)) = smc.read_gpu_temp_c() {
+                    temps.gpu_celsius = Some(avg_gpu);
+                    temps.gpu_junction = Some(max_gpu);
+                }
+                smc.read_fan_rpm()
+            } else {
+                None
+            };
+
+            let missing_cpu = temps.cpu_celsius.is_none();
+            let need_gpu = temps.gpu_celsius.is_none();
+            if missing_cpu || need_gpu {
+                let hid = self
+                    .hid_temps
+                    .get_mut_or_init(HidTempSampler::try_new)
+                    .map_or_default(|sampler| sampler.sample_temps(missing_cpu, need_gpu));
+                if missing_cpu {
+                    temps.cpu_celsius = hid.cpu_celsius;
+                }
+                if need_gpu {
+                    temps.gpu_celsius = hid.gpu_celsius;
+                    temps.gpu_junction = hid.gpu_junction;
+                }
             }
-            if !power_raw.priming
-                && usable_ioreport_cpu_power_w(power_raw.cpu_w, power_raw.cpu_alive).is_none()
-            {
-                smc_cpu_power = smc.read_cpu_power_w();
-            }
-            smc.read_fan_rpm()
+            self.cached_thermals = Some((temps, fan_rpm, now));
+            (temps, fan_rpm)
+        } else if let Some((temps, fan_rpm, _)) = self.cached_thermals {
+            (temps, fan_rpm)
         } else {
-            None
+            (macos_sys::MacosTempsRaw::default(), None)
         };
 
-        let missing_cpu = temps.cpu_celsius.is_none();
-        let need_gpu = temps.gpu_celsius.is_none();
-        if missing_cpu || need_gpu {
-            let hid = self
-                .hid_temps
-                .get_mut_or_init(HidTempSampler::try_new)
-                .map_or_default(|sampler| sampler.sample_temps(missing_cpu, need_gpu));
-            if missing_cpu {
-                temps.cpu_celsius = hid.cpu_celsius;
-            }
-            if need_gpu {
-                temps.gpu_celsius = hid.gpu_celsius;
-                temps.gpu_junction = hid.gpu_junction;
-            }
-        }
+        let smc_cpu_power = if !plan.need_smc_power {
+            self.cached_smc_cpu_power = None;
+            None
+        } else if plan.refresh_smc_power {
+            let reading = self
+                .smc
+                .get_mut_or_init(SmcSampler::try_new)
+                .and_then(SmcSampler::read_cpu_power_w);
+            self.cached_smc_cpu_power = Some((reading, now));
+            reading
+        } else {
+            self.cached_smc_cpu_power.and_then(|(reading, _)| reading)
+        };
 
         let cpu_power_w = if power_raw.priming {
             self.last_cpu_power_outcome = crate::MacosPowerOutcome::Priming;
@@ -328,7 +434,7 @@ impl Collector for MacosCollector {
         let memory = self.collect_memory_metrics(start)?;
         let (cpu_power_w, gpu_power_w, temps, fan_rpm) = self.collect_power_and_thermals(start);
 
-        let raw_gpus = macos_sys::read_gpu_accelerators();
+        let raw_gpus = self.gpu_cache.read(start);
         let gpus = build_gpu_metrics(
             raw_gpus,
             self.total_mem_bytes,
@@ -338,27 +444,38 @@ impl Collector for MacosCollector {
             fan_rpm,
         );
 
-        let disk_raw = macos_sys::read_storage_drivers();
+        let disk_raw = self.storage_cache.read(start);
         let (storage, next_disks) = compute_disk_deltas(self.prev_disks.as_ref(), &disk_raw, start);
         self.prev_disks = Some((next_disks, start));
 
         let network = self.collect_network(start);
 
+        macos_sys::list_all_pids_into(&mut self.pids_scratch);
         let mut proc_ctx = MacosProcCtx {
             prev_cpu: &mut self.prev_proc_cpu,
             prev_io: &mut self.prev_proc_io,
+            prev_runnable: &mut self.prev_proc_runnable,
+            proc_ident: &mut self.proc_ident,
             meta_cache: &mut self.proc_meta,
             denied_pids: &mut self.denied_pids,
+            seen_pids: &mut self.seen_pids_scratch,
+            live_keys: &mut self.live_keys_scratch,
             procargs_scratch: &mut self.procargs_scratch,
             euid: self.euid,
             timebase: self.timebase,
             tick_counter: self.tick_counter,
             now: start,
         };
-        let (processes, run_queue_len) = collect_macos_processes(&mut proc_ctx);
+        let (processes, run_queue_len) = collect_macos_processes_with(
+            &mut proc_ctx,
+            &self.pids_scratch,
+            macos_sys::read_proc_rusage,
+            macos_sys::read_proc_bsd_refresh,
+            macos_sys::read_proc_sample_cold,
+        );
 
         let (host_id, os_name, hardware_summary) = self.host_identity(cpu_cores);
-        let uptime_secs = macos_sys::sysctl_boottime_secs().map_or(0, |boot| {
+        let uptime_secs = self.boottime_secs.map_or(0, |boot| {
             let now_secs = timestamp_ms / 1000;
             now_secs.saturating_sub(boot)
         });
@@ -662,11 +779,56 @@ fn compute_net_deltas(
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IoReportPowerState {
+    Priming,
+    ActiveCpu,
+    ActiveNoCpu { refreshed: bool },
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PowerThermalPlan {
+    refresh_thermals: bool,
+    need_smc_power: bool,
+    refresh_smc_power: bool,
+}
+
+fn plan_power_and_thermals(
+    now: Instant,
+    cached_thermals_at: Option<Instant>,
+    cached_smc_power_at: Option<Instant>,
+    ioreport: IoReportPowerState,
+) -> PowerThermalPlan {
+    let refresh_thermals =
+        cached_thermals_at.is_none_or(|at| now.duration_since(at) >= THERMAL_FAN_POLL_INTERVAL);
+    let (need_smc_power, refresh_smc_power) = match ioreport {
+        IoReportPowerState::Priming | IoReportPowerState::ActiveCpu => (false, false),
+        IoReportPowerState::ActiveNoCpu { refreshed } => {
+            (true, refreshed || cached_smc_power_at.is_none())
+        }
+        IoReportPowerState::Unavailable => (
+            true,
+            cached_smc_power_at
+                .is_none_or(|at| now.duration_since(at) >= POWER_FALLBACK_POLL_INTERVAL),
+        ),
+    };
+    PowerThermalPlan {
+        refresh_thermals,
+        need_smc_power,
+        refresh_smc_power,
+    }
+}
+
 struct MacosProcCtx<'a> {
     prev_cpu: &'a mut HashMap<ProcKey, (u64, Instant)>,
     prev_io: &'a mut HashMap<ProcKey, (u64, Instant)>,
+    prev_runnable: &'a mut HashMap<ProcKey, (u64, Instant)>,
+    proc_ident: &'a mut HashMap<i32, CachedMacosProcIdent>,
     meta_cache: &'a mut HashMap<ProcKey, CachedMacosProcMeta>,
-    denied_pids: &'a mut HashSet<i32>,
+    denied_pids: &'a mut HashMap<i32, DeniedMacosPid>,
+    seen_pids: &'a mut HashSet<i32>,
+    live_keys: &'a mut HashSet<ProcKey>,
     procargs_scratch: &'a mut Vec<u8>,
     euid: u32,
     timebase: (u32, u32),
@@ -674,46 +836,332 @@ struct MacosProcCtx<'a> {
     now: Instant,
 }
 
-fn collect_macos_processes(ctx: &mut MacosProcCtx<'_>) -> (Vec<ProcessSample>, u32) {
-    let raw_pids = macos_sys::list_all_pids();
-    collect_macos_processes_with(ctx, &raw_pids, macos_sys::read_proc_sample)
+#[derive(Clone, Copy)]
+enum RunnableContrib {
+    Warm(f64),
+    Cold(u32),
 }
 
-fn collect_macos_processes_with<F>(
+struct BuiltProcSample {
+    sample: ProcessSample,
+    contrib: RunnableContrib,
+    quiet: bool,
+}
+
+enum WarmRusageOutcome {
+    Hit(ProcessSample, RunnableContrib),
+    SkippedDuplicate,
+    Miss,
+}
+
+fn build_skipped_idle_sample(
+    ctx: &mut MacosProcCtx<'_>,
+    cached: CachedMacosProcIdent,
+) -> WarmRusageOutcome {
+    let Some(pid) = Pid::new(cached.pid) else {
+        return WarmRusageOutcome::Miss;
+    };
+    let key: ProcKey = (cached.pid, cached.start_tvsec, cached.start_tvusec);
+    let Some(meta) = ctx.meta_cache.get(&key) else {
+        return WarmRusageOutcome::Miss;
+    };
+    if !ctx.live_keys.insert(key) {
+        return WarmRusageOutcome::SkippedDuplicate;
+    }
+    let sample = ProcessSample {
+        pid,
+        ppid: cached.ppid,
+        name: Arc::clone(&meta.name),
+        cmdline: Arc::clone(&meta.cmdline),
+        cwd: meta.cwd.clone(),
+        session_tag: meta.session_tag.clone(),
+        cpu_pct: NonNegF32::ZERO,
+        rss: Bytes(cached.last_rss_bytes),
+        vram: Bytes(0),
+        io_bytes_per_sec: 0,
+    };
+    WarmRusageOutcome::Hit(sample, RunnableContrib::Warm(0.0))
+}
+
+fn push_sample(
+    samples: &mut Vec<ProcessSample>,
+    warm_runnable: &mut f64,
+    cold_runnable: &mut u32,
+    sample: ProcessSample,
+    contrib: RunnableContrib,
+) {
+    match contrib {
+        RunnableContrib::Warm(v) => *warm_runnable += v,
+        RunnableContrib::Cold(v) => *cold_runnable = cold_runnable.saturating_add(v),
+    }
+    samples.push(sample);
+}
+
+fn try_warm_denied(
+    ctx: &mut MacosProcCtx<'_>,
+    pid_raw: i32,
+    samples: &mut Vec<ProcessSample>,
+) -> bool {
+    if ctx.euid == 0 {
+        return false;
+    }
+    let Some(denied) = ctx.denied_pids.get(&pid_raw) else {
+        return false;
+    };
+    match denied {
+        DeniedMacosPid::Unreadable { next_recheck_tick }
+            if ctx.tick_counter < *next_recheck_tick =>
+        {
+            true
+        }
+        DeniedMacosPid::BsdOnly {
+            raw,
+            next_recheck_tick,
+        } if ctx.tick_counter < *next_recheck_tick => {
+            let cached_raw = raw.clone();
+            if let Some(built) = build_proc_sample(ctx, pid_raw, &cached_raw, None, None) {
+                samples.push(built.sample);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn update_idle_schedule(cached: &mut CachedMacosProcIdent, tick_counter: u64, quiet: bool) {
+    if quiet {
+        cached.idle_streak = cached.idle_streak.saturating_add(1);
+        cached.next_idle_poll_tick = match cached.idle_streak.cmp(&IDLE_STREAK_THRESHOLD) {
+            std::cmp::Ordering::Equal => {
+                let spread = 1 + (u64::from(cached.pid) % IDLE_RUSAGE_STAGGER_TICKS);
+                tick_counter.saturating_add(spread)
+            }
+            std::cmp::Ordering::Greater => tick_counter.saturating_add(IDLE_RUSAGE_STAGGER_TICKS),
+            std::cmp::Ordering::Less => tick_counter.saturating_add(1),
+        };
+    } else {
+        cached.idle_streak = 0;
+        cached.next_idle_poll_tick = tick_counter.saturating_add(1);
+    }
+}
+
+fn try_warm_rusage<FR, FB>(
+    ctx: &mut MacosProcCtx<'_>,
+    pid_raw: i32,
+    read_rusage: &mut FR,
+    read_bsd_refresh: &mut FB,
+) -> WarmRusageOutcome
+where
+    FR: FnMut(i32) -> Option<MacosProcRusage>,
+    FB: FnMut(i32) -> Option<MacosProcBsdLite>,
+{
+    let Some(mut cached) = ctx.proc_ident.get(&pid_raw).copied() else {
+        return WarmRusageOutcome::Miss;
+    };
+    if cached.idle_streak >= IDLE_STREAK_THRESHOLD
+        && ctx.tick_counter < cached.next_idle_poll_tick
+        && ctx.tick_counter < cached.next_bsd_refresh_tick
+    {
+        let skipped = build_skipped_idle_sample(ctx, cached);
+        if !matches!(skipped, WarmRusageOutcome::Miss) {
+            return skipped;
+        }
+    }
+    if let Some(ru) = read_rusage(pid_raw)
+        && ru.exit_abstime == 0
+        && ru.start_abstime != 0
+        && ru.start_abstime == cached.start_abstime
+        && ru.uuid == cached.uuid
+    {
+        let mut refreshed_ok = true;
+        if ctx.tick_counter >= cached.next_bsd_refresh_tick {
+            match read_bsd_refresh(pid_raw) {
+                Some(bsd)
+                    if !bsd.is_zombie
+                        && bsd.pid == cached.pid
+                        && bsd.start_tvsec == cached.start_tvsec
+                        && bsd.start_tvusec == cached.start_tvusec =>
+                {
+                    cached.ppid = bsd.ppid;
+                    cached.name_buf = bsd.name_buf;
+                    cached.name_len = bsd.name_len;
+                    cached.next_bsd_refresh_tick =
+                        ctx.tick_counter.saturating_add(WARM_BSD_REFRESH_TICKS);
+                }
+                _ => refreshed_ok = false,
+            }
+        }
+        if refreshed_ok {
+            let raw = MacosProcRaw::from_cached_rusage(
+                (cached.pid, cached.start_tvsec, cached.start_tvusec),
+                cached.ppid,
+                cached.name_buf,
+                cached.name_len,
+                &ru,
+            );
+            return match build_proc_sample(
+                ctx,
+                pid_raw,
+                &raw,
+                Some(ru.runnable_time_raw),
+                Some(ru.uuid),
+            ) {
+                Some(built) => {
+                    let quiet = built.quiet && ru.rss_bytes == cached.last_rss_bytes;
+                    cached.last_rss_bytes = ru.rss_bytes;
+                    update_idle_schedule(&mut cached, ctx.tick_counter, quiet);
+                    ctx.proc_ident.insert(pid_raw, cached);
+                    WarmRusageOutcome::Hit(built.sample, built.contrib)
+                }
+                None => WarmRusageOutcome::SkippedDuplicate,
+            };
+        }
+    }
+    ctx.proc_ident.remove(&pid_raw);
+    WarmRusageOutcome::Miss
+}
+
+fn apply_cold_probe(
+    ctx: &mut MacosProcCtx<'_>,
+    pid_raw: i32,
+    probe: MacosProcProbe,
+) -> Option<(ProcessSample, RunnableContrib)> {
+    let pid_u32 = pid_raw.cast_unsigned();
+    match probe {
+        MacosProcProbe::Gone => {
+            ctx.proc_ident.remove(&pid_raw);
+            ctx.denied_pids.remove(&pid_raw);
+            None
+        }
+        MacosProcProbe::DeniedUnreadable => {
+            ctx.proc_ident.remove(&pid_raw);
+            if ctx.euid != 0 {
+                ctx.denied_pids.insert(
+                    pid_raw,
+                    DeniedMacosPid::Unreadable {
+                        next_recheck_tick: staggered_tick(
+                            ctx.tick_counter,
+                            DENIED_RECHECK_TICKS,
+                            pid_u32,
+                        ),
+                    },
+                );
+            }
+            None
+        }
+        MacosProcProbe::Sample { raw, rusage } => {
+            if raw.task_denied && ctx.euid != 0 {
+                ctx.proc_ident.remove(&pid_raw);
+                ctx.denied_pids.insert(
+                    pid_raw,
+                    DeniedMacosPid::BsdOnly {
+                        raw: raw.clone(),
+                        next_recheck_tick: staggered_tick(
+                            ctx.tick_counter,
+                            DENIED_RECHECK_TICKS,
+                            pid_u32,
+                        ),
+                    },
+                );
+            } else {
+                ctx.denied_pids.remove(&pid_raw);
+                if let Some(ru) = rusage
+                    && ru.exit_abstime == 0
+                    && ru.start_abstime != 0
+                {
+                    let (name_buf, name_len) = raw.name_bytes();
+                    ctx.proc_ident.insert(
+                        pid_raw,
+                        CachedMacosProcIdent {
+                            pid: raw.pid,
+                            ppid: raw.ppid,
+                            start_tvsec: raw.start_tvsec,
+                            start_tvusec: raw.start_tvusec,
+                            start_abstime: ru.start_abstime,
+                            uuid: ru.uuid,
+                            name_buf,
+                            name_len,
+                            last_rss_bytes: ru.rss_bytes,
+                            idle_streak: 0,
+                            next_idle_poll_tick: ctx.tick_counter.saturating_add(1),
+                            next_bsd_refresh_tick: staggered_tick(
+                                ctx.tick_counter,
+                                WARM_BSD_REFRESH_TICKS,
+                                raw.pid,
+                            ),
+                        },
+                    );
+                } else {
+                    ctx.proc_ident.remove(&pid_raw);
+                }
+            }
+            let runnable_time = rusage.map(|ru| ru.runnable_time_raw);
+            let uuid = rusage.map(|ru| ru.uuid);
+            build_proc_sample(ctx, pid_raw, &raw, runnable_time, uuid)
+                .map(|built| (built.sample, built.contrib))
+        }
+    }
+}
+
+fn collect_macos_processes_with<FR, FB, FC>(
     ctx: &mut MacosProcCtx<'_>,
     raw_pids: &[i32],
-    mut read_proc: F,
+    mut read_rusage: FR,
+    mut read_bsd_refresh: FB,
+    mut read_cold: FC,
 ) -> (Vec<ProcessSample>, u32)
 where
-    F: FnMut(i32, bool, u32) -> Option<MacosProcRaw>,
+    FR: FnMut(i32) -> Option<MacosProcRusage>,
+    FB: FnMut(i32) -> Option<MacosProcBsdLite>,
+    FC: FnMut(i32, u32) -> MacosProcProbe,
 {
-    let mut seen_pids = HashSet::with_capacity(raw_pids.len());
-    let mut live_keys = HashSet::with_capacity(raw_pids.len());
-    let mut next_denied = HashSet::with_capacity(ctx.denied_pids.len().max(64));
+    ctx.seen_pids.clear();
+    ctx.live_keys.clear();
     let mut samples = Vec::with_capacity(raw_pids.len());
-    let mut run_queue_len = 0_u32;
+    let mut warm_runnable_threads = 0.0_f64;
+    let mut cold_runnable_threads = 0_u32;
 
     for &pid_raw in raw_pids {
-        if pid_raw <= 0 || !seen_pids.insert(pid_raw) {
+        if pid_raw <= 0 || !ctx.seen_pids.insert(pid_raw) {
             continue;
         }
-        let skip_privileged = ctx.denied_pids.contains(&pid_raw);
-        let Some(raw) = read_proc(pid_raw, skip_privileged, ctx.euid) else {
+        if try_warm_denied(ctx, pid_raw, &mut samples) {
             continue;
-        };
-        if raw.task_denied {
-            let _ = next_denied.insert(pid_raw);
         }
-        if let Some(sample) = build_proc_sample(ctx, pid_raw, &raw, &mut live_keys) {
-            run_queue_len = run_queue_len.saturating_add(raw.runnable_threads);
-            samples.push(sample);
+        match try_warm_rusage(ctx, pid_raw, &mut read_rusage, &mut read_bsd_refresh) {
+            WarmRusageOutcome::Hit(sample, contrib) => {
+                push_sample(
+                    &mut samples,
+                    &mut warm_runnable_threads,
+                    &mut cold_runnable_threads,
+                    sample,
+                    contrib,
+                );
+                continue;
+            }
+            WarmRusageOutcome::SkippedDuplicate => continue,
+            WarmRusageOutcome::Miss => {}
+        }
+        let probe = read_cold(pid_raw, ctx.euid);
+        if let Some((sample, contrib)) = apply_cold_probe(ctx, pid_raw, probe) {
+            push_sample(
+                &mut samples,
+                &mut warm_runnable_threads,
+                &mut cold_runnable_threads,
+                sample,
+                contrib,
+            );
         }
     }
 
-    *ctx.denied_pids = next_denied;
-    ctx.prev_cpu.retain(|k, _| live_keys.contains(k));
-    ctx.prev_io.retain(|k, _| live_keys.contains(k));
-    ctx.meta_cache.retain(|k, _| live_keys.contains(k));
+    ctx.proc_ident.retain(|p, _| ctx.seen_pids.contains(p));
+    ctx.denied_pids.retain(|p, _| ctx.seen_pids.contains(p));
+    ctx.prev_cpu.retain(|k, _| ctx.live_keys.contains(k));
+    ctx.prev_io.retain(|k, _| ctx.live_keys.contains(k));
+    ctx.prev_runnable.retain(|k, _| ctx.live_keys.contains(k));
+    ctx.meta_cache.retain(|k, _| ctx.live_keys.contains(k));
+    let run_queue_len =
+        (warm_runnable_threads.max(0.0).round() as u32).saturating_add(cold_runnable_threads);
     (samples, run_queue_len)
 }
 
@@ -739,88 +1187,140 @@ fn build_proc_sample(
     ctx: &mut MacosProcCtx<'_>,
     pid_i32: i32,
     raw: &MacosProcRaw,
-    live_keys: &mut HashSet<ProcKey>,
-) -> Option<ProcessSample> {
+    runnable_time_raw: Option<u64>,
+    uuid_opt: Option<[u8; 16]>,
+) -> Option<BuiltProcSample> {
     let pid = Pid::new(raw.pid)?;
     let key: ProcKey = (raw.pid, raw.start_tvsec, raw.start_tvusec);
-    if !live_keys.insert(key) {
+    if !ctx.live_keys.insert(key) {
         return None;
     }
 
-    let cpu_pct = match raw.cpu_time_raw {
+    let (prev_cpu_sample, cpu_pct) = match raw.cpu_time_raw {
         Some(cur_raw) => match ctx.prev_cpu.insert(key, (cur_raw, ctx.now)) {
-            Some((prev_raw, prev_at)) => {
-                compute_mach_cpu_pct(prev_raw, cur_raw, prev_at, ctx.now, ctx.timebase)
-            }
-            None => NonNegF32::ZERO,
+            Some((prev_raw, prev_at)) => (
+                Some((prev_raw, prev_at)),
+                compute_mach_cpu_pct(prev_raw, cur_raw, prev_at, ctx.now, ctx.timebase),
+            ),
+            None => (None, NonNegF32::ZERO),
         },
-        None => NonNegF32::ZERO,
+        None => (None, NonNegF32::ZERO),
+    };
+    let cpu_quiet = matches!(
+        (prev_cpu_sample, raw.cpu_time_raw),
+        (Some((prev_cpu, _)), Some(cur_cpu)) if cur_cpu == prev_cpu
+    );
+
+    let runnable_contrib = if let Some(cur_run) = runnable_time_raw {
+        let prev_run = ctx.prev_runnable.insert(key, (cur_run, ctx.now));
+        match (prev_run, prev_cpu_sample, raw.cpu_time_raw) {
+            (Some((prev_run_val, run_at)), Some((prev_cpu_val, cpu_at)), Some(cur_cpu_val))
+                if run_at == cpu_at =>
+            {
+                let dt_ns = ctx.now.duration_since(run_at).as_secs_f64() * 1_000_000_000.0;
+                RunnableContrib::Warm(compute_macos_runnable_threads_avg(
+                    prev_run_val,
+                    cur_run,
+                    prev_cpu_val,
+                    cur_cpu_val,
+                    dt_ns,
+                    ctx.timebase,
+                ))
+            }
+            _ => RunnableContrib::Cold(raw.runnable_threads),
+        }
+    } else {
+        ctx.prev_runnable.remove(&key);
+        RunnableContrib::Cold(raw.runnable_threads)
     };
 
-    let io_bytes_per_sec = match raw.io_bytes_total {
+    let (prev_io_sample, io_bytes_per_sec) = match raw.io_bytes_total {
         Some(total_io) => match ctx.prev_io.insert(key, (total_io, ctx.now)) {
             Some((prev_io, prev_at)) => {
                 let dt = ctx.now.duration_since(prev_at).as_secs_f64();
-                if dt > 0.001 {
+                let rate = if dt > 0.001 {
                     (total_io.saturating_sub(prev_io) as f64 / dt) as u64
                 } else {
                     0
-                }
+                };
+                (Some(prev_io), rate)
             }
-            None => 0,
+            None => (None, 0),
         },
-        None => 0,
+        None => (None, 0),
+    };
+    let io_quiet = match (prev_io_sample, raw.io_bytes_total) {
+        (Some(prev_io), Some(cur_io)) => cur_io == prev_io,
+        (None, None) => true,
+        _ => false,
     };
 
     let proc_name = raw.name_cow();
+    let proc_active = cpu_pct.value() > 0.0;
     let meta = get_or_refresh_meta(
         ctx.meta_cache,
         key,
         pid_i32,
         proc_name.as_ref(),
+        uuid_opt,
         raw.task_denied,
+        proc_active,
         ctx.tick_counter,
         ctx.procargs_scratch,
     );
 
-    Some(ProcessSample {
-        pid,
-        ppid: raw.ppid,
-        name: Arc::clone(&meta.name),
-        cmdline: Arc::clone(&meta.cmdline),
-        cwd: meta.cwd.clone(),
-        session_tag: meta.session_tag.clone(),
-        cpu_pct,
-        rss: Bytes(raw.rss_bytes),
-        vram: Bytes(0),
-        io_bytes_per_sec,
+    Some(BuiltProcSample {
+        sample: ProcessSample {
+            pid,
+            ppid: raw.ppid,
+            name: Arc::clone(&meta.name),
+            cmdline: Arc::clone(&meta.cmdline),
+            cwd: meta.cwd.clone(),
+            session_tag: meta.session_tag.clone(),
+            cpu_pct,
+            rss: Bytes(raw.rss_bytes),
+            vram: Bytes(0),
+            io_bytes_per_sec,
+        },
+        contrib: runnable_contrib,
+        quiet: cpu_quiet && io_quiet,
     })
 }
 
+// REASON(2026-12-31): Internal process-metadata cache lookup avoids allocating an extra parameter struct per PID.
+#[allow(clippy::too_many_arguments)]
 fn get_or_refresh_meta<'a>(
     cache: &'a mut HashMap<ProcKey, CachedMacosProcMeta>,
     key: ProcKey,
     pid_i32: i32,
     proc_name: &str,
+    uuid_opt: Option<[u8; 16]>,
     task_denied: bool,
+    proc_active: bool,
     tick_counter: u64,
     procargs_scratch: &mut Vec<u8>,
 ) -> &'a mut CachedMacosProcMeta {
     match cache.entry(key) {
         Entry::Occupied(occupied) => {
             let entry = occupied.into_mut();
-            if entry.name.as_ref() != proc_name {
+            if entry.name.as_ref() != proc_name || entry.uuid != uuid_opt {
                 *entry = read_fresh_meta(
                     pid_i32,
                     proc_name,
+                    uuid_opt,
                     task_denied,
                     tick_counter,
                     procargs_scratch,
                 );
                 return entry;
             }
+            let refresh_interval = if proc_active {
+                ACTIVE_CWD_REFRESH_TICKS
+            } else {
+                IDLE_CWD_REFRESH_TICKS
+            };
             if !entry.cwd_denied
-                && tick_counter.saturating_sub(entry.last_refresh_tick) >= 2
+                && tick_counter.saturating_sub(entry.last_refresh_tick) >= refresh_interval
                 && (tick_counter.saturating_add(u64::from(key.0))) % 5 == 0
             {
                 entry.cwd = macos_sys::read_proc_cwd(pid_i32).map(|p| Arc::from(p.as_str()));
@@ -834,6 +1334,7 @@ fn get_or_refresh_meta<'a>(
         Entry::Vacant(vacant) => vacant.insert(read_fresh_meta(
             pid_i32,
             proc_name,
+            uuid_opt,
             task_denied,
             tick_counter,
             procargs_scratch,
@@ -844,6 +1345,7 @@ fn get_or_refresh_meta<'a>(
 fn read_fresh_meta(
     pid_i32: i32,
     proc_name: &str,
+    uuid_opt: Option<[u8; 16]>,
     task_denied: bool,
     tick_counter: u64,
     procargs_scratch: &mut Vec<u8>,
@@ -872,6 +1374,7 @@ fn read_fresh_meta(
         cmdline,
         cwd,
         session_tag,
+        uuid: uuid_opt,
         cwd_denied,
         last_refresh_tick: tick_counter,
     }
@@ -1044,118 +1547,692 @@ mod tests {
         );
     }
 
+    #[derive(Default)]
+    struct TestProcState {
+        prev_cpu: HashMap<ProcKey, (u64, Instant)>,
+        prev_io: HashMap<ProcKey, (u64, Instant)>,
+        prev_runnable: HashMap<ProcKey, (u64, Instant)>,
+        proc_ident: HashMap<i32, CachedMacosProcIdent>,
+        meta_cache: HashMap<ProcKey, CachedMacosProcMeta>,
+        denied_pids: HashMap<i32, DeniedMacosPid>,
+        seen_pids: HashSet<i32>,
+        live_keys: HashSet<ProcKey>,
+        scratch: Vec<u8>,
+    }
+
+    impl TestProcState {
+        fn ctx(
+            &mut self,
+            tick_counter: u64,
+            now: Instant,
+            timebase: (u32, u32),
+        ) -> MacosProcCtx<'_> {
+            MacosProcCtx {
+                prev_cpu: &mut self.prev_cpu,
+                prev_io: &mut self.prev_io,
+                prev_runnable: &mut self.prev_runnable,
+                proc_ident: &mut self.proc_ident,
+                meta_cache: &mut self.meta_cache,
+                denied_pids: &mut self.denied_pids,
+                seen_pids: &mut self.seen_pids,
+                live_keys: &mut self.live_keys,
+                procargs_scratch: &mut self.scratch,
+                euid: 501,
+                timebase,
+                tick_counter,
+                now,
+            }
+        }
+    }
+
+    fn cached_meta(name: &str, uuid: Option<[u8; 16]>) -> CachedMacosProcMeta {
+        CachedMacosProcMeta {
+            name: Arc::from(name),
+            cmdline: Arc::from(format!("{name} --run")),
+            cwd: None,
+            session_tag: None,
+            uuid,
+            cwd_denied: true,
+            last_refresh_tick: 1,
+        }
+    }
+
+    fn make_rusage(
+        start_abstime: u64,
+        exit_abstime: u64,
+        uuid: [u8; 16],
+        cpu_time_raw: u64,
+        rss_bytes: u64,
+        io_bytes_total: u64,
+        runnable_time_raw: u64,
+    ) -> MacosProcRusage {
+        MacosProcRusage {
+            start_abstime,
+            exit_abstime,
+            uuid,
+            cpu_time_raw,
+            rss_bytes,
+            io_bytes_total,
+            runnable_time_raw,
+        }
+    }
+
     #[test]
     fn duplicate_keys_and_transient_cpu_none_never_poison() {
-        let mut prev_cpu = HashMap::new();
-        let mut prev_io = HashMap::new();
-        let mut meta_cache = HashMap::new();
-        let mut denied_pids = HashSet::new();
-        let mut scratch = Vec::new();
+        let mut st = TestProcState::default();
         let t0 = Instant::now();
         let t1 = t0 + Duration::from_secs(1);
 
-        let existing = CachedMacosProcMeta {
-            name: Arc::from("worker"),
-            cmdline: Arc::from("worker --run"),
-            cwd: None,
-            session_tag: None,
-            cwd_denied: true,
-            last_refresh_tick: 1,
-        };
         let key = (4242_u32, 1000_u64, 0_u64);
-        meta_cache.insert(key, existing);
+        st.meta_cache.insert(key, cached_meta("worker", None));
 
-        let mut ctx0 = MacosProcCtx {
-            prev_cpu: &mut prev_cpu,
-            prev_io: &mut prev_io,
-            meta_cache: &mut meta_cache,
-            denied_pids: &mut denied_pids,
-            procargs_scratch: &mut scratch,
-            euid: 501,
-            timebase: (1, 1),
-            tick_counter: 1,
-            now: t0,
-        };
-        let mut live0 = HashSet::new();
         let raw_ok = MacosProcRaw::with_test_data(4242, "worker", Some(500_000_000));
-        let s0 = build_proc_sample(&mut ctx0, 4242, &raw_ok, &mut live0).expect("first sample");
-        assert_eq!(s0.cpu_pct, NonNegF32::ZERO);
-        // Duplicate PID in the same tick buffer is skipped cleanly.
-        assert!(build_proc_sample(&mut ctx0, 4242, &raw_ok, &mut live0).is_none());
+        {
+            let mut ctx0 = st.ctx(1, t0, (1, 1));
+            let s0 = build_proc_sample(&mut ctx0, 4242, &raw_ok, None, None)
+                .expect("first sample")
+                .sample;
+            assert_eq!(s0.cpu_pct, NonNegF32::ZERO);
+            // Duplicate PID in the same tick buffer is skipped cleanly.
+            assert!(build_proc_sample(&mut ctx0, 4242, &raw_ok, None, None).is_none());
+        }
 
-        let mut ctx1 = MacosProcCtx {
-            prev_cpu: &mut prev_cpu,
-            prev_io: &mut prev_io,
-            meta_cache: &mut meta_cache,
-            denied_pids: &mut denied_pids,
-            procargs_scratch: &mut scratch,
-            euid: 501,
-            timebase: (1, 1),
-            tick_counter: 2,
-            now: t1,
-        };
-        let mut live1 = HashSet::new();
+        st.live_keys.clear();
         let raw_err = MacosProcRaw::with_test_data(4242, "worker", None);
-        let s_err =
-            build_proc_sample(&mut ctx1, 4242, &raw_err, &mut live1).expect("transient none");
-        assert_eq!(s_err.cpu_pct, NonNegF32::ZERO);
+        {
+            let mut ctx1 = st.ctx(2, t1, (1, 1));
+            let s_err = build_proc_sample(&mut ctx1, 4242, &raw_err, None, None)
+                .expect("transient none")
+                .sample;
+            assert_eq!(s_err.cpu_pct, NonNegF32::ZERO);
+        }
         // Transient `cpu_time_raw == None` leaves `prev_cpu` untouched at 500_000_000 ns.
-        assert_eq!(prev_cpu.get(&key).map(|&(v, _)| v), Some(500_000_000));
+        assert_eq!(st.prev_cpu.get(&key).map(|&(v, _)| v), Some(500_000_000));
     }
 
     #[test]
     fn duplicate_pids_do_not_double_count_run_queue_or_emit_duplicate_pid() {
-        let mut prev_cpu = HashMap::new();
-        let mut prev_io = HashMap::new();
-        let mut meta_cache = HashMap::new();
-        let mut denied_pids = HashSet::new();
-        let mut scratch = Vec::new();
+        let mut st = TestProcState::default();
         let now = Instant::now();
 
         for tvsec in [1000_u64, 2000_u64] {
-            meta_cache.insert(
-                (4242_u32, tvsec, 0_u64),
-                CachedMacosProcMeta {
-                    name: Arc::from("worker"),
-                    cmdline: Arc::from("worker --run"),
-                    cwd: None,
-                    session_tag: None,
-                    cwd_denied: true,
-                    last_refresh_tick: 1,
-                },
-            );
+            st.meta_cache
+                .insert((4242_u32, tvsec, 0_u64), cached_meta("worker", None));
         }
 
-        let mut ctx = MacosProcCtx {
-            prev_cpu: &mut prev_cpu,
-            prev_io: &mut prev_io,
-            meta_cache: &mut meta_cache,
-            denied_pids: &mut denied_pids,
-            procargs_scratch: &mut scratch,
-            euid: 501,
-            timebase: (1, 1),
-            tick_counter: 1,
-            now,
-        };
-
         let mut calls = 0_u32;
-        let (samples, run_queue_len) =
-            collect_macos_processes_with(&mut ctx, &[4242, 4242, 4243, 0, -1], |pid, _, _| {
+        let mut ctx = st.ctx(1, now, (1, 1));
+        let (samples, run_queue_len) = collect_macos_processes_with(
+            &mut ctx,
+            &[4242, 4242, 4243, 0, -1],
+            |_| None,
+            |_| None,
+            |pid, _| {
                 calls = calls.saturating_add(1);
                 if pid == 4243 {
                     let mut rejected = MacosProcRaw::with_test_data(0, "invalid", Some(100));
                     rejected.runnable_threads = 5;
-                    return Some(rejected);
+                    return MacosProcProbe::Sample {
+                        raw: rejected,
+                        rusage: None,
+                    };
                 }
-                let mut raw =
-                    MacosProcRaw::with_test_data(u32::try_from(pid).ok()?, "worker", Some(100));
+                let Ok(pid_u32) = u32::try_from(pid) else {
+                    return MacosProcProbe::Gone;
+                };
+                let mut raw = MacosProcRaw::with_test_data(pid_u32, "worker", Some(100));
                 raw.start_tvsec = u64::from(calls) * 1000;
                 raw.runnable_threads = 3;
-                Some(raw)
-            });
+                MacosProcProbe::Sample { raw, rusage: None }
+            },
+        );
 
         assert_eq!(calls, 2);
         assert_eq!(samples.len(), 1);
         assert_eq!(run_queue_len, 3);
+    }
+
+    #[test]
+    fn warm_rusage_hit_skips_cold_probe_and_computes_metrics() {
+        let mut st = TestProcState::default();
+        let uuid = [7_u8; 16];
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+        st.meta_cache
+            .insert((100_u32, 1000, 0), cached_meta("worker", Some(uuid)));
+
+        let mut cold_calls = 0_u32;
+        let mut rusage_calls = 0_u32;
+        {
+            let mut ctx = st.ctx(1, t0, (125, 3));
+            let (samples, rq) = collect_macos_processes_with(
+                &mut ctx,
+                &[100],
+                |_| None,
+                |_| None,
+                |pid, _| {
+                    cold_calls += 1;
+                    let mut raw = MacosProcRaw::with_test_data(pid as u32, "worker", Some(0));
+                    raw.io_bytes_total = Some(1_000);
+                    raw.runnable_threads = 2;
+                    MacosProcProbe::Sample {
+                        raw,
+                        rusage: Some(make_rusage(999, 0, uuid, 0, 4_096, 1_000, 0)),
+                    }
+                },
+            );
+            assert_eq!(cold_calls, 1);
+            assert_eq!(samples.len(), 1);
+            assert_eq!(rq, 2);
+        }
+
+        // Tick 2 hits `proc_ident` warm path with zero cold probes.
+        let mut bsd_calls = 0_u32;
+        let mut ctx = st.ctx(2, t1, (125, 3));
+        let (samples, rq) = collect_macos_processes_with(
+            &mut ctx,
+            &[100],
+            |_| {
+                rusage_calls += 1;
+                Some(make_rusage(
+                    999, 0, uuid, 24_000_000, 8_192, 5_000, 48_000_000,
+                ))
+            },
+            |_| {
+                bsd_calls += 1;
+                None
+            },
+            |_, _| {
+                cold_calls += 1;
+                MacosProcProbe::Gone
+            },
+        );
+        assert_eq!(rusage_calls, 1);
+        assert_eq!(bsd_calls, 0);
+        assert_eq!(cold_calls, 1);
+        assert_eq!(samples.len(), 1);
+        let s = samples.first().expect("warm sample");
+        assert!((s.cpu_pct.value() - 100.0).abs() < 0.2);
+        assert_eq!(s.rss.as_u64(), 8_192);
+        assert_eq!(s.io_bytes_per_sec, 4_000);
+        assert_eq!(rq, 2);
+    }
+
+    #[test]
+    fn pid_reuse_exec_uuid_change_and_exit_evict_warm_ident() {
+        let mut st = TestProcState::default();
+        let uuid_a = [1_u8; 16];
+        let uuid_b = [2_u8; 16];
+        let t0 = Instant::now();
+        st.meta_cache
+            .insert((200_u32, 1000, 0), cached_meta("app", Some(uuid_a)));
+        st.meta_cache
+            .insert((200_u32, 2000, 0), cached_meta("app", Some(uuid_b)));
+
+        let seed = |st: &mut TestProcState, tick: u64| {
+            let mut ctx = st.ctx(tick, t0, (125, 3));
+            let _ = collect_macos_processes_with(
+                &mut ctx,
+                &[200],
+                |_| None,
+                |_| None,
+                |_, _| MacosProcProbe::Sample {
+                    raw: MacosProcRaw::with_test_data(200, "app", Some(10)),
+                    rusage: Some(make_rusage(100, 0, uuid_a, 10, 1024, 0, 10)),
+                },
+            );
+        };
+
+        // Case 1: PID reuse (`start_abstime` mismatch).
+        seed(&mut st, 1);
+        let mut cold_hits = 0_u32;
+        {
+            let mut ctx = st.ctx(2, t0 + Duration::from_secs(1), (125, 3));
+            let _ = collect_macos_processes_with(
+                &mut ctx,
+                &[200],
+                |_| Some(make_rusage(999, 0, uuid_a, 20, 2048, 0, 20)),
+                |_| None,
+                |_, _| {
+                    cold_hits += 1;
+                    let mut raw = MacosProcRaw::with_test_data(200, "app", Some(20));
+                    raw.start_tvsec = 2000;
+                    MacosProcProbe::Sample {
+                        raw,
+                        rusage: Some(make_rusage(999, 0, uuid_b, 20, 2048, 0, 20)),
+                    }
+                },
+            );
+        }
+        assert_eq!(cold_hits, 1);
+        assert_eq!(st.proc_ident.get(&200).map(|i| i.start_abstime), Some(999));
+
+        // Case 2: `exec()` (`uuid` mismatch with identical `start_abstime`).
+        seed(&mut st, 3);
+        let mut cold_exec = 0_u32;
+        {
+            let mut ctx = st.ctx(4, t0 + Duration::from_secs(2), (125, 3));
+            let _ = collect_macos_processes_with(
+                &mut ctx,
+                &[200],
+                |_| Some(make_rusage(100, 0, uuid_b, 30, 2048, 0, 30)),
+                |_| None,
+                |_, _| {
+                    cold_exec += 1;
+                    let mut raw = MacosProcRaw::with_test_data(200, "app", Some(30));
+                    raw.start_tvsec = 2000;
+                    MacosProcProbe::Sample {
+                        raw,
+                        rusage: Some(make_rusage(100, 0, uuid_b, 30, 2048, 0, 30)),
+                    }
+                },
+            );
+        }
+        assert_eq!(cold_exec, 1);
+        assert_eq!(st.proc_ident.get(&200).map(|i| i.uuid), Some(uuid_b));
+
+        // Case 3: Exited process (`exit_abstime != 0`).
+        seed(&mut st, 5);
+        let mut cold_exit = 0_u32;
+        {
+            let mut ctx = st.ctx(6, t0 + Duration::from_secs(3), (125, 3));
+            let (samples, _) = collect_macos_processes_with(
+                &mut ctx,
+                &[200],
+                |_| Some(make_rusage(100, 500, uuid_a, 30, 0, 0, 30)),
+                |_| None,
+                |_, _| {
+                    cold_exit += 1;
+                    MacosProcProbe::Gone
+                },
+            );
+            assert_eq!(samples.len(), 0);
+        }
+        assert_eq!(cold_exit, 1);
+        assert!(!st.proc_ident.contains_key(&200));
+    }
+
+    #[test]
+    fn denied_unreadable_and_bsd_only_skip_syscalls_and_evict_when_gone() {
+        let mut st = TestProcState::default();
+        let t0 = Instant::now();
+        st.meta_cache
+            .insert((301_u32, 1000, 0), cached_meta("daemon", None));
+
+        let mut cold_300 = 0_u32;
+        let mut cold_301 = 0_u32;
+        let mut unexpected_rusage = 0_u32;
+        let mut unexpected_bsd = 0_u32;
+        {
+            let mut ctx = st.ctx(1, t0, (125, 3));
+            let (samples, _) = collect_macos_processes_with(
+                &mut ctx,
+                &[300, 301],
+                |_| {
+                    unexpected_rusage += 1;
+                    None
+                },
+                |_| {
+                    unexpected_bsd += 1;
+                    None
+                },
+                |pid, _| match pid {
+                    300 => {
+                        cold_300 += 1;
+                        MacosProcProbe::DeniedUnreadable
+                    }
+                    301 => {
+                        cold_301 += 1;
+                        let mut raw = MacosProcRaw::with_test_data(301, "daemon", None);
+                        raw.task_denied = true;
+                        raw.rss_bytes = 0;
+                        MacosProcProbe::Sample { raw, rusage: None }
+                    }
+                    _ => MacosProcProbe::Gone,
+                },
+            );
+            assert_eq!(samples.len(), 1);
+        }
+        assert_eq!((unexpected_rusage, unexpected_bsd), (0, 0));
+        assert_eq!((cold_300, cold_301), (1, 1));
+        assert!(matches!(
+            st.denied_pids.get(&300),
+            Some(DeniedMacosPid::Unreadable { .. })
+        ));
+        assert!(matches!(
+            st.denied_pids.get(&301),
+            Some(DeniedMacosPid::BsdOnly { .. })
+        ));
+
+        // Next tick emits BSD-only PID 301 and skips unreadable PID 300 with zero probes.
+        {
+            let mut ctx = st.ctx(2, t0 + Duration::from_secs(1), (125, 3));
+            let (samples, _) = collect_macos_processes_with(
+                &mut ctx,
+                &[300, 301],
+                |_| None,
+                |_| None,
+                |_, _| {
+                    cold_300 += 1;
+                    cold_301 += 1;
+                    MacosProcProbe::Gone
+                },
+            );
+            assert_eq!(samples.len(), 1);
+            assert_eq!((cold_300, cold_301), (1, 1));
+        }
+
+        // Recheck deadline triggers cold probe again.
+        let recheck_300 = staggered_tick(1, DENIED_RECHECK_TICKS, 300);
+        {
+            let mut ctx = st.ctx(recheck_300, t0 + Duration::from_secs(60), (125, 3));
+            let _ = collect_macos_processes_with(
+                &mut ctx,
+                &[300],
+                |_| None,
+                |_| None,
+                |pid, _| {
+                    if pid == 300 {
+                        cold_300 += 1;
+                    }
+                    MacosProcProbe::DeniedUnreadable
+                },
+            );
+        }
+        assert_eq!(cold_300, 2);
+        // PID 301 disappeared from raw_pids and must be evicted immediately.
+        assert!(!st.denied_pids.contains_key(&301));
+    }
+
+    #[test]
+    fn staggered_bsd_refresh_updates_ppid_and_evicts_zombie() {
+        let mut st = TestProcState::default();
+        let uuid = [9_u8; 16];
+        let t0 = Instant::now();
+        st.meta_cache
+            .insert((400_u32, 1000, 0), cached_meta("child", Some(uuid)));
+
+        {
+            let mut ctx = st.ctx(1, t0, (125, 3));
+            let _ = collect_macos_processes_with(
+                &mut ctx,
+                &[400],
+                |_| None,
+                |_| None,
+                |_, _| MacosProcProbe::Sample {
+                    raw: MacosProcRaw::with_test_data(400, "child", Some(10)),
+                    rusage: Some(make_rusage(55, 0, uuid, 10, 4096, 0, 10)),
+                },
+            );
+        }
+
+        let due = staggered_tick(1, WARM_BSD_REFRESH_TICKS, 400);
+        let (name_buf, name_len) =
+            MacosProcRaw::with_test_data(400, "child", Some(20)).name_bytes();
+        let mut cold_on_warm = 0_u32;
+        {
+            let mut ctx = st.ctx(due, t0 + Duration::from_secs(40), (125, 3));
+            let (samples, _) = collect_macos_processes_with(
+                &mut ctx,
+                &[400],
+                |_| Some(make_rusage(55, 0, uuid, 20, 4096, 0, 20)),
+                |_| {
+                    Some(MacosProcBsdLite {
+                        pid: 400,
+                        ppid: 1,
+                        start_tvsec: 1000,
+                        start_tvusec: 0,
+                        name_buf,
+                        name_len,
+                        is_zombie: false,
+                    })
+                },
+                |_, _| {
+                    cold_on_warm += 1;
+                    MacosProcProbe::Gone
+                },
+            );
+            assert_eq!(samples.first().map(|s| s.ppid), Some(1));
+        }
+        assert_eq!(cold_on_warm, 0);
+
+        // Next refresh observes zombie and evicts warm ident via cold probe.
+        let mut cold_after_zombie = 0_u32;
+        {
+            let mut ctx = st.ctx(
+                due + WARM_BSD_REFRESH_TICKS,
+                t0 + Duration::from_secs(70),
+                (125, 3),
+            );
+            let (samples, _) = collect_macos_processes_with(
+                &mut ctx,
+                &[400],
+                |_| Some(make_rusage(55, 0, uuid, 20, 4096, 0, 20)),
+                |_| {
+                    Some(MacosProcBsdLite {
+                        pid: 400,
+                        ppid: 1,
+                        start_tvsec: 1000,
+                        start_tvusec: 0,
+                        name_buf,
+                        name_len,
+                        is_zombie: true,
+                    })
+                },
+                |_, _| {
+                    cold_after_zombie += 1;
+                    MacosProcProbe::Gone
+                },
+            );
+            assert_eq!(samples.len(), 0);
+        }
+        assert_eq!(cold_after_zombie, 1);
+        assert!(!st.proc_ident.contains_key(&400));
+    }
+
+    #[test]
+    fn power_and_thermal_schedule_rate_limits_and_syncs_smc_fallback() {
+        let t0 = Instant::now();
+        // Tick 1: thermals refresh immediately; priming skips SMC power.
+        let p1 = plan_power_and_thermals(t0, None, None, IoReportPowerState::Priming);
+        assert!(p1.refresh_thermals);
+        assert!(!p1.need_smc_power);
+        assert!(!p1.refresh_smc_power);
+
+        // Tick 2 (+1s): thermals cached, IOReport refreshed without usable CPU -> SMC fallback refreshes in lockstep.
+        let p2 = plan_power_and_thermals(
+            t0 + Duration::from_secs(1),
+            Some(t0),
+            None,
+            IoReportPowerState::ActiveNoCpu { refreshed: true },
+        );
+        assert!(!p2.refresh_thermals);
+        assert!(p2.need_smc_power);
+        assert!(p2.refresh_smc_power);
+
+        // Tick 3 (+2s): IOReport cached -> SMC fallback stays cached to stay aligned with GPU watts.
+        let p3 = plan_power_and_thermals(
+            t0 + Duration::from_secs(2),
+            Some(t0),
+            Some(t0 + Duration::from_secs(1)),
+            IoReportPowerState::ActiveNoCpu { refreshed: false },
+        );
+        assert!(!p3.refresh_thermals);
+        assert!(p3.need_smc_power);
+        assert!(!p3.refresh_smc_power);
+
+        // Tick 5 (+4s >= 3.85s): thermals refresh again.
+        let p5 = plan_power_and_thermals(
+            t0 + Duration::from_secs(4),
+            Some(t0),
+            Some(t0 + Duration::from_secs(3)),
+            IoReportPowerState::ActiveCpu,
+        );
+        assert!(p5.refresh_thermals);
+        assert!(!p5.need_smc_power);
+        assert!(!p5.refresh_smc_power);
+
+        // No IOReport: SMC fallback polls on POWER_FALLBACK_POLL_INTERVAL (~3s).
+        let no_ior_cached = plan_power_and_thermals(
+            t0 + Duration::from_secs(2),
+            Some(t0),
+            Some(t0),
+            IoReportPowerState::Unavailable,
+        );
+        assert!(!no_ior_cached.refresh_smc_power);
+        let no_ior_due = plan_power_and_thermals(
+            t0 + Duration::from_secs(3),
+            Some(t0),
+            Some(t0),
+            IoReportPowerState::Unavailable,
+        );
+        assert!(no_ior_due.refresh_smc_power);
+    }
+
+    fn seed_dormant_pid_502(
+        st: &mut TestProcState,
+        t0: Instant,
+        uuid: [u8; 16],
+    ) -> (i32, ProcKey, u32, u32) {
+        let pid = 502_i32;
+        let key = (502_u32, 1000_u64, 0_u64);
+        st.meta_cache
+            .insert(key, cached_meta("idle_svc", Some(uuid)));
+        let mut cold_calls = 0_u32;
+        let mut rusage_calls = 0_u32;
+        {
+            let mut ctx = st.ctx(1, t0, (125, 3));
+            let (samples, _) = collect_macos_processes_with(
+                &mut ctx,
+                &[pid],
+                |_| None,
+                |_| None,
+                |_, _| {
+                    cold_calls += 1;
+                    let mut raw = MacosProcRaw::with_test_data(502, "idle_svc", Some(100));
+                    raw.rss_bytes = 8_192;
+                    raw.io_bytes_total = Some(2_000);
+                    MacosProcProbe::Sample {
+                        raw,
+                        rusage: Some(make_rusage(77, 0, uuid, 100, 8_192, 2_000, 100)),
+                    }
+                },
+            );
+            assert_eq!(samples.len(), 1);
+        }
+        for tick in [2_u64, 3_u64] {
+            let mut ctx = st.ctx(tick, t0 + Duration::from_secs(tick - 1), (125, 3));
+            let _ = collect_macos_processes_with(
+                &mut ctx,
+                &[pid],
+                |_| {
+                    rusage_calls += 1;
+                    Some(make_rusage(77, 0, uuid, 100, 8_192, 2_000, 100))
+                },
+                |_| None,
+                |_, _| {
+                    cold_calls += 1;
+                    MacosProcProbe::Gone
+                },
+            );
+        }
+        (pid, key, cold_calls, rusage_calls)
+    }
+
+    #[test]
+    fn dormant_pid_staggers_rusage_amortizes_wake_delta_and_evicts_when_gone() {
+        let mut st = TestProcState::default();
+        let uuid = [5_u8; 16];
+        let t0 = Instant::now();
+        // Choose pid 502 so `1 + (502 % 4) == 3`, skipping ticks 4-5 and polling live on tick 6.
+        let (pid, key, mut cold_calls, mut rusage_calls) = seed_dormant_pid_502(&mut st, t0, uuid);
+        assert_eq!((cold_calls, rusage_calls), (1, 2));
+        assert_eq!(st.proc_ident.get(&pid).map(|i| i.idle_streak), Some(2));
+        assert_eq!(
+            st.proc_ident.get(&pid).map(|i| i.next_idle_poll_tick),
+            Some(6)
+        );
+
+        for tick in [4_u64, 5_u64] {
+            let mut ctx = st.ctx(tick, t0 + Duration::from_secs(tick - 1), (125, 3));
+            let (samples, _) = collect_macos_processes_with(
+                &mut ctx,
+                &[pid],
+                |_| {
+                    rusage_calls += 1;
+                    None
+                },
+                |_| None,
+                |_, _| {
+                    cold_calls += 1;
+                    MacosProcProbe::Gone
+                },
+            );
+            let s = samples.first().expect("skipped sample");
+            assert_eq!(s.cpu_pct, NonNegF32::ZERO);
+            assert_eq!(s.rss.as_u64(), 8_192);
+            assert_eq!(s.io_bytes_per_sec, 0);
+            assert!(st.prev_cpu.contains_key(&key) && st.meta_cache.contains_key(&key));
+        }
+        assert_eq!((cold_calls, rusage_calls), (1, 2));
+
+        // Tick 6 (3 s elapsed): wakes with 3.0 core-s CPU, +9_000 IO bytes, RSS growth.
+        let wake_ru = make_rusage(
+            77,
+            0,
+            uuid,
+            100 + 72_000_000,
+            16_384,
+            11_000,
+            100 + 72_000_000,
+        );
+        {
+            let mut ctx = st.ctx(6, t0 + Duration::from_secs(5), (125, 3));
+            let (samples, rq) = collect_macos_processes_with(
+                &mut ctx,
+                &[pid],
+                |_| {
+                    rusage_calls += 1;
+                    Some(wake_ru)
+                },
+                |_| None,
+                |_, _| MacosProcProbe::Gone,
+            );
+            let s = samples.first().expect("wake sample");
+            assert!((s.cpu_pct.value() - 100.0).abs() < 0.2);
+            assert_eq!((s.io_bytes_per_sec, s.rss.as_u64(), rq), (3_000, 16_384, 1));
+        }
+        assert_eq!(st.proc_ident.get(&pid).map(|i| i.idle_streak), Some(0));
+        assert_eq!(
+            st.proc_ident.get(&pid).map(|i| i.next_idle_poll_tick),
+            Some(7)
+        );
+
+        // Tick 7 polls immediately at 1 Hz; tick 8 disappearance evicts all cached state.
+        {
+            let mut ctx = st.ctx(7, t0 + Duration::from_secs(6), (125, 3));
+            let _ = collect_macos_processes_with(
+                &mut ctx,
+                &[pid],
+                |_| {
+                    rusage_calls += 1;
+                    Some(wake_ru)
+                },
+                |_| None,
+                |_, _| MacosProcProbe::Gone,
+            );
+        }
+        assert_eq!(rusage_calls, 4);
+        let mut ctx = st.ctx(8, t0 + Duration::from_secs(7), (125, 3));
+        let (samples, _) = collect_macos_processes_with(
+            &mut ctx,
+            &[],
+            |_| None,
+            |_| None,
+            |_, _| MacosProcProbe::Gone,
+        );
+        assert_eq!(samples.len(), 0);
+        assert!(!st.proc_ident.contains_key(&pid));
+        assert!(!st.prev_cpu.contains_key(&key) && !st.meta_cache.contains_key(&key));
     }
 }
