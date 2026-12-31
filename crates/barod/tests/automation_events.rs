@@ -548,6 +548,11 @@ fn respond_recorded_history(
             from_ms,
             to_ms,
             max_frames,
+        }
+        | HistoryQuery::WindowCompressed {
+            from_ms,
+            to_ms,
+            max_frames,
         } => {
             let _ = write_frame(
                 stream,
@@ -646,14 +651,26 @@ fn bounded_query_sends_session_info_and_bounded_window_rpc() {
     );
     let windows: Vec<&HistoryQuery> = queries
         .iter()
-        .filter(|q| matches!(q, HistoryQuery::Window { .. }))
+        .filter(|q| {
+            matches!(
+                q,
+                HistoryQuery::Window { .. } | HistoryQuery::WindowCompressed { .. }
+            )
+        })
         .collect();
     assert_eq!(windows.len(), 1, "only in-range query should issue Window");
-    let Some(HistoryQuery::Window {
-        from_ms,
-        to_ms,
-        max_frames,
-    }) = windows.first().copied()
+    let Some(
+        HistoryQuery::Window {
+            from_ms,
+            to_ms,
+            max_frames,
+        }
+        | HistoryQuery::WindowCompressed {
+            from_ms,
+            to_ms,
+            max_frames,
+        },
+    ) = windows.first().copied()
     else {
         return;
     };
@@ -988,7 +1005,9 @@ fn serve_revoking_primary(
                             },
                         );
                     }
-                    ClientRequest::SubscribeSession { .. } | ClientRequest::Subscribe { .. } => {
+                    ClientRequest::SubscribeSession { .. }
+                    | ClientRequest::SubscribeSessionCompressed { .. }
+                    | ClientRequest::Subscribe { .. } => {
                         let _ = subscribe_attempts.fetch_add(1, Ordering::AcqRel);
                         let _ = write_frame(
                             &mut stream,
@@ -1430,7 +1449,7 @@ fn interrupted_backfill_eof_before_done_fails_query_and_events() {
             true
         }
         ClientRequest::RequestHistory {
-            query: HistoryQuery::Window { .. },
+            query: HistoryQuery::Window { .. } | HistoryQuery::WindowCompressed { .. },
             ..
         }
         | ClientRequest::RequestLatest { .. } => {
@@ -1514,7 +1533,7 @@ fn backfill_exceeding_requested_frame_limit_is_rejected() {
             true
         }
         ClientRequest::RequestHistory {
-            query: HistoryQuery::Window { .. },
+            query: HistoryQuery::Window { .. } | HistoryQuery::WindowCompressed { .. },
             ..
         }
         | ClientRequest::RequestLatest { .. } => {
@@ -1606,7 +1625,7 @@ fn cursor_replay_detects_evicted_samples_when_ring_advances() {
             true
         }
         ClientRequest::RequestHistory {
-            query: HistoryQuery::Window { .. },
+            query: HistoryQuery::Window { .. } | HistoryQuery::WindowCompressed { .. },
             ..
         } => {
             let _ = write_frame(
@@ -1818,5 +1837,144 @@ fn trickle_daemon_honors_single_absolute_deadline_per_read() {
     assert!(
         elapsed < Duration::from_millis(300),
         "trickle peer outlived 60ms deadline: {elapsed:?}"
+    );
+}
+
+fn spawn_alpha11_window_server(
+    host_id: HostId,
+    ring: Vec<SystemSnapshot>,
+    cursor_ts: u64,
+    info_latest: u64,
+    comp_rejects: Arc<AtomicUsize>,
+    win_hits: Arc<AtomicUsize>,
+) -> std::io::Result<(
+    std::net::SocketAddr,
+    Arc<AtomicBool>,
+    std::thread::JoinHandle<()>,
+)> {
+    use baro_core::protocol::{BackfillContinuity, DaemonSessionMeta};
+    spawn_mock_rpc_server(move |req, stream| match req {
+        ClientRequest::RequestHistory {
+            query: HistoryQuery::SessionInfo,
+            ..
+        } => {
+            let info = DaemonSessionInfo {
+                host_id: host_id.clone(),
+                instance_id: 7,
+                persistent_daemon: true,
+                tick_ms: 50,
+                history_len: 2,
+                history_capacity: 2,
+                oldest_ts_ms: ring.first().map(|s| s.timestamp_ms),
+                latest_ts_ms: Some(info_latest),
+                last_evicted_ts_ms: Some(cursor_ts),
+            };
+            let _ = write_frame(
+                stream,
+                &ServerMessage::History(HistoryReply::SessionInfo(info)),
+            );
+            true
+        }
+        // Simulate v0.1.0-alpha.10/alpha.11 closing before Hello on WindowCompressed.
+        ClientRequest::RequestHistory {
+            query: HistoryQuery::WindowCompressed { .. },
+            ..
+        } => {
+            let _ = comp_rejects.fetch_add(1, Ordering::AcqRel);
+            false
+        }
+        ClientRequest::RequestHistory {
+            query: HistoryQuery::Window { .. },
+            ..
+        } => {
+            let _ = win_hits.fetch_add(1, Ordering::AcqRel);
+            let _ = write_frame(
+                stream,
+                &ServerMessage::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    host_id: host_id.clone(),
+                    history_len: ring.len(),
+                    history_capacity: 2,
+                    tick_ms: 50,
+                },
+            );
+            let _ = write_frame(
+                stream,
+                &ServerMessage::SessionMeta(DaemonSessionMeta {
+                    host_id: host_id.clone(),
+                    instance_id: 7,
+                    persistent_daemon: true,
+                    oldest_ts_ms: ring.first().map(|s| s.timestamp_ms),
+                    latest_ts_ms: ring.last().map(|s| s.timestamp_ms),
+                    last_evicted_ts_ms: Some(cursor_ts),
+                    backfill_continuity: BackfillContinuity::Contiguous,
+                }),
+            );
+            let frames: Vec<StreamFrame> = ring
+                .iter()
+                .map(|s| StreamFrame::CompactedFull {
+                    snapshot: Box::new(s.clone()),
+                    compacted_omitted_procs: 19,
+                })
+                .collect();
+            let _ = write_frame(stream, &ServerMessage::Backfill { frames, done: true });
+            false
+        }
+        _ => false,
+    })
+}
+
+#[test]
+fn automation_window_stepdown_rejecting_compressed_preserves_session_meta() {
+    let mut samples = SimCollector::with_scenario(7, SimScenario::MlDataloader).preseed_history(4);
+    let host_id = samples.first().expect("s0").host.id.clone();
+    for (idx, snap) in samples.iter_mut().enumerate() {
+        snap.timestamp_ms = 1_765_500_002_000 + u64::try_from(idx).unwrap_or(0) * 50;
+    }
+    let cursor_ts = samples.first().expect("s0").timestamp_ms;
+    let info_latest = samples.last().expect("s3").timestamp_ms;
+    let ring: Vec<SystemSnapshot> = samples.get(2..4).expect("tail").to_vec();
+    let comp_rejects = Arc::new(AtomicUsize::new(0));
+    let win_hits = Arc::new(AtomicUsize::new(0));
+
+    let (addr, stop, srv) = spawn_alpha11_window_server(
+        host_id,
+        ring,
+        cursor_ts,
+        info_latest,
+        Arc::clone(&comp_rejects),
+        Arc::clone(&win_hits),
+    )
+    .expect("mock server");
+
+    let writer = SharedWriter::default();
+    let outcome = run_events(
+        &tcp_target(addr).expect("target"),
+        &EventOptions {
+            cursor: Some(EventCursor {
+                host: String::from("linux-ml"),
+                sample_ms: cursor_ts,
+                event_idx: Some(0),
+            }),
+            max_events: Some(4),
+            timeout: Some(Duration::from_secs(2)),
+            ..EventOptions::default()
+        },
+        &remote_caller(),
+        writer.clone(),
+    )
+    .expect("events");
+    stop.store(true, Ordering::Release);
+    let _ = srv.join();
+
+    assert_eq!(outcome.stop, StopReason::MaxEvents);
+    assert!(comp_rejects.load(Ordering::Acquire) >= 1);
+    assert!(win_hits.load(Ordering::Acquire) >= 1);
+    let lines = writer.lines();
+    assert_eq!(field(lines.first().expect("hello"), "kind"), "hello");
+    assert_eq!(
+        field(lines.get(1).expect("gap"), "kind"),
+        "gap",
+        "SessionMeta.last_evicted_ts_ms must survive WindowCompressed -> Window step-down: {lines:?}"
     );
 }

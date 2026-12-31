@@ -165,7 +165,7 @@ fn keyboard_pin_compare_selected_against_pin_clear_and_58_col_layout() {
     );
     let before = state.history.get(10).expect("baseline frame");
     let after = state.active_snapshot().expect("spike frame");
-    let expected = comparison::compare(before, after).expect("valid comparison");
+    let expected = comparison::compare(&before, &after).expect("valid comparison");
     let actual = state.active_comparison().expect("ready comparison");
     assert_eq!(actual.lines(3), expected.lines(3));
 
@@ -497,7 +497,7 @@ fn auto_reason_uses_shared_api_across_breakpoints_and_help_is_discoverable()
         LoopAction::Redraw
     );
     let snap = state.active_snapshot().expect("active snapshot");
-    let expected_reason = state.lenses.auto_reason(snap);
+    let expected_reason = state.lenses.auto_reason(&snap);
     assert_eq!(
         state.auto_reason().as_deref(),
         Some(expected_reason.as_str())
@@ -536,7 +536,7 @@ fn auto_reason_uses_shared_api_across_breakpoints_and_help_is_discoverable()
     quiet.handle_key(key(KeyCode::Char('2')));
     let quiet_reason = quiet
         .lenses
-        .auto_reason(quiet.active_snapshot().expect("quiet snap"));
+        .auto_reason(&quiet.active_snapshot().expect("quiet snap"));
     assert!(quiet_reason.contains("Default"), "{quiet_reason}");
     let quiet_58 = render_to_string(&quiet, 58, 20);
     assert!(quiet_58.contains(&quiet_reason), "{quiet_58}");

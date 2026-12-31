@@ -165,8 +165,8 @@ fn run_on_frames(
         }
         history.push(sample);
     }
-    let first = history.get(0).ok_or("No retained history")?;
-    let last = history.latest().ok_or("No retained history")?;
+    let first = history.get(0).ok_or("No retained history")?.into_owned();
+    let last = history.latest().ok_or("No retained history")?.clone();
     let (before, after, period) = if let Some((from, to)) = exact {
         let sample = |ms| {
             let reason = if ms < first.timestamp_ms {
@@ -176,7 +176,7 @@ fn run_on_frames(
             } else {
                 "No exact reading within this interval"
             };
-            history.exact_index(ms).and_then(|i| history.get(i))
+            history.exact_index(ms).and_then(|i| history.get(i)).map(std::borrow::Cow::into_owned)
                 .ok_or_else(|| format!(
                     "No sample at {ms} ms on {}. {reason}. Retained range {} to {} ms. Omit --from and --to to list available samples.",
                     first.host.id.as_str(), first.timestamp_ms, last.timestamp_ms
@@ -192,15 +192,21 @@ fn run_on_frames(
             }
         })?;
         (
-            history.get(before.index).ok_or("Missing baseline sample")?,
-            history.get(after).ok_or("Missing peak sample")?,
+            history
+                .get(before.index)
+                .ok_or("Missing baseline sample")?
+                .into_owned(),
+            history
+                .get(after)
+                .ok_or("Missing peak sample")?
+                .into_owned(),
             Some(before.period),
         )
     } else {
-        return Ok(list(out, &history, first, last, args)?);
+        return Ok(list(out, &history, &first, &last, args)?);
     };
 
-    emit_comparison(out, before, after, period, args)
+    emit_comparison(out, &before, &after, period, args)
 }
 
 fn emit_comparison(
@@ -316,9 +322,9 @@ fn list(
     let samples = history.iter().map(|s| {
         (
             s.timestamp_ms,
-            evaluate(s, Lens::General).health,
-            partial_processes(s),
-            lenses.as_ref().map(|book| book.auto_reason(s)),
+            evaluate(&s, Lens::General).health,
+            partial_processes(&s),
+            lenses.as_ref().map(|book| book.auto_reason(&s)),
         )
     });
     if args.json {

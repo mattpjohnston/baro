@@ -2506,7 +2506,7 @@ fn finish_handoff_noninteractive(
         return Err(cli_runtime_err(msg));
     }
     if let Some(snap) = state.active_snapshot() {
-        emit_once(snap, args.json)?;
+        emit_once(&snap, args.json)?;
     }
     Ok(())
 }

@@ -22,24 +22,24 @@ use rustix::event::{PollFd, PollFlags, poll};
 use subtle::ConstantTimeEq;
 
 use baro_core::collector::{CollectError, Collector};
-use baro_core::comparison::{partial_processes, peak_pair};
+use baro_core::comparison::peak_pair;
 use baro_core::diagnostics::{
     DiagnosticsAccess, LogCategory, LogLevel, MetricDiagnosticStatus, MetricId,
 };
 use baro_core::history::{
     AGED_COMPACT_MAX_PROCESSES, AGED_FULL_RECENT_FRAMES, HistoryStore, compact_snapshot_processes,
 };
-use baro_core::lens::evaluate;
 use baro_core::pairing::AccessScope;
 use baro_core::protocol::{
     BackfillContinuity, ClientRequest, CompactedSnapshot, DaemonSessionInfo, DaemonSessionMeta,
     DeltaEncoder, HistoryQuery, HistoryQueryRejection, HistoryReply, HistorySampleSummary,
     MAX_BACKFILL_BATCH_BYTES, MAX_HISTORY_SUMMARY_CHUNK_SAMPLES, PROTOCOL_VERSION, ProtocolError,
     RemoteConfigCommand, RemoteConfigReply, RemoteConfigState, ServerMessage,
-    check_protocol_version, chunk_backfill_frames, read_frame_bounded, write_frame,
+    check_protocol_version, chunk_backfill_frames, encode_backfill_message, read_frame_bounded,
+    write_frame,
 };
 use baro_core::settings::DaemonSettings;
-use baro_core::types::{HostId, Lens, SystemSnapshot};
+use baro_core::types::{HostId, SystemSnapshot};
 
 use crate::diagnostics::{DaemonDiagnosticsLog, DaemonFacts, build_daemon_payload};
 
@@ -1414,29 +1414,10 @@ fn serve_stream<R: Read, W: Write>(
                 check_request_protocol_version(&mut writer, protocol_version)?;
                 handle_history_query(&mut writer, shared, persistent_daemon, &query)?;
             }
-            ClientRequest::Subscribe {
-                protocol_version,
-                since_ts_ms,
-            } => {
-                check_request_protocol_version(&mut writer, protocol_version)?;
-                stream_subscription(&mut writer, shared, since_ts_ms, None)?;
-                return Ok(());
-            }
-            ClientRequest::SubscribeSession {
-                protocol_version,
-                since_ts_ms,
-                expected_instance_id,
-            } => {
-                check_request_protocol_version(&mut writer, protocol_version)?;
-                stream_subscription(
-                    &mut writer,
-                    shared,
-                    since_ts_ms,
-                    Some(SessionBackfillOpts {
-                        persistent_daemon,
-                        expected_instance_id,
-                    }),
-                )?;
+            ClientRequest::Subscribe { .. }
+            | ClientRequest::SubscribeSession { .. }
+            | ClientRequest::SubscribeSessionCompressed { .. } => {
+                handle_subscribe_request(&mut writer, shared, persistent_daemon, &req)?;
                 return Ok(());
             }
             ClientRequest::RequestDiagnostics { .. }
@@ -1446,6 +1427,49 @@ fn serve_stream<R: Read, W: Write>(
         }
     }
     Ok(())
+}
+
+fn handle_subscribe_request<W: Write>(
+    writer: &mut W,
+    shared: &Arc<DaemonShared>,
+    persistent_daemon: bool,
+    req: &ClientRequest,
+) -> Result<(), ProtocolError> {
+    let (protocol_version, since_ts_ms, session_opts, compress) = match *req {
+        ClientRequest::Subscribe {
+            protocol_version,
+            since_ts_ms,
+        } => (protocol_version, since_ts_ms, None, false),
+        ClientRequest::SubscribeSession {
+            protocol_version,
+            since_ts_ms,
+            expected_instance_id,
+        } => (
+            protocol_version,
+            since_ts_ms,
+            Some(SessionBackfillOpts {
+                persistent_daemon,
+                expected_instance_id,
+            }),
+            false,
+        ),
+        ClientRequest::SubscribeSessionCompressed {
+            protocol_version,
+            since_ts_ms,
+            expected_instance_id,
+        } => (
+            protocol_version,
+            since_ts_ms,
+            Some(SessionBackfillOpts {
+                persistent_daemon,
+                expected_instance_id,
+            }),
+            true,
+        ),
+        _ => return Ok(()),
+    };
+    check_request_protocol_version(writer, protocol_version)?;
+    stream_subscription(writer, shared, since_ts_ms, session_opts, compress)
 }
 
 fn write_pong<W: Write>(writer: &mut W, nonce: u64) -> Result<(), ProtocolError> {
@@ -1897,11 +1921,11 @@ fn send_hello_and_latest<W: Write>(
 }
 
 fn validate_single_host(history: &HistoryStore) -> Result<HostId, HistoryQueryRejection> {
-    let Some(first) = history.oldest() else {
+    let Some(first) = history.frame(0) else {
         return Err(HistoryQueryRejection::Empty);
     };
-    let host_id = first.host.id.clone();
-    if history.iter().all(|s| s.host.id == host_id) {
+    let host_id = first.host_id().clone();
+    if history.frames().all(|s| s.host_id() == &host_id) {
         Ok(host_id)
     } else {
         Err(HistoryQueryRejection::MixedHosts)
@@ -1928,7 +1952,7 @@ fn handle_history_query<W: Write>(
                     tick_ms: shared.tick_ms,
                     history_len: guard.history.len(),
                     history_capacity: guard.history.capacity(),
-                    oldest_ts_ms: guard.history.oldest().map(|s| s.timestamp_ms),
+                    oldest_ts_ms: guard.history.oldest_timestamp_ms(),
                     latest_ts_ms: guard.history.latest().map(|s| s.timestamp_ms),
                     last_evicted_ts_ms: guard.history.last_evicted_ts(),
                 }
@@ -1956,24 +1980,32 @@ fn handle_history_query<W: Write>(
             from_ms,
             to_ms,
             max_frames,
+            false,
+        ),
+        HistoryQuery::WindowCompressed {
+            from_ms,
+            to_ms,
+            max_frames,
+        } => send_history_window(
+            writer,
+            shared,
+            persistent_daemon,
+            from_ms,
+            to_ms,
+            max_frames,
+            true,
         ),
     }
 }
 
-/// Copies only immutable `Arc<SystemSnapshot>` handles under the collector mutex so
-/// read-only history analysis (`Summary`, `PeakPair`, `ExactPair`) runs lock-free.
+/// Clones the compact ring buffer under the collector mutex so read-only history analysis
+/// (`Summary`, `PeakPair`, `ExactPair`) runs lock-free without materializing every frame.
 fn snapshot_history_view(shared: &Arc<DaemonShared>) -> HistoryStore {
-    let (frames, capacity) = {
-        let guard = match shared.state.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        (
-            guard.history.backfill_since(None),
-            NonZeroUsize::new(guard.history.capacity()).unwrap_or(NonZeroUsize::MIN),
-        )
+    let guard = match shared.state.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
     };
-    HistoryStore::from_shared_frames(frames, capacity)
+    guard.history.clone()
 }
 
 fn send_history_summary<W: Write>(
@@ -2000,14 +2032,14 @@ fn send_history_summary<W: Write>(
     let extracted = match validate_single_host(&history) {
         Err(rej) => Err(rej),
         Ok(host_id) => {
-            let retained_first = history.oldest().map_or(0, |s| s.timestamp_ms);
-            let retained_last = history.latest().map_or(0, |s| s.timestamp_ms);
+            let retained_first = history.oldest_timestamp_ms().unwrap_or(0);
+            let retained_last = history.latest_timestamp_ms().unwrap_or(0);
             let samples: Vec<HistorySampleSummary> = history
-                .iter_window(from_ms, to_ms)
+                .iter_window_frames(from_ms, to_ms)
                 .map(|s| HistorySampleSummary {
-                    timestamp_ms: s.timestamp_ms,
-                    health: evaluate(s, Lens::General).health,
-                    partial: partial_processes(s),
+                    timestamp_ms: s.timestamp_ms(),
+                    health: s.default_health(),
+                    partial: s.is_partial_processes(),
                 })
                 .collect();
             let first_ms = samples.first().map_or(retained_first, |s| s.timestamp_ms);
@@ -2069,8 +2101,8 @@ fn send_history_peak_pair<W: Write>(
             if let Some((before_sel, after_idx)) = peak_pair(&history) {
                 match (history.get(before_sel.index), history.get(after_idx)) {
                     (Some(before), Some(after)) => HistoryReply::Pair {
-                        before: CompactedSnapshot::from_snapshot(before.clone()),
-                        after: CompactedSnapshot::from_snapshot(after.clone()),
+                        before: CompactedSnapshot::from_snapshot(before.into_owned()),
+                        after: CompactedSnapshot::from_snapshot(after.into_owned()),
                         baseline_period: Some(before_sel.period.into()),
                     },
                     _ => HistoryReply::Rejected(HistoryQueryRejection::Empty),
@@ -2107,16 +2139,16 @@ fn send_history_exact_pair<W: Write>(
     let reply = match validate_single_host(&history) {
         Err(rej) => HistoryReply::Rejected(rej),
         Ok(host_id) => {
-            let first_ms = history.oldest().map_or(0, |s| s.timestamp_ms);
-            let last_ms = history.latest().map_or(0, |s| s.timestamp_ms);
+            let first_ms = history.oldest_timestamp_ms().unwrap_or(0);
+            let last_ms = history.latest_timestamp_ms().unwrap_or(0);
             let before = history
                 .exact_index(from_ms)
                 .and_then(|idx| history.get(idx))
-                .cloned();
+                .map(std::borrow::Cow::into_owned);
             let after = history
                 .exact_index(to_ms)
                 .and_then(|idx| history.get(idx))
-                .cloned();
+                .map(std::borrow::Cow::into_owned);
             match (before, after) {
                 (Some(before), Some(after)) => HistoryReply::Pair {
                     before: CompactedSnapshot::from_snapshot(before),
@@ -2148,6 +2180,7 @@ fn send_history_window<W: Write>(
     from_ms: Option<u64>,
     to_ms: Option<u64>,
     max_frames: Option<usize>,
+    compress: bool,
 ) -> Result<(), ProtocolError> {
     if let (Some(f), Some(t)) = (from_ms, to_ms)
         && f > t
@@ -2168,8 +2201,8 @@ fn send_history_window<W: Write>(
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        let oldest_ts_ms = guard.history.oldest().map(|s| s.timestamp_ms);
-        let latest_ts_ms = guard.history.latest().map(|s| s.timestamp_ms);
+        let oldest_ts_ms = guard.history.oldest_timestamp_ms();
+        let latest_ts_ms = guard.history.latest_timestamp_ms();
         let last_evicted_ts_ms = guard.history.last_evicted_ts();
         let backfill_continuity = match (from_ms, last_evicted_ts_ms) {
             (Some(req_from), Some(evicted)) if req_from <= evicted => {
@@ -2222,7 +2255,7 @@ fn send_history_window<W: Write>(
     write_frame(writer, &ServerMessage::SessionMeta(meta))?;
 
     let mut encoder = DeltaEncoder::with_compacted_metadata();
-    write_backfill_batches(writer, shared, snaps, &mut encoder)
+    write_backfill_batches(writer, shared, snaps, &mut encoder, compress)
 }
 
 fn compute_backfill_continuity(
@@ -2231,8 +2264,8 @@ fn compute_backfill_continuity(
     since_ts_ms: Option<u64>,
     expected_instance_id: Option<u64>,
 ) -> (BackfillContinuity, Option<u64>) {
-    let oldest_ts = history.oldest().map(|s| s.timestamp_ms);
-    let latest_ts = history.latest().map(|s| s.timestamp_ms);
+    let oldest_ts = history.oldest_timestamp_ms();
+    let latest_ts = history.latest_timestamp_ms();
     let last_evicted_ts = history.last_evicted_ts();
 
     if let Some(prev_id) = expected_instance_id
@@ -2290,7 +2323,11 @@ fn write_backfill_batches<W: Write>(
     shared: &DaemonShared,
     backfill_snaps: Vec<Arc<SystemSnapshot>>,
     encoder: &mut DeltaEncoder,
+    compress: bool,
 ) -> Result<(), ProtocolError> {
+    // Keep inner frames uncompressed during backfill so `encode_backfill_message` compresses the
+    // whole batch once rather than double-compressing individual `Full` frames.
+    encoder.set_compress_full(false);
     let encoded_frames = backfill_snaps
         .into_iter()
         .map(|snapshot| encoder.encode(&snapshot))
@@ -2298,13 +2335,8 @@ fn write_backfill_batches<W: Write>(
     let batches = chunk_backfill_frames(encoded_frames, shared.max_backfill_batch_bytes)?;
     let last_idx = batches.len().saturating_sub(1);
     for (idx, frames) in batches.into_iter().enumerate() {
-        write_frame(
-            writer,
-            &ServerMessage::Backfill {
-                frames,
-                done: idx == last_idx,
-            },
-        )?;
+        let msg = encode_backfill_message(frames, idx == last_idx, compress)?;
+        write_frame(writer, &msg)?;
     }
     Ok(())
 }
@@ -2321,7 +2353,7 @@ fn send_hello_and_backfill<W: Write>(
     since_ts_ms: Option<u64>,
     encoder: &mut DeltaEncoder,
 ) -> Result<(u64, Option<u64>), ProtocolError> {
-    send_hello_and_backfill_with_meta(writer, shared, since_ts_ms, None, encoder)
+    send_hello_and_backfill_with_meta(writer, shared, since_ts_ms, None, encoder, false)
 }
 
 fn send_hello_and_backfill_with_meta<W: Write>(
@@ -2330,6 +2362,7 @@ fn send_hello_and_backfill_with_meta<W: Write>(
     since_ts_ms: Option<u64>,
     session_opts: Option<SessionBackfillOpts>,
     encoder: &mut DeltaEncoder,
+    compress: bool,
 ) -> Result<(u64, Option<u64>), ProtocolError> {
     let (host_id, history_len, capacity, seq, backfill_snaps, latest_ts, session_meta) = {
         let guard = match shared.state.lock() {
@@ -2348,7 +2381,7 @@ fn send_hello_and_backfill_with_meta<W: Write>(
             host_id: guard.host_id.clone(),
             instance_id: shared.instance_id,
             persistent_daemon: opts.persistent_daemon,
-            oldest_ts_ms: guard.history.oldest().map(|s| s.timestamp_ms),
+            oldest_ts_ms: guard.history.oldest_timestamp_ms(),
             latest_ts_ms: srv_latest,
             last_evicted_ts_ms: guard.history.last_evicted_ts(),
             backfill_continuity: continuity,
@@ -2380,7 +2413,7 @@ fn send_hello_and_backfill_with_meta<W: Write>(
     }
 
     let last_sent_ts = backfill_snaps.last().map(|s| s.timestamp_ms).or(latest_ts);
-    write_backfill_batches(writer, shared, backfill_snaps, encoder)?;
+    write_backfill_batches(writer, shared, backfill_snaps, encoder, compress)?;
     Ok((seq, last_sent_ts))
 }
 
@@ -2389,14 +2422,22 @@ fn stream_subscription<W: Write>(
     shared: &Arc<DaemonShared>,
     since_ts_ms: Option<u64>,
     session_opts: Option<SessionBackfillOpts>,
+    compress: bool,
 ) -> Result<(), ProtocolError> {
     let mut encoder = if session_opts.is_some() {
         DeltaEncoder::with_compacted_metadata()
     } else {
         DeltaEncoder::new()
     };
-    let (mut last_seq, mut last_ts) =
-        send_hello_and_backfill_with_meta(writer, shared, since_ts_ms, session_opts, &mut encoder)?;
+    let (mut last_seq, mut last_ts) = send_hello_and_backfill_with_meta(
+        writer,
+        shared,
+        since_ts_ms,
+        session_opts,
+        &mut encoder,
+        compress,
+    )?;
+    encoder.set_compress_full(compress);
 
     while !shared.shutdown.load(Ordering::Acquire) {
         let next_batch = {
@@ -2459,7 +2500,8 @@ fn stdio_proxy_blocked_reason(req: &ClientRequest) -> Option<&'static str> {
         | ClientRequest::RequestLatest { .. }
         | ClientRequest::RequestHistory { .. }
         | ClientRequest::Subscribe { .. }
-        | ClientRequest::SubscribeSession { .. } => None,
+        | ClientRequest::SubscribeSession { .. }
+        | ClientRequest::SubscribeSessionCompressed { .. } => None,
     }
 }
 

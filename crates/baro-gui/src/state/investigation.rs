@@ -176,8 +176,9 @@ impl GuiState {
             history.push(snapshot);
         }
         let report = peak_pair(&history).and_then(|(a, b)| {
-            compare(history.get(a.index)?, history.get(b)?)
-                .map(|report| report.with_baseline_period(Some(a.period)))
+            let before = history.get(a.index)?;
+            let after = history.get(b)?;
+            compare(&before, &after).map(|report| report.with_baseline_period(Some(a.period)))
         });
         self.panel = Some(
             report.map_or(Panel::Notice("Example unavailable."), |report| {
@@ -198,7 +199,7 @@ impl GuiState {
 
     fn show_pair(&mut self, before: usize, after: usize, period: Option<BaselinePeriod>) {
         let pair = self.history.get(before).zip(self.history.get(after));
-        let Some(report) = pair.and_then(|(a, b)| compare(a, b)) else {
+        let Some(report) = pair.and_then(|(a, b)| compare(&a, &b)) else {
             self.panel = Some(Panel::Notice("Choose a later sample on the same host."));
             return;
         };

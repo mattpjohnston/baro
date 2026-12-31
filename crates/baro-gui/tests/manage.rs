@@ -1653,7 +1653,11 @@ fn assert_reconnecting_cleared_and_unrelated_preserved(
     beta_host_id: &HostId,
 ) {
     assert_eq!(
-        state.active_view().snapshot.map(|s| &s.host.id),
+        state
+            .active_view()
+            .snapshot
+            .map(|s| s.host.id.clone())
+            .as_ref(),
         Some(beta_host_id)
     );
     assert_eq!(

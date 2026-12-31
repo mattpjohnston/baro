@@ -115,9 +115,52 @@ pub struct BaselineSelection {
     pub period: BaselinePeriod,
 }
 
+#[derive(Clone, Copy)]
+struct BaselineObs<'a> {
+    timestamp_ms: u64,
+    host_id: &'a HostId,
+    worst_health: HealthState,
+    readings: [Option<f32>; 7],
+}
+
+impl<'a> BaselineObs<'a> {
+    fn from_snapshot(sample: &'a SystemSnapshot) -> Self {
+        Self {
+            timestamp_ms: sample.timestamp_ms,
+            host_id: &sample.host.id,
+            worst_health: evaluate_subsystems(sample).worst(),
+            readings: baseline_readings_parts(
+                &sample.cpu,
+                &sample.memory,
+                &sample.storage,
+                &sample.gpus,
+                sample.frame.as_ref(),
+            ),
+        }
+    }
+
+    fn from_frame(frame: crate::history::HistoryFrameRef<'a>) -> Self {
+        Self {
+            timestamp_ms: frame.timestamp_ms(),
+            host_id: frame.host_id(),
+            worst_health: frame.default_health(),
+            readings: baseline_readings_parts(
+                frame.cpu(),
+                frame.memory(),
+                frame.storage(),
+                frame.gpus(),
+                frame.frame(),
+            ),
+        }
+    }
+}
+
 #[must_use]
 pub fn preceding_healthy(history: &HistoryStore, at: usize) -> Option<BaselineSelection> {
-    preceding_healthy_by(|index| history.get(index), at)
+    preceding_healthy_by(
+        |index| history.frame(index).map(BaselineObs::from_frame),
+        at,
+    )
 }
 
 #[must_use]
@@ -125,21 +168,24 @@ pub(crate) fn preceding_healthy_snapshots(
     ordered: &[&SystemSnapshot],
     at: usize,
 ) -> Option<BaselineSelection> {
-    preceding_healthy_by(|index| ordered.get(index).copied(), at)
+    preceding_healthy_by(
+        |index| ordered.get(index).copied().map(BaselineObs::from_snapshot),
+        at,
+    )
 }
 
 fn preceding_healthy_by<'a>(
-    get: impl Fn(usize) -> Option<&'a SystemSnapshot>,
+    get: impl Fn(usize) -> Option<BaselineObs<'a>>,
     at: usize,
 ) -> Option<BaselineSelection> {
     let target = get(at)?;
-    let threshold = if evaluate_subsystems(target).worst() >= HealthState::Pressured {
+    let threshold = if target.worst_health >= HealthState::Pressured {
         HealthState::Notice
     } else {
         HealthState::Healthy
     };
-    let eligible = |sample: &SystemSnapshot| {
-        sample.host.id == target.host.id && evaluate_subsystems(sample).worst() <= threshold
+    let eligible = |sample: BaselineObs<'a>| {
+        sample.host_id == target.host_id && sample.worst_health <= threshold
     };
     let last = (0..at)
         .rev()
@@ -151,7 +197,7 @@ fn preceding_healthy_by<'a>(
         .filter_map(|i| {
             let a = get(i - 1)?;
             let b = get(i)?;
-            (a.host.id == target.host.id && a.host.id == b.host.id)
+            (a.host_id == target.host_id && a.host_id == b.host_id)
                 .then_some(b.timestamp_ms.saturating_sub(a.timestamp_ms))
         })
         .collect();
@@ -192,32 +238,33 @@ fn preceding_healthy_by<'a>(
     })
 }
 
-fn baseline_readings(sample: &SystemSnapshot) -> [Option<f32>; 7] {
+fn baseline_readings_parts(
+    cpu: &crate::types::CpuMetrics,
+    memory: &crate::types::MemoryMetrics,
+    storage: &crate::types::StorageMetrics,
+    gpus: &[crate::types::GpuMetrics],
+    frame: Option<&crate::types::FrameMetrics>,
+) -> [Option<f32>; 7] {
     [
-        Some(sample.cpu.total_pct.value() / 100.0),
-        Some(sample.memory.used_pct.value() / 100.0),
-        Some(sample.memory.pressure_pct.value() / 100.0),
-        Some(sample.storage.busy_pct.value() / 100.0),
-        Some((sample.storage.await_ms.value() / 20.0).min(1.0)),
-        sample
-            .gpus
-            .iter()
+        Some(cpu.total_pct.value() / 100.0),
+        Some(memory.used_pct.value() / 100.0),
+        Some(memory.pressure_pct.value() / 100.0),
+        Some(storage.busy_pct.value() / 100.0),
+        Some((storage.await_ms.value() / 20.0).min(1.0)),
+        gpus.iter()
             .map(|gpu| gpu.busy_pct.value() / 100.0)
             .max_by(f32::total_cmp),
-        sample
-            .frame
-            .as_ref()
-            .map(|frame| (frame.frametime_ms.value() / 100.0).min(1.0)),
+        frame.map(|frame| (frame.frametime_ms.value() / 100.0).min(1.0)),
     ]
 }
 
 fn representative_sample<'a>(
-    get: &impl Fn(usize) -> Option<&'a SystemSnapshot>,
+    get: &impl Fn(usize) -> Option<BaselineObs<'a>>,
     first: usize,
     last: usize,
 ) -> Option<usize> {
     let observations: Vec<_> = (first..=last)
-        .filter_map(|index| get(index).map(|sample| (index, baseline_readings(sample))))
+        .filter_map(|index| get(index).map(|sample| (index, sample.readings)))
         .collect();
     // Choose a real frame nearest to per-resource medians, so replay preserves coherent counters.
     let medians: [Option<f32>; 7] = std::array::from_fn(|metric| {

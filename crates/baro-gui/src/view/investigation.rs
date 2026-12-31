@@ -305,7 +305,7 @@ impl BaroGuiView {
     #[must_use]
     pub fn rendered_lens_choice_preview(&self, idx: usize) -> Option<String> {
         let snap = self.state.active_view().snapshot;
-        self.lens_choice_preview_for(idx, snap)
+        self.lens_choice_preview_for(idx, snap.as_deref())
     }
 
     fn lens_choice_preview_for(
@@ -679,7 +679,7 @@ impl BaroGuiView {
         for (idx, label) in self.state.lenses.visible().enumerate() {
             let selected = self.state.lens == idx;
             let hover = pal.bg_hover;
-            let preview = self.lens_choice_preview_for(idx, snap);
+            let preview = self.lens_choice_preview_for(idx, snap.as_deref());
             body = body.child(
                 div()
                     .id(("try-lens", idx))

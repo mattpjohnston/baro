@@ -630,6 +630,7 @@ dependencies = [
 name = "baro-core"
 version = "0.1.0-alpha.11"
 dependencies = [
+ "miniz_oxide 0.9.1",
  "postcard",
  "proptest",
  "serde",

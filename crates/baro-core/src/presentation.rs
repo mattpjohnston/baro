@@ -34,10 +34,12 @@ pub fn network_rate(snapshot: &SystemSnapshot) -> u64 {
 
 #[must_use]
 pub fn history_span(history: &HistoryStore) -> String {
-    let (Some(first), Some(last)) = (history.get(0), history.latest()) else {
+    let (Some(first_ms), Some(last_ms)) =
+        (history.oldest_timestamp_ms(), history.latest_timestamp_ms())
+    else {
         return String::from("No samples");
     };
-    let ms = last.timestamp_ms.saturating_sub(first.timestamp_ms);
+    let ms = last_ms.saturating_sub(first_ms);
     let secs = ms / 1_000;
     match secs {
         0 if ms == 0 => String::from("1 sample"),
@@ -76,27 +78,64 @@ pub struct HistoryPeaks {
 impl HistoryPeaks {
     #[must_use]
     pub fn from_history(history: &HistoryStore) -> Self {
-        Self::from_samples(history.iter())
+        Self::from_frames(history.frames())
+    }
+
+    #[must_use]
+    pub fn from_frames<'a>(
+        frames: impl IntoIterator<Item = crate::history::HistoryFrameRef<'a>>,
+    ) -> Self {
+        let mut peaks = Self::default();
+        for frame in frames {
+            peaks.record(
+                frame.cpu(),
+                frame.memory(),
+                frame.gpus(),
+                frame.frame(),
+                frame.storage(),
+                frame.network(),
+            );
+        }
+        peaks
     }
 
     #[must_use]
     pub fn from_samples<'a>(samples: impl IntoIterator<Item = &'a SystemSnapshot>) -> Self {
         let mut peaks = Self::default();
         for sample in samples {
-            peaks.cpu = peaks.cpu.max(sample.cpu.total_pct.value());
-            peaks.memory = peaks.memory.max(sample.memory.used_pct.value());
-            for gpu in &sample.gpus {
-                let busy = gpu.busy_pct.value();
-                peaks.gpu = Some(peaks.gpu.map_or(busy, |prev| prev.max(busy)));
-            }
-            if let Some(frame) = &sample.frame {
-                let ms = frame.frametime_ms.value();
-                peaks.frame = Some(peaks.frame.map_or(ms, |prev| prev.max(ms)));
-            }
-            peaks.storage = peaks.storage.max(sample.storage.busy_pct.value());
-            peaks.events = peaks.events.max(sample.network.peak_counter_rate());
+            peaks.record(
+                &sample.cpu,
+                &sample.memory,
+                &sample.gpus,
+                sample.frame.as_ref(),
+                &sample.storage,
+                &sample.network,
+            );
         }
         peaks
+    }
+
+    fn record(
+        &mut self,
+        cpu: &crate::types::CpuMetrics,
+        memory: &crate::types::MemoryMetrics,
+        gpus: &[crate::types::GpuMetrics],
+        frame: Option<&crate::types::FrameMetrics>,
+        storage: &crate::types::StorageMetrics,
+        network: &crate::types::NetworkMetrics,
+    ) {
+        self.cpu = self.cpu.max(cpu.total_pct.value());
+        self.memory = self.memory.max(memory.used_pct.value());
+        for gpu in gpus {
+            let busy = gpu.busy_pct.value();
+            self.gpu = Some(self.gpu.map_or(busy, |prev| prev.max(busy)));
+        }
+        if let Some(frame) = frame {
+            let ms = frame.frametime_ms.value();
+            self.frame = Some(self.frame.map_or(ms, |prev| prev.max(ms)));
+        }
+        self.storage = self.storage.max(storage.busy_pct.value());
+        self.events = self.events.max(network.peak_counter_rate());
     }
 
     #[must_use]

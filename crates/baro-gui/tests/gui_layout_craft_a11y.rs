@@ -1075,7 +1075,12 @@ fn seed_overflowing_workers(
 ) -> gpui::Result<()> {
     vcx.update(|_, cx| {
         view.update(cx, |gui, cx| {
-            if let Some(mut snap) = gui.state.active_view().snapshot.cloned() {
+            if let Some(mut snap) = gui
+                .state
+                .active_view()
+                .snapshot
+                .map(std::borrow::Cow::into_owned)
+            {
                 snap.timestamp_ms += 1_000;
                 for extra in 0..count {
                     let Some(pid) = Pid::new(5100 + extra) else {
@@ -1220,7 +1225,12 @@ fn gui_10_focus_recovers_when_focused_workload_row_disappears() -> gpui::Result<
     // Push a fresh snapshot omitting Claude Code so the focused workload row unmounts.
     vcx.update(|_, cx| {
         view.update(cx, |gui, cx| {
-            if let Some(mut snap) = gui.state.active_view().snapshot.cloned() {
+            if let Some(mut snap) = gui
+                .state
+                .active_view()
+                .snapshot
+                .map(std::borrow::Cow::into_owned)
+            {
                 snap.timestamp_ms += 1_000;
                 snap.processes
                     .retain(|p| !p.name.contains("claude") && !p.cmdline.contains("claude"));

@@ -1,7 +1,10 @@
 use std::collections::VecDeque;
 
-use baro_core::history::HistoryStore;
-use baro_core::lens::{EvaluatedView, SubsystemStates, evaluate_frame_health, evaluate_subsystems};
+use baro_core::history::{HistoryFrameRef, HistoryStore};
+use baro_core::lens::{
+    EvaluatedView, SubsystemStates, evaluate_frame_health, evaluate_frame_metrics_health,
+    evaluate_subsystems,
+};
 use baro_core::markers::{MarkerKind, TaskMarkerStore};
 use baro_core::presentation::{HistoryPeaks, history_span};
 use baro_core::profiles::Metric;
@@ -39,6 +42,25 @@ impl RibbonFrameSummary {
             frametime_ms: snap.frame.as_ref().map(|f| f.frametime_ms.value()),
             io_busy_pct: snap.storage.busy_pct.value(),
             subsystems: evaluate_subsystems(snap),
+        }
+    }
+
+    /// Extracts ribbon track values and subsystem USE states from a zero-alloc frame view.
+    #[must_use]
+    pub fn from_frame(frame: HistoryFrameRef<'_>) -> Self {
+        let gpu_busy_pct = frame
+            .gpus()
+            .iter()
+            .map(|g| g.busy_pct.value())
+            .reduce(f32::max);
+        Self {
+            cpu_pct: frame.cpu().total_pct.value(),
+            mem_pct: frame.memory().used_pct.value(),
+            gpu_busy_pct,
+            frame_health: evaluate_frame_metrics_health(frame.frame()),
+            frametime_ms: frame.frame().map(|f| f.frametime_ms.value()),
+            io_busy_pct: frame.storage().busy_pct.value(),
+            subsystems: frame.default_subsystems(),
         }
     }
 
@@ -204,10 +226,10 @@ pub(crate) fn build_ribbon_in_viewport(
         return empty_ribbon(is_live);
     };
 
-    let active_snap = history.get(active_idx);
+    let active_snap = history.frame(active_idx);
     let frametime_mode = active_eval.is_some_and(|ev| {
         ev.shows(Metric::Frame)
-            && (!ev.shows(Metric::Gpu) || active_snap.is_some_and(|s| s.frame.is_some()))
+            && (!ev.shows(Metric::Gpu) || active_snap.is_some_and(|s| s.frame().is_some()))
     });
 
     let [
@@ -225,7 +247,7 @@ pub(crate) fn build_ribbon_in_viewport(
         active_eval.filter(|ev| ev.has_custom_thresholds()),
     );
 
-    let peaks = HistoryPeaks::from_samples(history.iter().take(retained_len));
+    let peaks = HistoryPeaks::from_frames(history.frames().take(retained_len));
     let graphics = if frametime_mode {
         Metric::Frame
     } else {
@@ -236,7 +258,9 @@ pub(crate) fn build_ribbon_in_viewport(
             ev.subsystems.cpu,
             ev.subsystems.memory,
             if frametime_mode {
-                active_snap.map_or(HealthState::Healthy, evaluate_frame_health)
+                active_snap.map_or(HealthState::Healthy, |f| {
+                    evaluate_frame_metrics_health(f.frame())
+                })
             } else {
                 ev.subsystems.gpu
             },
@@ -250,7 +274,7 @@ pub(crate) fn build_ribbon_in_viewport(
     } else {
         ((active_idx + expired) as f32 / (total_len.saturating_sub(1) as f32)).clamp(0.0, 1.0)
     };
-    let end = history.get(retained_len.saturating_sub(1));
+    let end = history.frame(retained_len.saturating_sub(1));
     let marker_ticks = collect_marker_ticks(history, retained_len, total_len, expired, markers);
 
     RibbonSnapshot {
@@ -301,14 +325,14 @@ pub(crate) fn build_ribbon_in_viewport(
 
 fn offset_label(
     is_live: bool,
-    end: Option<&SystemSnapshot>,
-    active: Option<&SystemSnapshot>,
+    end: Option<HistoryFrameRef<'_>>,
+    active: Option<HistoryFrameRef<'_>>,
 ) -> String {
     if is_live {
         return String::from("Live");
     }
     let secs = end.zip(active).map_or(0, |(end, active)| {
-        end.timestamp_ms.saturating_sub(active.timestamp_ms) / 1_000
+        end.timestamp_ms().saturating_sub(active.timestamp_ms()) / 1_000
     });
     format!("-{:02}:{:02}", secs / 60, secs % 60)
 }
@@ -323,16 +347,16 @@ fn collect_marker_ticks(
     let retained_last = retained_len.checked_sub(1);
     let (Some(store), Some(first), Some(last)) = (
         markers,
-        history.get(0),
-        retained_last.and_then(|idx| history.get(idx)),
+        history.frame(0),
+        retained_last.and_then(|idx| history.frame(idx)),
     ) else {
         return Vec::new();
     };
     if store.is_empty() {
         return Vec::new();
     }
-    let first_ts = first.timestamp_ms;
-    let last_ts = last.timestamp_ms;
+    let first_ts = first.timestamp_ms();
+    let last_ts = last.timestamp_ms();
     let in_range = store.markers_in_range(first_ts, last_ts);
     if in_range.is_empty() {
         return Vec::new();
@@ -422,10 +446,10 @@ fn frame_index_ratio_for_timestamp(
     }
     let last_retained = retained_len.saturating_sub(1);
     let last_total = total_len.saturating_sub(1);
-    let first_ts = history.get(0).map_or(0, |s| s.timestamp_ms);
+    let first_ts = history.frame(0).map_or(0, HistoryFrameRef::timestamp_ms);
     let last_ts = history
-        .get(last_retained)
-        .map_or(first_ts, |s| s.timestamp_ms);
+        .frame(last_retained)
+        .map_or(first_ts, HistoryFrameRef::timestamp_ms);
     if ts <= first_ts {
         return ((expired as f64) / (last_total as f64)).clamp(0.0, 1.0) as f32;
     }
@@ -438,16 +462,22 @@ fn frame_index_ratio_for_timestamp(
     let mut hi = last_retained;
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
-        let mid_ts = history.get(mid).map_or(last_ts, |s| s.timestamp_ms);
+        let mid_ts = history
+            .frame(mid)
+            .map_or(last_ts, HistoryFrameRef::timestamp_ms);
         if mid_ts <= ts {
             lo = mid;
         } else {
             hi = mid.saturating_sub(1);
         }
     }
-    let t0 = history.get(lo).map_or(first_ts, |s| s.timestamp_ms);
+    let t0 = history
+        .frame(lo)
+        .map_or(first_ts, HistoryFrameRef::timestamp_ms);
     let t1 = if lo < last_retained {
-        history.get(lo + 1).map_or(t0, |s| s.timestamp_ms)
+        history
+            .frame(lo + 1)
+            .map_or(t0, HistoryFrameRef::timestamp_ms)
     } else {
         t0
     };
@@ -547,11 +577,11 @@ fn resolve_summary(
     let mut summary = summaries
         .get(idx)
         .copied()
-        .or_else(|| history.get(idx).map(RibbonFrameSummary::from_snapshot))?;
+        .or_else(|| history.frame(idx).map(RibbonFrameSummary::from_frame))?;
     if let Some(ev) = custom_thresholds
-        && let Some(snap) = history.get(idx)
+        && let Some(frame) = history.frame(idx)
     {
-        let states = ev.ribbon_subsystems(snap);
+        let states = ev.ribbon_subsystems_for_frame(frame);
         // Only CPU and memory use configurable thresholds. Retain the full-frame
         // GPU diagnosis cached before the process inventory was compacted.
         summary.subsystems.cpu = states.cpu;

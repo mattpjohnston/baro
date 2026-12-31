@@ -1487,8 +1487,8 @@ impl BaroGuiView {
                 && let Some(sample) = self.state.active_view().snapshot
                 && let Some(idx) = book.visible().position(|name| name == d.profile.name)
             {
-                let preview = book.evaluate(idx, sample);
-                let readings = super::build_subsystem_rows(sample, &preview)
+                let preview = book.evaluate(idx, &sample);
+                let readings = super::build_subsystem_rows(&sample, &preview)
                     .iter()
                     .map(|r| format!("{} {}", r.label, r.primary))
                     .collect::<Vec<_>>()

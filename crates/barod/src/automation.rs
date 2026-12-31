@@ -26,7 +26,7 @@ use baro_core::hosts::{Endpoint, HostRegistry, PeerStatus, validate_ssh_componen
 use baro_core::protocol::{
     ClientRequest, DaemonSessionMeta, DeltaDecoder, HistoryQuery, HistoryQueryRejection,
     HistoryReply, HistorySampleSummary, MAX_HISTORY_SUMMARY_CHUNK_SAMPLES, PROTOCOL_VERSION,
-    ServerMessage, read_frame_until, write_frame,
+    ServerMessage, decode_backfill_frames, read_frame_until, write_frame,
 };
 use baro_core::sim::{SIM_CADENCE_MS, SimCollector, SimScenario};
 use baro_core::types::{HostId, SystemSnapshot};
@@ -956,8 +956,29 @@ fn snapshot_decoded_bytes(snap: &SystemSnapshot) -> usize {
     total
 }
 
-/// Strictly decodes `ServerMessage::Backfill` batches up to `done: true`, enforcing both
-/// frame-count and decoded-memory ceilings and rejecting premature EOF or unexpected frames.
+enum BackfillMsg {
+    Batch {
+        frames: Vec<baro_core::protocol::StreamFrame>,
+        done: bool,
+    },
+    Other(ServerMessage),
+}
+
+fn decode_backfill_msg(
+    msg: ServerMessage,
+) -> Result<BackfillMsg, baro_core::protocol::ProtocolError> {
+    match msg {
+        ServerMessage::Backfill { frames, done } => Ok(BackfillMsg::Batch { frames, done }),
+        ServerMessage::CompressedBackfill { payload, done } => Ok(BackfillMsg::Batch {
+            frames: decode_backfill_frames(&payload)?,
+            done,
+        }),
+        other => Ok(BackfillMsg::Other(other)),
+    }
+}
+
+/// Strictly decodes `ServerMessage::Backfill` / `CompressedBackfill` batches up to `done: true`,
+/// enforcing both frame-count and decoded-memory ceilings and rejecting premature EOF or unexpected frames.
 fn read_decoded_backfill_with_limits<R: Read>(
     stream: &mut R,
     deadline: Instant,
@@ -968,14 +989,23 @@ fn read_decoded_backfill_with_limits<R: Read>(
     let mut session_meta = None;
     let mut decoded_bytes = 0_usize;
     loop {
-        match read_frame_until::<_, ServerMessage>(stream, deadline, None) {
-            Ok(Some(ServerMessage::SessionMeta(meta))) => {
+        let msg = match read_frame_until::<_, ServerMessage>(stream, deadline, None) {
+            Ok(Some(m)) => m,
+            Ok(None) => {
+                return Err(CollectError::Parse(String::from(
+                    "peer closed before backfill completed",
+                )));
+            }
+            Err(err) => return Err(CollectError::Io(err.to_string())),
+        };
+        match decode_backfill_msg(msg).map_err(|err| CollectError::Parse(err.to_string()))? {
+            BackfillMsg::Other(ServerMessage::SessionMeta(meta)) => {
                 session_meta = Some(meta);
             }
-            Ok(Some(ServerMessage::Backfill {
+            BackfillMsg::Batch {
                 frames: batch,
                 done,
-            })) => {
+            } => {
                 for frame in batch {
                     if frames.len() >= limits.max_frames {
                         return Err(CollectError::Parse(format!(
@@ -1001,18 +1031,14 @@ fn read_decoded_backfill_with_limits<R: Read>(
                     });
                 }
             }
-            Ok(Some(ServerMessage::Error { message })) => return Err(CollectError::Io(message)),
-            Ok(None) => {
-                return Err(CollectError::Parse(String::from(
-                    "peer closed before backfill completed",
-                )));
+            BackfillMsg::Other(ServerMessage::Error { message }) => {
+                return Err(CollectError::Io(message));
             }
-            Ok(Some(_)) => {
+            BackfillMsg::Other(_) => {
                 return Err(CollectError::Parse(String::from(
                     "unexpected server message during backfill",
                 )));
             }
-            Err(err) => return Err(CollectError::Io(err.to_string())),
         }
     }
 }
@@ -1073,9 +1099,18 @@ fn fetch_legacy_backfill_filtered(
     let mut retained_bytes = 0_usize;
     let mut decoded_total = 0_usize;
     loop {
-        match read_frame_until::<_, ServerMessage>(&mut stream, deadline, None) {
-            Ok(Some(ServerMessage::SessionMeta(_))) => {}
-            Ok(Some(ServerMessage::Backfill { frames, done })) => {
+        let msg = match read_frame_until::<_, ServerMessage>(&mut stream, deadline, None) {
+            Ok(Some(m)) => m,
+            Ok(None) => {
+                return Err(CollectError::Parse(String::from(
+                    "peer closed before legacy backfill completed",
+                )));
+            }
+            Err(err) => return Err(CollectError::Io(err.to_string())),
+        };
+        match decode_backfill_msg(msg).map_err(|err| CollectError::Parse(err.to_string()))? {
+            BackfillMsg::Other(ServerMessage::SessionMeta(_)) => {}
+            BackfillMsg::Batch { frames, done } => {
                 for frame in frames {
                     if decoded_total >= MAX_AUTOMATION_BACKFILL_FRAMES {
                         return Err(CollectError::Parse(format!(
@@ -1111,18 +1146,14 @@ fn fetch_legacy_backfill_filtered(
                     return Ok((Vec::from(ring), history_capacity, tick_ms));
                 }
             }
-            Ok(Some(ServerMessage::Error { message })) => return Err(CollectError::Io(message)),
-            Ok(None) => {
-                return Err(CollectError::Parse(String::from(
-                    "peer closed before legacy backfill completed",
-                )));
+            BackfillMsg::Other(ServerMessage::Error { message }) => {
+                return Err(CollectError::Io(message));
             }
-            Ok(Some(_)) => {
+            BackfillMsg::Other(_) => {
                 return Err(CollectError::Parse(String::from(
                     "unexpected server message during legacy backfill",
                 )));
             }
-            Err(err) => return Err(CollectError::Io(err.to_string())),
         }
     }
 }
@@ -1409,8 +1440,9 @@ fn query_legacy_summary_bounds(
     }
 }
 
-/// Fetches a bounded history window respecting `deadline`, falling back to legacy
-/// `RequestBackfill` on the exact same remaining deadline when needed.
+/// Fetches a bounded history window respecting `deadline`, stepping down
+/// `WindowCompressed -> Window -> RequestBackfill` on the exact same remaining deadline so
+/// released daemons that reject only the compressed tag keep `SessionMeta` and compaction counts.
 fn fetch_window_with_deadline(
     ep: &Endpoint,
     from_ms: Option<u64>,
@@ -1418,40 +1450,55 @@ fn fetch_window_with_deadline(
     max_frames: Option<usize>,
     deadline: Instant,
 ) -> Result<DecodedBackfill, CollectError> {
-    let mut stream = connect_ep_with_deadline(ep, deadline)?;
-    let req = ClientRequest::RequestHistory {
-        protocol_version: PROTOCOL_VERSION,
-        query: HistoryQuery::Window {
+    let queries = [
+        HistoryQuery::WindowCompressed {
             from_ms,
             to_ms,
             max_frames,
         },
-    };
-    match send_ping_and_request(&mut stream, WINDOW_NONCE, &req, deadline)? {
-        Some(ServerMessage::Hello {
-            protocol_version, ..
-        }) if protocol_version == PROTOCOL_VERSION => {
-            read_decoded_backfill_until(&mut stream, deadline, max_frames)
+        HistoryQuery::Window {
+            from_ms,
+            to_ms,
+            max_frames,
+        },
+    ];
+    for query in queries {
+        if deadline_expired(Some(deadline)) {
+            return Err(CollectError::Io(String::from("timed out")));
         }
-        Some(ServerMessage::Error { message }) if !is_legacy_unsupported(&message) => {
-            Err(CollectError::Io(message))
-        }
-        Some(ServerMessage::Error { .. }) | None => {
-            if deadline_expired(Some(deadline)) {
-                return Err(CollectError::Io(String::from("timed out")));
+        let mut stream = connect_ep_with_deadline(ep, deadline)?;
+        let req = ClientRequest::RequestHistory {
+            protocol_version: PROTOCOL_VERSION,
+            query,
+        };
+        match send_ping_and_request(&mut stream, WINDOW_NONCE, &req, deadline)? {
+            Some(ServerMessage::Hello {
+                protocol_version, ..
+            }) if protocol_version == PROTOCOL_VERSION => {
+                return read_decoded_backfill_until(&mut stream, deadline, max_frames);
             }
-            let (frames, _, _) =
-                fetch_legacy_backfill_filtered(ep, from_ms, to_ms, max_frames, deadline)?;
-            Ok(DecodedBackfill {
-                frames,
-                session_meta: None,
-            })
+            Some(ServerMessage::Error { message }) if !is_legacy_unsupported(&message) => {
+                return Err(CollectError::Io(message));
+            }
+            Some(ServerMessage::Error { .. }) | None => {
+                drop(stream);
+            }
+            Some(ServerMessage::History(HistoryReply::Rejected(rej))) => {
+                return Err(CollectError::Parse(format!(
+                    "history window rejected: {rej:?}"
+                )));
+            }
+            Some(_) => return Err(CollectError::Parse(String::from("expected server hello"))),
         }
-        Some(ServerMessage::History(HistoryReply::Rejected(rej))) => Err(CollectError::Parse(
-            format!("history window rejected: {rej:?}"),
-        )),
-        Some(_) => Err(CollectError::Parse(String::from("expected server hello"))),
     }
+    if deadline_expired(Some(deadline)) {
+        return Err(CollectError::Io(String::from("timed out")));
+    }
+    let (frames, _, _) = fetch_legacy_backfill_filtered(ep, from_ms, to_ms, max_frames, deadline)?;
+    Ok(DecodedBackfill {
+        frames,
+        session_meta: None,
+    })
 }
 
 /// Fetches the single latest snapshot respecting `deadline` and enforcing a 1-frame client limit.
