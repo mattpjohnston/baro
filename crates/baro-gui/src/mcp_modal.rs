@@ -30,6 +30,7 @@ pub const MCP_TTL_CHOICES: [(Option<u64>, &str); 4] = [
 pub struct McpModalState {
     pub open: bool,
     pub grants: Vec<McpGrantSummary>,
+    pub selected: usize,
     pub selected_tools: [bool; 4],
     pub ttl_idx: usize,
     pub label: String,
@@ -47,6 +48,7 @@ impl Default for McpModalState {
         Self {
             open: false,
             grants: Vec::new(),
+            selected: 0,
             selected_tools: [true, true, true, true],
             ttl_idx: 0,
             label: String::from("local-agent"),
@@ -113,17 +115,45 @@ impl McpModalState {
         let now_ms = now_unix_ms();
         if let Some(store) = &self.demo_store {
             self.grants = store.summaries(now_ms);
+            self.clamp_selection();
             return;
         }
         match load_grants(&self.resolved_path()) {
             Ok(store) => {
                 self.grants = store.summaries(now_ms);
+                self.clamp_selection();
             }
             Err(err) => {
                 self.grants.clear();
+                self.selected = 0;
                 self.notice = Some((err.to_string(), true));
             }
         }
+    }
+
+    fn clamp_selection(&mut self) {
+        let max_idx = self.grants.len().saturating_sub(1);
+        self.selected = self.selected.min(max_idx);
+    }
+
+    /// Moves grant row selection down by one row (clamped).
+    pub fn select_next(&mut self) {
+        if !self.grants.is_empty() {
+            self.selected = (self.selected + 1).min(self.grants.len().saturating_sub(1));
+        }
+    }
+
+    /// Moves grant row selection up by one row (clamped).
+    pub fn select_prev(&mut self) {
+        self.selected = self.selected.saturating_sub(1);
+    }
+
+    /// Revokes the currently selected grant, if any.
+    pub fn revoke_selected(&mut self) {
+        let Some(id) = self.grants.get(self.selected).map(|g| g.id.clone()) else {
+            return;
+        };
+        self.revoke_grant(&id);
     }
 
     /// Toggles one of the four read-only MCP tool scope checkboxes.
@@ -204,6 +234,7 @@ impl McpModalState {
                         false,
                     ));
                     self.grants = store.summaries(now_ms);
+                    self.selected = self.grants.len().saturating_sub(1);
                 }
                 Err(err) => {
                     self.notice = Some((err, true));
@@ -222,6 +253,7 @@ impl McpModalState {
                     false,
                 ));
                 self.refresh();
+                self.selected = self.grants.len().saturating_sub(1);
             }
             Err(err) => {
                 self.notice = Some((err.to_string(), true));
@@ -284,6 +316,7 @@ impl McpModalState {
             let count = store.prune_inactive(now_ms);
             self.notice = Some((format!("Pruned {count} inactive demo grant(s)."), false));
             self.grants = store.summaries(now_ms);
+            self.clamp_selection();
             return;
         }
         match prune_inactive_grants(&self.resolved_path(), now_ms) {
@@ -357,6 +390,19 @@ pub(crate) fn render_mcp_modal(
         )
 }
 
+fn modal_btn(
+    id: &'static str,
+    label: &str,
+    active: bool,
+    pal: &GuiPalette,
+    radius: f32,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    toolbar_btn(id, label, active, pal, radius, on_click)
+        .tab_index(0)
+        .focus_visible(|s| s.border_color(pal.accent).bg(pal.bg_hover))
+}
+
 fn render_header(
     subtitle: &str,
     pal: &GuiPalette,
@@ -397,7 +443,7 @@ fn render_header(
                 .flex()
                 .items_center()
                 .gap_1p5()
-                .child(toolbar_btn(
+                .child(modal_btn(
                     "mcp-refresh-btn",
                     "Refresh",
                     false,
@@ -408,7 +454,7 @@ fn render_header(
                         cx.notify();
                     }),
                 ))
-                .child(toolbar_btn(
+                .child(modal_btn(
                     "mcp-close-btn",
                     "Close",
                     false,
@@ -459,7 +505,7 @@ fn render_revealed_token(
                 .flex()
                 .items_center()
                 .gap_1p5()
-                .child(toolbar_btn(
+                .child(modal_btn(
                     "mcp-copy-token-btn",
                     "Copy token",
                     false,
@@ -471,7 +517,7 @@ fn render_revealed_token(
                         cx.notify();
                     }),
                 ))
-                .child(toolbar_btn(
+                .child(modal_btn(
                     "mcp-copy-cmd-btn",
                     "Copy client command",
                     false,
@@ -483,7 +529,7 @@ fn render_revealed_token(
                         cx.notify();
                     }),
                 ))
-                .child(toolbar_btn(
+                .child(modal_btn(
                     "mcp-dismiss-token-btn",
                     "Dismiss",
                     false,
@@ -514,7 +560,7 @@ fn render_create_grant_section(
     for (idx, tool) in McpTool::ALL.iter().enumerate() {
         let active = modal.selected_tools.get(idx).copied().unwrap_or(false);
         let btn_id = TOOL_IDS.get(idx).copied().unwrap_or("mcp-tool-x");
-        tools_row = tools_row.child(toolbar_btn(
+        tools_row = tools_row.child(modal_btn(
             btn_id,
             tool.name(),
             active,
@@ -544,7 +590,7 @@ fn render_create_grant_section(
                 .items_center()
                 .flex_wrap()
                 .gap_2()
-                .child(toolbar_btn(
+                .child(modal_btn(
                     "mcp-label-btn",
                     &format!("Label: {label_text}"),
                     modal.editing_label,
@@ -555,7 +601,7 @@ fn render_create_grant_section(
                         cx.notify();
                     }),
                 ))
-                .child(toolbar_btn(
+                .child(modal_btn(
                     "mcp-ttl-btn",
                     &format!("TTL: {ttl_label}"),
                     false,
@@ -566,7 +612,7 @@ fn render_create_grant_section(
                         cx.notify();
                     }),
                 ))
-                .child(toolbar_btn(
+                .child(modal_btn(
                     "mcp-create-btn",
                     "Create grant",
                     true,
@@ -660,13 +706,21 @@ fn render_grants_list(
     }
 
     for (idx, grant) in modal.grants.iter().enumerate() {
-        section = section.child(render_grant_row(idx, grant, pal, radius, cx));
+        section = section.child(render_grant_row(
+            idx,
+            idx == modal.selected,
+            grant,
+            pal,
+            radius,
+            cx,
+        ));
     }
     section
 }
 
 fn render_grant_row(
     idx: usize,
+    selected: bool,
     grant: &McpGrantSummary,
     pal: &GuiPalette,
     radius: f32,
@@ -683,8 +737,12 @@ fn render_grant_row(
         .expires_at_ms
         .map_or_else(|| String::from("No expiry"), format_utc_timestamp_ms);
     let id_for_revoke = grant.id.clone();
+    let prefix = if selected { "▸ " } else { "" };
     let mut row = div()
+        .px_1()
         .py_1p5()
+        .rounded(px(radius))
+        .when(selected, |el| el.bg(pal.accent_soft))
         .border_b_1()
         .border_color(pal.border_hairline)
         .flex()
@@ -707,7 +765,7 @@ fn render_grant_row(
                                 .font_family(MONO_FONT)
                                 .text_xs()
                                 .text_color(pal.text_primary)
-                                .child(SharedString::from(grant.id.clone())),
+                                .child(SharedString::from(format!("{prefix}{}", grant.id))),
                         )
                         .child(
                             div()
@@ -739,6 +797,8 @@ fn render_grant_row(
                 .id(revoke_id)
                 .role(Role::Button)
                 .aria_label(revoke_aria)
+                .tab_index(0)
+                .focus_visible(|s| s.border_color(pal.accent).bg(pal.bg_hover))
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .px_2()
@@ -773,7 +833,7 @@ fn render_footer(
         .any(|g| g.status != McpGrantStatus::Active);
     let mut actions = div().flex().items_center().gap_1p5();
     if has_active {
-        actions = actions.child(toolbar_btn(
+        actions = actions.child(modal_btn(
             "mcp-revoke-all-btn",
             "Revoke all",
             false,
@@ -786,7 +846,7 @@ fn render_footer(
         ));
     }
     if has_inactive {
-        actions = actions.child(toolbar_btn(
+        actions = actions.child(modal_btn(
             "mcp-prune-btn",
             "Prune inactive",
             false,
@@ -812,6 +872,6 @@ fn render_footer(
             div()
                 .text_xs()
                 .text_color(pal.text_muted)
-                .child("Esc / M to close"),
+                .child("1-4 tools · e label · t TTL · n create · c copy · j/k select · x revoke · X all · p prune · Esc/M"),
         )
 }

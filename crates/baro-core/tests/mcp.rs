@@ -260,9 +260,21 @@ fn initialize_advertises_capabilities_and_denies_unauthorized_calls() {
     let unauth = TestBackend::new(store.clone(), None, now);
     let init_unauth = call(
         &unauth,
-        &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}),
+        &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
     );
+    assert_eq!(init_unauth["result"]["protocolVersion"], "2025-06-18");
     assert!(init_unauth["result"]["capabilities"].get("tools").is_none());
+    assert!(
+        init_unauth["result"]["capabilities"]["experimental"]["baro"]
+            .get("host")
+            .is_none()
+    );
+    let reason = init_unauth["result"]["capabilities"]["experimental"]["baro"]["denialReason"]
+        .as_str()
+        .expect("denialReason");
+    assert!(reason.contains("BARO_MCP_TOKEN"), "got {reason}");
+    assert!(reason.contains("--token-file"), "got {reason}");
+    assert!(!reason.contains("[redacted]"), "got {reason}");
     assert_eq!(
         init_unauth["result"]["capabilities"]["experimental"]["baro"]["authorized"],
         false
@@ -526,4 +538,101 @@ fn redaction_strips_secrets_pod_uids_sessions_mac_nics_and_ansi() {
             "leaked {needle} in {sizing_json}"
         );
     }
+}
+
+#[test]
+fn diagnose_history_redacts_bare_cgroup_names_preserves_rules_and_blocks_live_oracle() {
+    let mut sim = SimCollector::with_scenario(7, SimScenario::AgentsMemory);
+    let mut frames = sim.preseed_history(60);
+    if let Some(last) = frames.last_mut() {
+        last.memory.oom_kills_delta = Some(2);
+        last.cgroups.push(CgroupSample {
+            path: Arc::from("/user.slice/user-1000.slice/session-3.scope"),
+            cpu_pct: NonNegF32::new(72.0),
+            cpu_throttled_pct: Some(NonNegF32::new(25.0)),
+            memory_current: Bytes(8 * 1_073_741_824),
+            memory_peak: Some(Bytes(10 * 1_073_741_824)),
+            memory_psi: Some(PsiMetric::new(Percent::new(22.0), Percent::new(12.0))),
+            io_read_bytes_per_sec: 4 * 1_048_576,
+            io_write_bytes_per_sec: 2 * 1_048_576,
+            oom_kills_delta: 2,
+            memory_high_events_delta: 0,
+            memory_max_events_delta: 0,
+            is_leaf: true,
+        });
+        last.cgroups.push(CgroupSample {
+            path: Arc::from("/workloads.slice/api-secret-worker.service"),
+            cpu_pct: NonNegF32::new(12.0),
+            cpu_throttled_pct: None,
+            memory_current: Bytes(2 * 1_073_741_824),
+            memory_peak: None,
+            memory_psi: None,
+            io_read_bytes_per_sec: 0,
+            io_write_bytes_per_sec: 0,
+            oom_kills_delta: 1,
+            memory_high_events_delta: 0,
+            memory_max_events_delta: 0,
+            is_leaf: true,
+        });
+    }
+    let last = frames.last().expect("last frame");
+    let explained = redact_explain_report_for_mcp(build_explain_report(
+        last,
+        ExplainSourceKind::DemoSimulation,
+        last.timestamp_ms,
+    ));
+    let explained_json = serde_json::to_string(&explained).expect("json");
+    for needle in ["session-3", "user-1000", "api-secret-worker"] {
+        assert!(
+            !explained_json.contains(needle),
+            "leaked {needle} in {explained_json}"
+        );
+    }
+    assert!(
+        explained
+            .verdict
+            .matched_rules
+            .iter()
+            .any(|r| r.contains('=') && !r.contains("[redacted]")),
+        "expected preserved metric rule, got {:?}",
+        explained.verdict.matched_rules
+    );
+
+    let hist = build_live_history_summary(
+        &frames,
+        last.timestamp_ms.saturating_sub(900_000),
+        last.timestamp_ms,
+        last.timestamp_ms,
+        None,
+        20,
+        true,
+    );
+    let hist_json = serde_json::to_string(&hist).expect("json");
+    for needle in ["session-3", "user-1000", "api-secret-worker"] {
+        assert!(
+            !hist_json.contains(needle),
+            "leaked {needle} in {hist_json}"
+        );
+    }
+
+    for raw_probe in ["session-3", "api-secret-worker", "user-1000"] {
+        let probed = build_live_cgroup_top(
+            Some(last),
+            last.timestamp_ms,
+            baro_core::mcp::McpCgroupSort::Cpu,
+            10,
+            Some(raw_probe),
+            true,
+        );
+        assert_eq!(probed.total_matching, 0, "live oracle leaked {raw_probe}");
+    }
+    let redacted_hit = build_live_cgroup_top(
+        Some(last),
+        last.timestamp_ms,
+        baro_core::mcp::McpCgroupSort::Cpu,
+        10,
+        Some("session-[id].scope"),
+        true,
+    );
+    assert_eq!(redacted_hit.total_matching, 1);
 }

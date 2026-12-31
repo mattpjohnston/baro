@@ -21,15 +21,17 @@ use crate::explain::{ExplainReport, sanitize_inline_text};
 use crate::lens::evaluate;
 use crate::report_redact::contains_private_or_cmdline_token;
 use crate::sizing::{
-    Percentiles, RollupEvent, RollupTier, SizingReport, SizingWindow, TIER_1M_RETENTION_MS,
-    TIER_5M_RETENTION_MS, TIER_10S_RETENTION_MS, cgroup_matches_filter, compute_percentiles,
+    CgroupSizingSummary, CgroupSummaryBuilder, Percentiles, RollupEvent, RollupTier,
+    SizingQueryInput, SizingReport, SizingWindow, TIER_1M_RETENTION_MS, TIER_5M_RETENTION_MS,
+    TIER_10S_RETENTION_MS, cgroup_matches_filter, compute_percentiles, demo_sizing_dataset,
+    evaluate_sizing_report,
 };
 use crate::types::{HealthState, Lens, SystemSnapshot};
 
 /// Supported MCP protocol versions (newest preferred).
-pub const MCP_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05", "2025-06-18"];
+pub const MCP_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 /// Default protocol version returned when the client omits or proposes an unsupported version.
-pub const MCP_DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
+pub const MCP_DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
 
 pub const MCP_CAPABILITIES_SCHEMA: &str = "baro.mcp.capabilities.v1";
 pub const MCP_DIAGNOSE_SCHEMA: &str = "baro.mcp.diagnose.v1";
@@ -1003,54 +1005,126 @@ fn looks_like_long_hex(lower: &str) -> bool {
         .any(|tok| tok.len() >= 12 && tok.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-fn redact_mac_like_nic_names(text: &str) -> String {
-    let mut out = Vec::new();
-    for word in text.split_whitespace() {
-        let lower = word.to_ascii_lowercase();
-        let trimmed = lower.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-        let is_mac_nic = (trimmed.starts_with("enx") || trimmed.starts_with("wlx"))
-            && trimmed.len() == 15
-            && trimmed.bytes().skip(3).all(|b| b.is_ascii_hexdigit());
-        if is_mac_nic {
-            out.push("[nic]");
-        } else {
-            out.push(word);
-        }
+/// Matches an MCP cgroup filter strictly against the redacted cgroup path so callers
+/// cannot probe or recover redacted UIDs, session IDs, or secrets character by character.
+#[must_use]
+pub fn mcp_cgroup_matches_filter(raw_path: &str, filter: &str) -> bool {
+    cgroup_matches_filter(&redact_cgroup_path(raw_path), filter)
+}
+
+fn is_mac_like_nic_core(core_lower: &str) -> bool {
+    (core_lower.starts_with("enx") || core_lower.starts_with("wlx"))
+        && core_lower.len() == 15
+        && core_lower.bytes().skip(3).all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_cgroup_unit_token(core_lower: &str) -> bool {
+    std::path::Path::new(core_lower)
+        .extension()
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("slice")
+                || ext.eq_ignore_ascii_case("scope")
+                || ext.eq_ignore_ascii_case("service")
+        })
+}
+
+fn trim_outer_punct(word: &str) -> (&str, &str, &str) {
+    let is_punct = |c: char| {
+        matches!(
+            c,
+            '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | ':' | '\'' | '"'
+        )
+    };
+    let lead_len = word
+        .char_indices()
+        .find(|&(_, c)| !is_punct(c))
+        .map_or(word.len(), |(i, _)| i);
+    let after_lead = &word[lead_len..];
+    let trail_start = after_lead
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| !is_punct(c))
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    (
+        &word[..lead_len],
+        &after_lead[..trail_start],
+        &after_lead[trail_start..],
+    )
+}
+
+fn redact_detail_word(word: &str) -> String {
+    let (lead, core, trail) = trim_outer_punct(word);
+    if core.is_empty() {
+        return word.to_owned();
     }
-    out.join(" ")
+    let lower = core.to_ascii_lowercase();
+    let replaced = if core.starts_with('/') {
+        redact_cgroup_path(core)
+    } else if is_mac_like_nic_core(&lower) {
+        String::from("[nic]")
+    } else if is_cgroup_unit_token(&lower)
+        || lower.starts_with("user-")
+        || lower.starts_with("session-")
+        || lower.starts_with("pod")
+        || core.contains('@')
+        || core.contains('=')
+        || SECRET_SEG_PREFIXES.iter().any(|p| lower.starts_with(p))
+        || SENSITIVE_SEG_KEYWORDS.iter().any(|kw| lower.contains(kw))
+        || looks_like_uuid(&lower)
+        || looks_like_long_hex(&lower)
+        || contains_private_or_cmdline_token(core)
+    {
+        redact_cgroup_segment(core)
+    } else {
+        core.to_owned()
+    };
+    format!("{lead}{replaced}{trail}")
+}
+
+fn redact_mcp_rule(rule: &str) -> String {
+    let clean = sanitize_inline_text(rule);
+    let lower = clean.to_ascii_lowercase();
+    let safe_chars = clean.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'_' | b'.' | b'[' | b']' | b'%' | b'=' | b',' | b'<' | b'>' | b':' | b'+' | b'-'
+            )
+    });
+    let has_sensitive = SECRET_SEG_PREFIXES.iter().any(|p| lower.contains(p))
+        || SENSITIVE_SEG_KEYWORDS.iter().any(|kw| lower.contains(kw))
+        || looks_like_long_hex(&lower);
+    if safe_chars && !has_sensitive {
+        clean
+    } else {
+        redact_mcp_detail(&clean)
+    }
 }
 
 fn redact_mcp_detail(raw: &str) -> String {
     let clean = sanitize_inline_text(raw);
-    let mac_redacted = redact_mac_like_nic_names(&clean);
     let mut parts = Vec::new();
-    for seg in mac_redacted.split(" · ") {
+    for seg in clean.split(" · ") {
         let trimmed = seg.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed.starts_with('/') {
-            parts.push(redact_cgroup_path(trimmed));
-        } else if contains_private_or_cmdline_token(trimmed)
-            || SENSITIVE_SEG_KEYWORDS
-                .iter()
-                .any(|kw| trimmed.to_ascii_lowercase().contains(kw))
-            || trimmed.to_ascii_lowercase().contains("user-")
-            || trimmed.to_ascii_lowercase().contains("session-")
-            || looks_like_long_hex(&trimmed.to_ascii_lowercase())
-        {
-            parts.push(redact_diagnostic_text(trimmed));
+        let rebuilt = if trimmed.starts_with('/') && !trimmed.contains(char::is_whitespace) {
+            redact_cgroup_path(trimmed)
         } else {
-            parts.push(trimmed.to_owned());
+            trimmed
+                .split_whitespace()
+                .map(redact_detail_word)
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        if contains_private_or_cmdline_token(&rebuilt) {
+            parts.push(redact_diagnostic_text(&rebuilt));
+        } else {
+            parts.push(rebuilt);
         }
     }
-    let joined = parts.join(" · ");
-    let lower = joined.to_ascii_lowercase();
-    if looks_like_long_hex(&lower) || contains_private_or_cmdline_token(&joined) {
-        redact_diagnostic_text(&joined)
-    } else {
-        joined
-    }
+    parts.join(" · ")
 }
 
 /// Applies strict MCP redaction to an [`ExplainReport`].
@@ -1084,7 +1158,7 @@ pub fn redact_explain_report_for_mcp(mut report: ExplainReport) -> ExplainReport
         anomaly.detail = redact_mcp_detail(&anomaly.detail);
     }
     for rule in &mut report.verdict.matched_rules {
-        *rule = redact_mcp_detail(rule);
+        *rule = redact_mcp_rule(rule);
     }
     for u in &mut report.verdict.unknowns {
         *u = redact_mcp_detail(u);
@@ -1110,6 +1184,83 @@ pub fn redact_explain_report_for_mcp(mut report: ExplainReport) -> ExplainReport
         format!("{clean_head} · {detail_part}{stale_suffix}")
     };
     report
+}
+
+/// Builds a demo [`SizingReport`] whose cgroup and event paths are redacted prior to filtering.
+#[must_use]
+pub fn demo_mcp_sizing_report(
+    scenario: crate::sim::SimScenario,
+    window: SizingWindow,
+    cgroup_filter: Option<&str>,
+) -> SizingReport {
+    let (host, buckets, mut cgroups, mut events, from_ms, to_ms, tier) =
+        demo_sizing_dataset(scenario, window);
+    for cg in &mut cgroups {
+        cg.path = std::sync::Arc::from(redact_cgroup_path(&cg.path));
+    }
+    for ev in &mut events {
+        ev.cgroup_path = ev.cgroup_path.as_deref().map(redact_cgroup_path);
+        ev.detail = redact_mcp_detail(&ev.detail);
+    }
+    let safe_filter = cgroup_filter.map(str::trim).filter(|s| !s.is_empty());
+    let filtered_events: Vec<RollupEvent> = events
+        .into_iter()
+        .filter(|ev| {
+            safe_filter.is_none_or(|pat| {
+                ev.cgroup_path
+                    .as_deref()
+                    .is_some_and(|p| cgroup_matches_filter(p, pat))
+            })
+        })
+        .collect();
+    evaluate_sizing_report(SizingQueryInput {
+        host: Some(&host),
+        window,
+        from_ms,
+        to_ms,
+        tier: Some(tier),
+        cgroup_filter: safe_filter,
+        buckets: &buckets,
+        cgroups: &cgroups,
+        precomputed_cgroups: None,
+        events: &filtered_events,
+        total_event_count: Some(filtered_events.len()),
+    })
+}
+
+/// Aggregates uncapped demo cgroup summaries filtered strictly against redacted paths.
+#[must_use]
+pub fn demo_mcp_rollup_cgroups(
+    scenario: crate::sim::SimScenario,
+    window: SizingWindow,
+    cgroup_filter: Option<&str>,
+) -> Vec<CgroupSizingSummary> {
+    let (_, _, cgroups, _, _, _, _) = demo_sizing_dataset(scenario, window);
+    let safe_filter = cgroup_filter.map(str::trim).filter(|s| !s.is_empty());
+    let mut map: BTreeMap<String, CgroupSummaryBuilder> = BTreeMap::new();
+    for s in cgroups {
+        let redacted_path = redact_cgroup_path(&s.path);
+        if let Some(pat) = safe_filter
+            && !cgroup_matches_filter(&redacted_path, pat)
+        {
+            continue;
+        }
+        let acc = map
+            .entry(redacted_path.clone())
+            .or_insert_with(|| CgroupSummaryBuilder::new(redacted_path));
+        acc.observe(
+            s.cpu_pct_avg,
+            s.mem_current_bytes_max,
+            s.mem_peak_bytes_max,
+            s.mem_psi_some_avg,
+            s.io_read_bps_avg,
+            s.io_write_bps_avg,
+            s.oom_kills_sum,
+        );
+    }
+    map.into_values()
+        .filter_map(CgroupSummaryBuilder::finish)
+        .collect()
 }
 
 /// Applies strict MCP redaction to a [`SizingReport`].
@@ -1348,7 +1499,8 @@ impl LiveHistoryAccum {
             .cgroups
             .iter()
             .filter(|cg| {
-                cg.is_leaf && cgroup_filter.is_none_or(|pat| cgroup_matches_filter(&cg.path, pat))
+                cg.is_leaf
+                    && cgroup_filter.is_none_or(|pat| mcp_cgroup_matches_filter(&cg.path, pat))
             })
             .map(|cg| cg.oom_kills_delta)
             .sum();
@@ -1374,7 +1526,7 @@ impl LiveHistoryAccum {
                 .iter()
                 .find(|cg| {
                     cg.oom_kills_delta > 0
-                        && cgroup_filter.is_none_or(|pat| cgroup_matches_filter(&cg.path, pat))
+                        && cgroup_filter.is_none_or(|pat| mcp_cgroup_matches_filter(&cg.path, pat))
                 })
                 .map(|cg| cg.path.as_ref());
             if cgroup_filter.is_none() || raw_cg_path.is_some() {
@@ -1401,8 +1553,9 @@ impl LiveHistoryAccum {
                 })
                 .flatten();
             if cgroup_filter.is_none()
-                || raw_cg_path
-                    .is_some_and(|p| cgroup_filter.is_none_or(|pat| cgroup_matches_filter(p, pat)))
+                || raw_cg_path.is_some_and(|p| {
+                    cgroup_filter.is_none_or(|pat| mcp_cgroup_matches_filter(p, pat))
+                })
             {
                 self.events.push(RollupEvent {
                     ts_ms: snap.timestamp_ms,
@@ -1700,7 +1853,8 @@ pub struct McpCgroupTopEntry {
     pub cpu_pct: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpu_throttled_pct: Option<f32>,
-    pub memory_current_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_current_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_peak_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1764,12 +1918,12 @@ pub fn build_live_cgroup_top(
         .cgroups
         .iter()
         .filter(|cg| cg.is_leaf)
-        .filter(|cg| cgroup_filter.is_none_or(|pat| cgroup_matches_filter(&cg.path, pat)))
+        .filter(|cg| cgroup_filter.is_none_or(|pat| mcp_cgroup_matches_filter(&cg.path, pat)))
         .map(|cg| McpCgroupTopEntry {
             path: redact_cgroup_path(&cg.path),
             cpu_pct: cg.cpu_pct.value(),
             cpu_throttled_pct: cg.cpu_throttled_pct.map(crate::types::NonNegF32::value),
-            memory_current_bytes: cg.memory_current.as_u64(),
+            memory_current_bytes: Some(cg.memory_current.as_u64()),
             memory_peak_bytes: cg.memory_peak.map(crate::types::Bytes::as_u64),
             memory_psi_some_pct: cg.memory_psi.map(|p| p.primary_some().value()),
             io_read_bytes_per_sec: cg.io_read_bytes_per_sec,
@@ -1806,27 +1960,25 @@ pub fn build_live_cgroup_top(
     }
 }
 
-/// Projects rollup cgroup summaries into a redacted `baro.cgroup_top.v1` payload.
+/// Projects uncapped rollup cgroup summaries into a redacted `baro.cgroup_top.v1` payload.
 #[must_use]
 pub fn build_rollup_cgroup_top(
-    report: SizingReport,
+    cgroups: Vec<CgroupSizingSummary>,
     window_label: &str,
     source: &str,
     observed_at_ms: u64,
     sort: McpCgroupSort,
     limit: usize,
 ) -> McpCgroupTopPayload {
-    let redacted = redact_sizing_report_for_mcp(report);
-    let mut entries: Vec<McpCgroupTopEntry> = redacted
-        .top_cgroups
+    let mut entries: Vec<McpCgroupTopEntry> = cgroups
         .into_iter()
         .map(|cg| {
             let mem_peak_bytes = (cg.memory_peak_gib.max(0.0) * 1_073_741_824.0).round() as u64;
             McpCgroupTopEntry {
-                path: cg.path,
+                path: redact_cgroup_path(&cg.path),
                 cpu_pct: cg.cpu_pct.map_or(0.0, |p| p.p95),
                 cpu_throttled_pct: None,
-                memory_current_bytes: mem_peak_bytes,
+                memory_current_bytes: None,
                 memory_peak_bytes: Some(mem_peak_bytes),
                 memory_psi_some_pct: cg.mem_psi_some_pct.map(|p| p.p95),
                 io_read_bytes_per_sec: cg.io_read_bps_avg,
@@ -1867,10 +2019,17 @@ fn sort_cgroup_entries(entries: &mut [McpCgroupTopEntry], sort: McpCgroupSort) {
             .cpu_pct
             .total_cmp(&a.cpu_pct)
             .then_with(|| a.path.cmp(&b.path)),
-        McpCgroupSort::Memory => b
-            .memory_current_bytes
-            .cmp(&a.memory_current_bytes)
-            .then_with(|| a.path.cmp(&b.path)),
+        McpCgroupSort::Memory => {
+            let b_mem = b
+                .memory_peak_bytes
+                .unwrap_or(0)
+                .max(b.memory_current_bytes.unwrap_or(0));
+            let a_mem = a
+                .memory_peak_bytes
+                .unwrap_or(0)
+                .max(a.memory_current_bytes.unwrap_or(0));
+            b_mem.cmp(&a_mem).then_with(|| a.path.cmp(&b.path))
+        }
         McpCgroupSort::Io => b
             .io_read_bytes_per_sec
             .saturating_add(b.io_write_bytes_per_sec)
@@ -2025,10 +2184,10 @@ fn handle_initialize(id: &Value, params: Option<&Value>, backend: &dyn McpBacken
     let protocol_version = requested
         .filter(|v| MCP_PROTOCOL_VERSIONS.contains(v))
         .unwrap_or(MCP_DEFAULT_PROTOCOL_VERSION);
-    let host_caps = backend.host_capabilities();
     let mut capabilities = BTreeMap::<String, Value>::new();
     let baro_ext = match backend.authorize() {
         Ok(grant) => {
+            let host_caps = backend.host_capabilities();
             let _ = capabilities.insert(String::from("tools"), json!({ "listChanged": false }));
             let permitted: Vec<&str> = grant.tools.iter().copied().map(McpTool::name).collect();
             json!({
@@ -2047,14 +2206,13 @@ fn handle_initialize(id: &Value, params: Option<&Value>, backend: &dyn McpBacken
         Err(err) => json!({
             "schema": MCP_CAPABILITIES_SCHEMA,
             "authorized": false,
-            "denialReason": redact_diagnostic_text(&err.message()),
+            "denialReason": err.message(),
             "permittedTools": [],
             "readOnly": true,
             "redacted": true,
             "localOnly": true,
             "networkListener": false,
             "prohibitedOperations": PROHIBITED_OPERATIONS,
-            "host": host_caps,
         }),
     };
     let _ = capabilities.insert(String::from("experimental"), json!({ "baro": baro_ext }));
@@ -2075,11 +2233,7 @@ fn handle_tools_list(id: &Value, backend: &dyn McpBackend) -> String {
     let grant = match backend.authorize() {
         Ok(g) => g,
         Err(err) => {
-            return jsonrpc_error_line(
-                id,
-                ERR_UNAUTHORIZED,
-                &redact_diagnostic_text(&err.message()),
-            );
+            return jsonrpc_error_line(id, ERR_UNAUTHORIZED, &err.message());
         }
     };
     let tools: Vec<Value> = grant
@@ -2095,11 +2249,7 @@ fn handle_tools_call(id: &Value, params: Option<&Value>, backend: &dyn McpBacken
     let grant = match backend.authorize() {
         Ok(g) => g,
         Err(err) => {
-            return jsonrpc_error_line(
-                id,
-                ERR_UNAUTHORIZED,
-                &redact_diagnostic_text(&err.message()),
-            );
+            return jsonrpc_error_line(id, ERR_UNAUTHORIZED, &err.message());
         }
     };
     let Some(obj) = params.and_then(Value::as_object) else {
@@ -2153,7 +2303,14 @@ fn handle_tools_call(id: &Value, params: Option<&Value>, backend: &dyn McpBacken
                 }),
             )
         }
-        Err((code, msg)) => jsonrpc_error_line(id, code, &redact_diagnostic_text(&msg)),
+        Err((code, msg)) => {
+            let safe = if code == ERR_INTERNAL {
+                redact_diagnostic_text(&msg)
+            } else {
+                msg
+            };
+            jsonrpc_error_line(id, code, &safe)
+        }
     }
 }
 

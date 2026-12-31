@@ -447,7 +447,7 @@ pub fn render_mcp_panel(
         )));
     }
 
-    push_mcp_grant_lines(&mut lines, ui, width, palette);
+    push_mcp_grant_lines(&mut lines, ui, width, usize::from(body.height), palette);
 
     lines.truncate(usize::from(body.height));
     frame.render_widget(Paragraph::new(lines), body);
@@ -515,7 +515,7 @@ fn push_mcp_tool_line(
     for (idx, tool) in McpTool::ALL.iter().enumerate() {
         let on = ui.selected_tools.get(idx).copied().unwrap_or(false);
         let mark = if on { "x" } else { " " };
-        let piece = if width < 70 {
+        let piece = if width < 84 {
             let short = match tool {
                 McpTool::Diagnose => "diag",
                 McpTool::HistorySummary => "hist",
@@ -542,13 +542,33 @@ fn push_mcp_grant_lines(
     lines: &mut Vec<Line<'_>>,
     ui: &McpUiState,
     width: usize,
+    body_height: usize,
     palette: &ThemePalette,
 ) {
+    let total = ui.grants.len();
+    let avail_rows = body_height.saturating_sub(lines.len().saturating_add(1));
+    let (start, end) = if total > avail_rows && avail_rows > 0 {
+        let max_start = total.saturating_sub(avail_rows);
+        let first = ui
+            .selected
+            .saturating_add(1)
+            .saturating_sub(avail_rows)
+            .min(max_start);
+        (first, (first + avail_rows).min(total))
+    } else {
+        (0, total)
+    };
+    let heading = if total > avail_rows && avail_rows > 0 {
+        format!(
+            " Grants ({}-{} of {total}; hashes stored only):",
+            start.saturating_add(1),
+            end
+        )
+    } else {
+        String::from(" Grants (hashes stored only; revoking applies immediately):")
+    };
     lines.push(Line::from(Span::styled(
-        truncate(
-            " Grants (hashes stored only; revoking applies immediately):",
-            width,
-        ),
+        truncate(&heading, width),
         Style::default().fg(palette.text_secondary),
     )));
 
@@ -562,7 +582,13 @@ fn push_mcp_grant_lines(
         )));
         return;
     }
-    for (idx, g) in ui.grants.iter().enumerate() {
+    for (idx, g) in ui
+        .grants
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(end.saturating_sub(start))
+    {
         let marker = if idx == ui.selected { "▸ " } else { "  " };
         let exp = g
             .expires_at_ms

@@ -510,3 +510,60 @@ fn cli_mcp_serve_reads_isolated_barod_socket_and_sqlite_rollup_db() {
     let _ = fs::remove_dir_all(&dir);
     assert!(serve_status.success());
 }
+
+#[test]
+fn tui_mcp_panel_scrolls_selected_grant_into_view_and_fits_80_cols() {
+    let dir = temp_dir("tui-scroll");
+    let grants_path = dir.join("mcp_grants.json");
+    let mut sim = SimCollector::with_scenario(7, SimScenario::MlDataloader);
+    let frames = sim.preseed_history(10);
+    let mut state = AppState::with_history(frames, ThemePalette::from_kind(ThemeKind::Dark));
+    state.settings.demo_mode = false;
+    state.input_mode = InputMode::Mcp;
+    state.mcp.open(&grants_path, true);
+
+    for _ in 0..20 {
+        assert_eq!(
+            handle_mcp_key(
+                &mut state.mcp,
+                KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+                &grants_path
+            ),
+            McpKeyOutcome::Redraw
+        );
+    }
+    assert_eq!(state.mcp.grants.len(), 20);
+    assert_eq!(state.mcp.selected, 19);
+
+    let screen = render_to_string(&state, 80, 24);
+    assert_no_box_corners(&screen);
+    assert!(
+        screen.contains("1[x] diag"),
+        "80-col tools clipped:\n{screen}"
+    );
+    assert!(
+        screen.contains("4[x] cg"),
+        "80-col tools clipped:\n{screen}"
+    );
+    assert!(
+        screen.contains("demo-0020"),
+        "selected grant scrolled off screen:\n{screen}"
+    );
+    assert!(screen.contains("of 20"), "missing scroll range:\n{screen}");
+
+    for _ in 0..19 {
+        let _ = handle_mcp_key(
+            &mut state.mcp,
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE),
+            &grants_path,
+        );
+    }
+    assert_eq!(state.mcp.selected, 0);
+    let top_screen = render_to_string(&state, 80, 24);
+    assert!(
+        top_screen.contains("demo-0001"),
+        "first grant missing after scrolling up:\n{top_screen}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

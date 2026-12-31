@@ -27,18 +27,21 @@ use baro_core::mcp::{
     McpDiagnoseParams, McpDiagnosePayload, McpGrantStore, McpGrantSummary, McpHardwareSizingParams,
     McpHardwareSizingPayload, McpHistorySummaryParams, McpHistorySummaryPayload,
     McpHostCapabilities, McpTool, build_live_cgroup_top, build_live_history_summary,
-    build_rollup_cgroup_top, build_rollup_history_summary, hex_encode,
-    redact_explain_report_for_mcp, redact_sizing_report_for_mcp,
+    build_rollup_cgroup_top, build_rollup_history_summary, demo_mcp_rollup_cgroups,
+    demo_mcp_sizing_report, hex_encode, redact_explain_report_for_mcp,
+    redact_sizing_report_for_mcp,
 };
 use baro_core::sim::{SimCollector, SimScenario};
-use baro_core::sizing::{SizingWindow, demo_sizing_report};
+use baro_core::sizing::SizingWindow;
 use baro_core::types::{Bytes, CgroupSample, NonNegF32, Percent, PsiMetric, SystemSnapshot};
 
 use crate::client::{config_dir, fetch_backfill_snapshots, fetch_latest_snapshot};
 use crate::diagnostics::{DiagnoseRequest, DiagnosticsTarget, diagnose};
 use crate::fleet::probe_fresh_local_snapshot;
 use crate::pairing::open_nofollow_readonly;
-use crate::rollup_store::{default_rollup_db_path, query_sizing_report};
+use crate::rollup_store::{
+    default_rollup_db_path, query_rollup_cgroups_redacted, query_sizing_report_redacted_filter,
+};
 use crate::service::reject_if_symlink;
 
 /// Maximum permitted byte size of `mcp_grants.json`.
@@ -175,6 +178,15 @@ fn read_regular_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, McpStore
             "refusing non-regular file '{}'",
             path.display()
         )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if (meta.permissions().mode() & 0o022) != 0 {
+            return Err(McpStoreError::InsecurePermissions(String::from(
+                "mcp_grants.json must not be group- or world-writable",
+            )));
+        }
     }
     if meta.len() > max_bytes {
         return Err(McpStoreError::InvalidFormat(format!(
@@ -673,7 +685,7 @@ impl McpBackend for LiveMcpBackend {
                     _ => SizingWindow::Days7,
                 },
             };
-            let report = demo_sizing_report(scenario, win, params.cgroup.as_deref());
+            let report = demo_mcp_sizing_report(scenario, win, params.cgroup.as_deref());
             return Ok(build_rollup_history_summary(
                 report, now_ms, max_events, true,
             ));
@@ -707,7 +719,7 @@ impl McpBackend for LiveMcpBackend {
                 _ => SizingWindow::Days7,
             },
         };
-        let report = query_sizing_report(
+        let report = query_sizing_report_redacted_filter(
             &self.cfg.rollup_db_path,
             win,
             params.cgroup.as_deref(),
@@ -728,10 +740,10 @@ impl McpBackend for LiveMcpBackend {
         let (source, report) = if let Some((scenario, _)) = self.cfg.demo {
             (
                 "demo_simulation",
-                demo_sizing_report(scenario, win, params.cgroup.as_deref()),
+                demo_mcp_sizing_report(scenario, win, params.cgroup.as_deref()),
             )
         } else {
-            let r = query_sizing_report(
+            let r = query_sizing_report_redacted_filter(
                 &self.cfg.rollup_db_path,
                 win,
                 params.cgroup.as_deref(),
@@ -782,9 +794,9 @@ impl McpBackend for LiveMcpBackend {
                 ));
             }
             let win = cgroup_sizing_window(window, now_ms);
-            let report = demo_sizing_report(scenario, win, params.cgroup.as_deref());
+            let cgroups = demo_mcp_rollup_cgroups(scenario, win, params.cgroup.as_deref());
             return Ok(build_rollup_cgroup_top(
-                report,
+                cgroups,
                 window.as_str(),
                 "demo_simulation",
                 now_ms,
@@ -806,7 +818,7 @@ impl McpBackend for LiveMcpBackend {
         }
 
         let win = cgroup_sizing_window(window, now_ms);
-        let report = query_sizing_report(
+        let cgroups = query_rollup_cgroups_redacted(
             &self.cfg.rollup_db_path,
             win,
             params.cgroup.as_deref(),
@@ -814,7 +826,7 @@ impl McpBackend for LiveMcpBackend {
         )
         .map_err(|err| redact_diagnostic_text(&err.to_string()))?;
         Ok(build_rollup_cgroup_top(
-            report,
+            cgroups,
             window.as_str(),
             "sqlite_rollups",
             now_ms,

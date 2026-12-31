@@ -854,8 +854,15 @@ struct HandoffDebugRuntime {
 }
 
 fn effective_mcp_key(ks: &gpui::Keystroke) -> &str {
-    if ks.key == "m" && (ks.modifiers.shift || ks.key_char.as_deref() == Some("M")) {
+    let shift_or = |lower, upper| {
+        ks.key == lower && (ks.modifiers.shift || ks.key_char.as_deref() == Some(upper))
+    };
+    if shift_or("m", "M") {
         "M"
+    } else if shift_or("c", "C") {
+        "C"
+    } else if shift_or("x", "X") {
+        "X"
     } else {
         ks.key.as_str()
     }
@@ -2897,43 +2904,64 @@ impl BaroGuiView {
         if ev.is_held
             && matches!(
                 key,
-                "escape" | "M" | "1" | "2" | "3" | "4" | "t" | "e" | "r"
+                "escape"
+                    | "M"
+                    | "1"
+                    | "2"
+                    | "3"
+                    | "4"
+                    | "t"
+                    | "e"
+                    | "r"
+                    | "n"
+                    | "c"
+                    | "C"
+                    | "x"
+                    | "X"
+                    | "p"
             )
         {
             return;
         }
         match key {
-            "escape" | "M" => self.close_mcp_modal(cx),
-            "1" => {
-                self.mcp.toggle_tool(0);
-                cx.notify();
+            "escape" | "M" => {
+                self.close_mcp_modal(cx);
+                return;
             }
-            "2" => {
-                self.mcp.toggle_tool(1);
-                cx.notify();
+            "1" => self.mcp.toggle_tool(0),
+            "2" => self.mcp.toggle_tool(1),
+            "3" => self.mcp.toggle_tool(2),
+            "4" => self.mcp.toggle_tool(3),
+            "t" => self.mcp.cycle_ttl(),
+            "e" => self.mcp.editing_label = true,
+            "n" => {
+                self.mcp.editing_label = false;
+                self.mcp.create_grant();
             }
-            "3" => {
-                self.mcp.toggle_tool(2);
-                cx.notify();
+            "c" => {
+                let Some((_, token)) = &self.mcp.revealed else {
+                    return;
+                };
+                cx.write_to_clipboard(ClipboardItem::new_string(token.clone()));
+                self.mcp.notice = Some((String::from("Copied bearer token."), false));
             }
-            "4" => {
-                self.mcp.toggle_tool(3);
-                cx.notify();
+            "C" => {
+                let Some((_, token)) = &self.mcp.revealed else {
+                    return;
+                };
+                let cmd = format!("BARO_MCP_TOKEN=\"{token}\" baro mcp serve");
+                cx.write_to_clipboard(ClipboardItem::new_string(cmd));
+                self.mcp.notice = Some((String::from("Copied client command."), false));
             }
-            "t" => {
-                self.mcp.cycle_ttl();
-                cx.notify();
-            }
-            "e" => {
-                self.mcp.editing_label = true;
-                cx.notify();
-            }
-            "r" => {
-                self.mcp.refresh();
-                cx.notify();
-            }
-            _ => {}
+            "j" | "down" => self.mcp.select_next(),
+            "k" | "up" => self.mcp.select_prev(),
+            "x" => self.mcp.revoke_selected(),
+            "X" => self.mcp.revoke_all(),
+            "p" => self.mcp.prune_inactive(),
+            "r" => self.mcp.refresh(),
+            _ => return,
         }
+        cx.notify();
     }
 
     /// Toggles Fleet Overview open or closed.

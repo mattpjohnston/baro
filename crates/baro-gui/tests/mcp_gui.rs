@@ -146,3 +146,45 @@ fn mcp_modal_live_store_creates_revokes_and_prunes_safely() -> Result<(), Box<dy
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn mcp_modal_supports_selection_and_revoke_all_keyboard_workflow()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (view, mut vcx) = spawn_demo_view()?;
+
+    view.update(&mut vcx, |v, cx| {
+        v.mcp.open_demo();
+        v.mcp.create_grant();
+        v.mcp.create_grant();
+        v.mcp.create_grant();
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    assert_eq!(vcx.read_entity(&view, |v, _| v.mcp.grants.len()), 3);
+    assert_eq!(vcx.read_entity(&view, |v, _| v.mcp.selected), 2);
+
+    view.update(&mut vcx, |v, cx| {
+        v.mcp.select_prev();
+        v.mcp.revoke_selected();
+        cx.notify();
+    });
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.mcp.grants.get(1).map(|g| g.status)),
+        Some(McpGrantStatus::Revoked)
+    );
+    assert_eq!(
+        vcx.read_entity(&view, |v, _| v.mcp.grants.first().map(|g| g.status)),
+        Some(McpGrantStatus::Active)
+    );
+    view.update(&mut vcx, |v, cx| {
+        v.mcp.revoke_all();
+        v.mcp.prune_inactive();
+        cx.notify();
+    });
+    assert_eq!(vcx.read_entity(&view, |v, _| v.mcp.grants.len()), 0);
+    assert!(vcx.read_entity(&view, |v, _| v.mcp.revealed.is_none()));
+
+    vcx.update(|window, _| window.remove_window());
+    vcx.run_until_parked();
+    Ok(())
+}
