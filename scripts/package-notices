@@ -114,6 +114,8 @@ def main() -> None:
             "Cargo feature unification may include unused optional dependencies. "
             "System libraries supplied by the operating system are not redistributed."
         ),
+        "Geist Sans Regular, Medium, SemiBold, and Bold (embedded in baro-gui)",
+        (ROOT / "crates/baro-gui/fonts/Geist/OFL.txt").read_text(encoding="utf-8"),
         "Paper Mono Regular and Medium (embedded in baro-gui)",
         (ROOT / "crates/baro-gui/fonts/PaperMono/OFL.txt").read_text(encoding="utf-8"),
     ]

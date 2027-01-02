@@ -915,6 +915,6 @@ fn about(cx: &gpui::App) -> Div {
         .child(
             div()
                 .text_xs()
-                .child("Paper Mono · SIL Open Font License 1.1"),
+                .child("Geist Sans & Paper Mono · SIL Open Font License 1.1"),
         )
 }

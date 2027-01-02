@@ -15,7 +15,8 @@ use crate::state::{ActiveGuiView, GuiPeerSummary, GuiState};
 use crate::theme::{GuiPalette, PlatformChrome, TargetOs};
 use crate::tray::TrayAnchorPoint;
 use crate::view::{
-    BaroGuiView, MONO_FONT, build_subsystem_rows, dot_badge, paint_bullet_bar, tabular_features,
+    BaroGuiView, MONO_FONT, SANS_FONT, build_subsystem_rows, dot_badge, paint_bullet_bar,
+    tabular_features,
 };
 
 pub const QUICK_GLANCE_WIDTH_PX: f32 = 340.0;
@@ -565,6 +566,8 @@ impl Render for QuickGlanceView {
             .p_3()
             .bg(pal.bg_rail_surface)
             .text_color(pal.text_primary)
+            .font_family(SANS_FONT)
+            .font_features(tabular_features())
             .flex()
             .flex_col()
             .gap_2();

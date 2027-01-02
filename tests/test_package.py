@@ -780,6 +780,33 @@ class TestLinuxBundles(unittest.TestCase):
             spec = self.pkg.render_rpm_spec("0.1.0-alpha.11", fhs)
             self.assertIn('"/usr/lib/systemd/user/barod.service"\n', spec)
 
+    def test_package_notices_embeds_geist_sans_and_paper_mono(self) -> None:
+        import subprocess
+        import sys
+        import tempfile
+
+        script = ROOT / "scripts" / "package-notices"
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "notices"
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(script),
+                    "--target",
+                    "x86_64-unknown-linux-gnu",
+                    "--output",
+                    str(out),
+                ],
+                check=True,
+                cwd=ROOT,
+            )
+            notices = (out / "THIRD-PARTY-NOTICES.txt").read_text(encoding="utf-8")
+            self.assertIn("Geist Sans Regular, Medium, SemiBold, and Bold", notices)
+            self.assertIn("The Geist Project Authors", notices)
+            self.assertIn("Paper Mono Regular and Medium", notices)
+            self.assertIn("The Paper-Mono.Git Project Authors", notices)
+            self.assertGreaterEqual(notices.count("SIL OPEN FONT LICENSE Version 1.1"), 2)
+
     def test_check_linux_tray_dependencies_rejects_gpu_and_display_libs(self) -> None:
         clean = (
             "\tlinux-vdso.so.1\n"
