@@ -164,6 +164,7 @@ impl UiFrameStyle {
     }
 }
 
+pub(crate) const SANS_FONT: &str = "Geist";
 pub(crate) const MONO_FONT: &str = "Paper Mono";
 
 /// Backing telemetry stream powering [`BaroGuiView`].
@@ -3803,16 +3804,17 @@ impl BaroGuiView {
     }
 }
 
-impl Render for BaroGuiView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl BaroGuiView {
+    fn sync_pre_shell_render_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.prefs_ui.sync == AppearanceSync::Pending {
             self.sync_platform_appearance(window, cx);
         }
         window.set_rem_size(px(16.0 * self.text_scale(cx)));
         self.reposition_overlays_for_clearance(Some(window), cx);
-        let pal = self.palette();
         self.sync_modal_focus(window, cx);
-        let content = self.render_workspace_shell(&pal, window, cx);
+    }
+
+    fn record_and_emit_debug_state(&mut self, window: &Window, cx: &mut Context<Self>) {
         let viewport = window.viewport_size();
         self.handoff_rt.last_window_metrics = Some(DebugWindowMetrics {
             width_px: viewport.width / px(1.0),
@@ -3822,6 +3824,15 @@ impl Render for BaroGuiView {
             visible: window.is_visible(),
         });
         self.maybe_emit_debug_state(cx);
+    }
+}
+
+impl Render for BaroGuiView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_pre_shell_render_state(window, cx);
+        let pal = self.palette();
+        let content = self.render_workspace_shell(&pal, window, cx);
+        self.record_and_emit_debug_state(window, cx);
 
         div()
             .id("baro-root")
@@ -3836,6 +3847,7 @@ impl Render for BaroGuiView {
                 pal.bg_canvas
             })
             .text_color(pal.text_primary)
+            .font_family(SANS_FONT)
             .font_features(tabular_features())
             .on_action::<crate::actions::AboutBaro>(cx.listener(|this, _, _, cx| {
                 if !this.manager.open && !this.settings.open {
@@ -6167,6 +6179,7 @@ impl BaroGuiView {
                             .role(gpui::Role::Label)
                             .aria_label(format!("Directory {directory}"))
                             .aria_value(directory.clone())
+                            .font_family(MONO_FONT)
                             .text_xs()
                             .text_color(pal.text_secondary)
                             .truncate()
@@ -6215,7 +6228,8 @@ impl BaroGuiView {
             .take(INSPECTOR_PROCESS_TREE_LIMIT)
             .enumerate()
         {
-            let pid_name = format!("{}  {}", proc_item.pid.get(), proc_item.name);
+            let pid_text = proc_item.pid.get().to_string();
+            let proc_name = proc_item.name.to_string();
             let metrics_text = format!(
                 "{:.0}%  {}",
                 proc_item.cpu_pct.value(),
@@ -6250,15 +6264,25 @@ impl BaroGuiView {
                             .gap_2()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .truncate()
-                                    .child(pid_name),
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w(px(0.0))
+                                    .child(mono_text(&pid_text, pal.text_secondary))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .truncate()
+                                            .child(proc_name),
+                                    ),
                             )
                             .child(mono_text(&metrics_text, pal.text_secondary)),
                     )
                     .child(
                         div()
+                            .font_family(MONO_FONT)
                             .text_xs()
                             .text_color(pal.text_muted)
                             .truncate()

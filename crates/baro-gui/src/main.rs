@@ -4,7 +4,6 @@
 #[cfg(target_os = "linux")]
 mod tray_display;
 
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -1495,10 +1494,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     });
     let rt_reopen = Rc::clone(&runtime);
     let app = create_application();
-    app.text_system().add_fonts(vec![
-        Cow::Borrowed(include_bytes!("../fonts/PaperMono/PaperMono-Regular.ttf")),
-        Cow::Borrowed(include_bytes!("../fonts/PaperMono/PaperMono-Medium.ttf")),
-    ])?;
+    app.text_system().add_fonts(baro_gui::embedded_fonts())?;
     if let Some(url_tx) = url_queue.clone() {
         app.on_open_urls(move |urls| {
             url_tx.push_all(urls);

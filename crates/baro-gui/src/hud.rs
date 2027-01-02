@@ -20,7 +20,7 @@ use crate::overlay_sys::{
 };
 use crate::state::ActiveGuiView;
 use crate::theme::GuiPalette;
-use crate::view::{BaroGuiView, MONO_FONT, dot_badge, tabular_features};
+use crate::view::{BaroGuiView, MONO_FONT, SANS_FONT, dot_badge, tabular_features};
 
 pub const HUD_WIDTH_PX: f32 = 488.0;
 pub const HUD_HEIGHT_PX: f32 = 64.0;
@@ -939,6 +939,7 @@ pub(crate) fn render_hud_card(
         .size_full()
         .overflow_hidden()
         .bg(background)
+        .font_family(SANS_FONT)
         .font_features(tabular_features())
         .flex()
         .flex_col();

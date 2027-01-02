@@ -145,7 +145,7 @@ A lens controls presentation. Saved alerts follow the host even when the relevan
 
 ### Typography
 
-Keep desktop controls, workload names and explanations in the platform’s system sans. Use sentence case. The desktop embeds [Paper Mono](../crates/baro-gui/fonts/PaperMono/OFL.txt) Regular for readings and timestamps and Medium for primary values. Packages include the licence in `THIRD-PARTY-NOTICES.txt`. The terminal controls its own font.
+Use sentence case everywhere. The desktop embeds [Geist Sans](../crates/baro-gui/fonts/Geist/OFL.txt) (Regular, Medium, SemiBold, and Bold) for headings, navigation, controls, workload names, and prose, and [Paper Mono](../crates/baro-gui/fonts/PaperMono/OFL.txt) (Regular and Medium) for readings, timestamps, units, paths, and identifiers. OS-owned menus, system dialogs, and window chrome retain system typography. Packages include both font licences in `THIRD-PARTY-NOTICES.txt`. The terminal controls its own font.
 
 Right-align readings and reserve space for signs, units and missing values. Check the widest readings at actual row height in both densities and at native display scales. Changing a value must leave its label, neighboring controls and the selected row in place.
 
@@ -200,7 +200,7 @@ The [approved desktop study](../desktop-study.html) is the visual reference for 
 
 **Native workspace target.** The current app uses in-window panels. In the next layout, keep the primary workload and a single investigation action visible without scrolling at both 900 × 510 and 1120 × 510. Give the timeline, selected readings and workloads the available space before secondary detail. Show the comparison alongside the trace and keep the selected sample visible. Switching hosts and returning should restore the cursor, pin, workload, scroll position and keyboard focus. Quick-Glance should open that same host and moment or explain what is missing.
 
-**Navigation.** Keep the host and current lens in a quiet title bar. Use the platform’s window controls, menus, system font, focus indicators and shortcuts. Group hosts and lenses in a collapsible sidebar with a single selection per group. Keep Settings and Manage lenses reachable when the sidebar is hidden. Put density, appearance and HUD actions in View and the command palette.
+**Navigation.** Keep the host and current lens in a quiet title bar. Use the platform’s window controls, menus, focus indicators and shortcuts. Group hosts and lenses in a collapsible sidebar with a single selection per group. Keep Settings and Manage lenses reachable when the sidebar is hidden. Put density, appearance and HUD actions in View and the command palette.
 
 **History and detail.** Align the pressure tracks over the workload table. Keep the recording state, selected time and any constraint visible when the sidebar collapses. Drag on any track or step by keyboard to inspect one sample across the entire window. Keep the row under inspection stable. Open member processes in the inspector with Enter and return focus to the same workload on close. Keep subsystem details accessible and provide an explicit way back to live data.
 
